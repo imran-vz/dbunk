@@ -296,6 +296,9 @@ impl<'a> Projection<'a> {
 }
 
 fn new_value(column: &Column, tds: bool, value: Option<&str>) -> Result<String, String> {
+    if !tds && value.is_none() {
+        collection::check_null(column)?;
+    }
     match value {
         Some(value) => column.encode(tds, value, true),
         None if column.nullable && column.key.is_none() => Ok("NULL".into()),
@@ -307,7 +310,10 @@ fn compare(column: &Column, tds: bool, name: &str, value: Option<&str>) -> Resul
     match value {
         Some(value) => column.compare(tds, name, value),
         None if tds => Ok(format!("{name} IS NULL")),
-        None => Ok(format!("{name} = null")),
+        None => {
+            collection::check_null(column)?;
+            Ok(format!("{name} = null"))
+        }
     }
 }
 

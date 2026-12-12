@@ -1,6 +1,7 @@
 //! Reviewed base-table edits. The driver compares keys and original values
 //! in each write, and reports the verified prefix if any row fails.
 mod batch;
+mod collection;
 mod plan;
 mod temporal;
 use super::catalog::{bracket, cell, check_names, literal};
@@ -262,6 +263,13 @@ fn applied(engine: DatabaseEngine, result: &Rows) -> Option<bool> {
 
 impl Column {
     fn encode(&self, tds: bool, value: &str, new: bool) -> Result<String, String> {
+        if !tds && self.ty.contains('<') {
+            return collection::encode(self, value, new);
+        }
+        self.scalar(tds, &self.ty, value, new)
+    }
+
+    fn scalar(&self, tds: bool, ty: &str, value: &str, new: bool) -> Result<String, String> {
         if value.len() > MAX_VALUE || value.contains('\0') {
             return Err("A grid value or primary key exceeds 64 KiB or contains NUL".into());
         }
@@ -273,7 +281,6 @@ impl Column {
                 Ok(())
             }
         };
-        let ty = self.ty.as_str();
         match (tds, ty) {
             (true, "nvarchar" | "nchar" | "varchar" | "char") => {
                 if matches!(ty, "varchar" | "char") {

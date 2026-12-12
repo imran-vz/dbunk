@@ -317,3 +317,174 @@ fn cassandra_decimal_preserves_partition_scale_without_accepting_expressions() {
         assert!(quantity.encode(false, malformed, true).is_err());
     }
 }
+
+fn collection_shape(ty: &str) -> Shape {
+    let mut shape = cql_columns();
+    shape.columns.get_mut("name").unwrap().ty = ty.into();
+    shape
+}
+
+#[test]
+fn cql_collection_updates_quote_both_the_new_json_and_the_original_cql() {
+    use scylla::value::CqlValue;
+    let shape = collection_shape("list<text>");
+    let mut edit = change();
+    edit.row[0] = Some(
+        CqlValue::List(
+            ["O'Neil", "a,b:c", r"x\y", ""]
+                .map(|s| CqlValue::Text(s.into()))
+                .into(),
+        )
+        .to_string(),
+    );
+    edit.value = Some(r#"["new","O'Neil","x']; DELETE FROM t; --","x\\y","new"]"#.into());
+    let sql = statement(Cassandra, &shape, &edit).unwrap();
+    assert!(sql.contains(r#"SET "name" = ['new','O''Neil','x'']; DELETE FROM t; --','x\y','new']"#));
+    assert!(sql.ends_with(r#"IF "name" = ['O''Neil','a,b:c','x\y',''];"#));
+    edit.value = Some(r#"["O'Neil","a,b:c","x\\y",""]"#.into());
+    assert!(statement(Cassandra, &shape, &edit)
+        .unwrap_err()
+        .contains("not changed"));
+    edit.value = Some("['a''b']".into());
+    assert!(statement(Cassandra, &shape, &edit)
+        .unwrap()
+        .contains("['a''b']"));
+}
+
+#[test]
+fn cql_map_and_set_comparisons_use_whole_typed_values_without_number_rounding() {
+    use scylla::value::CqlValue;
+    let shape = collection_shape("map<text, bigint>");
+    let mut edit = change();
+    edit.row[0] = Some(
+        CqlValue::Map(vec![
+            (
+                CqlValue::Text("a:b".into()),
+                CqlValue::BigInt(9007199254740993),
+            ),
+            (CqlValue::Text("x".into()), CqlValue::BigInt(-7)),
+        ])
+        .to_string(),
+    );
+    edit.value = Some(r#"{"x":-7,"a:b":9007199254740995}"#.into());
+    let sql = statement(Cassandra, &shape, &edit).unwrap();
+    assert!(sql.contains(r#"SET "name" = {'a:b':9007199254740995,'x':-7}"#));
+    assert!(sql.ends_with(r#"IF "name" = {'a:b':9007199254740993,'x':-7};"#));
+    let shape = collection_shape("frozen<set<int>>");
+    edit.row[0] = Some("{2,10}".into());
+    edit.value = Some("[10,2]".into());
+    assert!(statement(Cassandra, &shape, &edit)
+        .unwrap_err()
+        .contains("not changed"));
+    edit.value = Some("[-1,2]".into());
+    let sql = statement(Cassandra, &shape, &edit).unwrap();
+    assert!(sql.ends_with(r#"IF "name" = {10,2};"#));
+    let mut insert: RowsChange = edit.into();
+    insert.action = RowsAction::Insert;
+    insert.rows[0][0] = Some("[-1,2]".into());
+    assert!(plan::render(Cassandra, &shape, &insert)
+        .unwrap()
+        .0
+        .ends_with("VALUES ({-1,2}, 42, 'west') IF NOT EXISTS;"));
+}
+
+#[test]
+fn empty_or_null_collections_are_not_evidence_of_a_live_cassandra_row() {
+    let mut edit: RowsChange = change().into();
+    let mut shape = collection_shape("list<text>");
+    edit.rows[0][0] = None;
+    edit.action = RowsAction::Update {
+        values: vec![(0, Some(r#"["new"]"#.into()))],
+    };
+    assert!(plan::render(Cassandra, &shape, &edit).is_err());
+    edit.columns.push("quantity".into());
+    edit.rows[0].push(Some("7".into()));
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .unwrap()
+        .0
+        .ends_with(r#"IF "name" = null AND "quantity" = 7;"#));
+    shape.columns.get_mut("quantity").unwrap().ty = "set<int>".into();
+    edit.rows[0][3] = Some("{}".into());
+    assert!(plan::render(Cassandra, &shape, &edit).is_err());
+    edit.action = RowsAction::Delete;
+    assert!(plan::render(Cassandra, &shape, &edit).is_err());
+    edit.rows[0][3] = Some("{1}".into());
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .unwrap()
+        .0
+        .ends_with(r#"IF "name" = null AND "quantity" = {1};"#));
+    edit.action = RowsAction::Update {
+        values: vec![(3, None)],
+    };
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .unwrap()
+        .0
+        .contains(r#"SET "quantity" = NULL"#));
+}
+
+#[test]
+fn cql_collection_json_uses_declared_types_for_keys_and_elements() {
+    for (ty, json, cql) in [
+        (
+            "map<int, text>",
+            r#"{"2":"b","1":"a\u0027b"}"#,
+            "{1:'a''b',2:'b'}",
+        ),
+        ("list<boolean>", "[true,false,true]", "[true,false,true]"),
+        ("frozen<list<text>>", r#"["a,b","x:y"]"#, "['a,b','x:y']"),
+        ("set<blob>", r#"["0xaB","0x00"]"#, "{0x00,0xab}"),
+        (
+            "map<inet, smallint>",
+            r#"{"2001:db8::1":-1}"#,
+            "{'2001:db8::1':-1}",
+        ),
+    ] {
+        let shape = collection_shape(ty);
+        let column = &shape.columns["name"];
+        assert_eq!(column.encode(false, json, true).unwrap(), cql);
+        assert_eq!(column.encode(false, cql, false).unwrap(), cql);
+    }
+}
+
+#[test]
+fn cql_collections_reject_ambiguous_types_duplicates_and_non_literals() {
+    for (ty, raw) in [
+        ("map<text,int>", r#"{"k":1,"\u006b":2}"#),
+        ("map<int,text>", r#"{"01":"x","1":"y"}"#),
+        ("map<text, text>", r#"{"x":null}"#),
+        (
+            "set<uuid>",
+            r#"["67eff1b5-7199-4b08-b317-ab0277a9befa","67EFF1B5-7199-4B08-B317-AB0277A9BEFA"]"#,
+        ),
+        ("set<int>", "[1,1]"),
+        ("list<text>", "[null]"),
+        ("list<text>", "[]"),
+        ("set<float>", "[0.1]"),
+        ("list<text>", r#"["\u0000"]"#),
+        ("list<int>", "[1,]"),
+        ("list<int>", "[1e2]"),
+        ("list<int>", "[1); DELETE FROM t; --]"),
+        ("list<smallint>", "[32768]"),
+        ("list<ascii>", r#"["é"]"#),
+        ("map<text,frozen<list<int>>>", r#"{"x":[1]}"#),
+        ("list<uuid>", "[uuid()]"),
+        ("list<blob>", r#"["0x1"]"#),
+        ("list<text>", "['unterminated]"),
+        ("list<text>", "['x'] IF a = ['y']"),
+    ] {
+        let shape = collection_shape(ty);
+        assert!(
+            shape.columns["name"].encode(false, raw, true).is_err(),
+            "{ty} {raw}"
+        );
+    }
+    let shape = collection_shape("list<int>");
+    let too_many = format!("[{}1]", "1,".repeat(4096));
+    assert!(shape.columns["name"]
+        .encode(false, &too_many, true)
+        .is_err());
+    let mut shape = collection_shape("frozen<list<int>>");
+    let key = shape.columns.get_mut("name").unwrap();
+    key.key = Some((0, 0));
+    assert!(key.encode(false, "[1]", false).is_err());
+}
