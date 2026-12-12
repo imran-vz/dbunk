@@ -673,3 +673,65 @@ async fn allow_does_not_replay_passwords_ambiguous_disconnects_or_late_errors() 
         );
     }
 }
+
+#[tokio::test]
+async fn gss_diagnosis_refusal_closes_without_a_ticket_or_startup_message() {
+    // Supply an already connected test stream so neither DNS nor a real
+    // credential cache is needed. The peer never requests a GSS exchange.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut profile = pg(address.port(), PgTlsMode::Disable, 2000);
+    profile.host = "db.example.test".into();
+    profile.password.clear();
+    profile.environment = Environment::Production;
+    let options = profile.driver_options.as_mut().unwrap();
+    options.kerberos_service = Some("postgres".into());
+    options.gss_encryption = true;
+    let spec = ResolvedPostgresConnectSpec::from_postgres(&profile);
+    for answer in [b"N".as_slice(), b"Euntrusted server text"] {
+        let socket = connect_spec::Socket::Tcp(TcpStream::connect(address).await.unwrap());
+        let (mut server, _) = listener.accept().await.unwrap();
+        let peer = async {
+            let mut request = [0; 8];
+            server.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 48]);
+            server.write_all(answer).await.unwrap();
+            let mut sent = Vec::new();
+            let _ = server.read_to_end(&mut sent).await;
+            assert!(sent.is_empty());
+        };
+        let client = async {
+            let drivers = DriverJoins::default();
+            let (_tx, cancellation) = watch::channel(false);
+            let mut probe = Probe {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                cancellation,
+                drivers: &drivers,
+            };
+            let mut report = Report::new(DatabaseEngine::PostgreSQL);
+            postgres_transport_warnings(&mut report, &profile, &spec);
+            assert!(report.warnings.is_empty());
+            for stage in &STAGE_ORDER[..3] {
+                report.skip(*stage, SkipReason::NotApplicable);
+            }
+            assert!(diagnose_startup(socket, &spec, &mut probe, &mut report)
+                .await
+                .unwrap()
+                .is_none());
+            let StageResult::Failed {
+                kind: FailureKind::HandshakeFailed,
+                message,
+                ..
+            } = &report.stages[3].result
+            else {
+                panic!("GSS failure was not reported at transport startup")
+            };
+            assert_eq!(message, kerberos::transport::FAILURE);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(peer, client);
+        })
+        .await
+        .unwrap();
+    }
+}

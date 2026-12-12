@@ -17,7 +17,7 @@ pub use types::*;
 mod tests;
 
 const MAX_DURATION: Duration = Duration::from_secs(10);
-pub const CHANNEL_BINDING_LIMITATION: &str = "The probe and query sessions use the same SCRAM settings. SQLx metadata operations cannot require channel binding or use alternate hosts.";
+pub const CHANNEL_BINDING_LIMITATION: &str = "The probe and query sessions use the same SCRAM settings. Required channel binding uses the dedicated PostgreSQL driver.";
 
 struct Probe<'a> {
     deadline: tokio::time::Instant,
@@ -175,12 +175,7 @@ async fn diagnose(
     report: &mut Report,
 ) -> Result<(), String> {
     let overall = Instant::now();
-    let mode = spec.tls.mode;
-    let verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
-    record_known_transport_warnings(report, mode, verification);
-    if pg.environment == Environment::Production && !mode.verifies_chain() {
-        report.warn(DiagnosisWarning::ProductionWithoutVerification);
-    }
+    postgres_transport_warnings(report, pg, spec);
     let mut routes = connect_spec::Routes::new(spec)?;
     let mut choice = DiagnosisChoice::default();
     let ((client, wire), selected) = loop {
@@ -282,7 +277,34 @@ async fn diagnose_startup(
     let client_cert = spec.tls.client_auth_configured();
     let mut handshake = None;
     let auth_started;
-    let startup = if let Some(tls_config) = tls_config {
+    let startup = if spec.driver_options.gss_encryption {
+        let result = probe
+            .wait(async {
+                let target = kerberos::transport::target(spec)?;
+                kerberos::transport::protect(stream, target).await
+            })
+            .await;
+        let secured = match result {
+            Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tls, tls_started),
+            Ok(Err(_)) => {
+                fail(
+                    report,
+                    DiagnosisStageKind::Tls,
+                    tls_started,
+                    FailureKind::HandshakeFailed,
+                    kerberos::transport::FAILURE,
+                );
+                return Ok(None);
+            }
+            Ok(Ok(socket)) => socket,
+        };
+        handshake = Some((
+            elapsed_ms(tls_started),
+            tls_detail(true, Some("GSSAPI".into()), None, false, mode, verification),
+        ));
+        auth_started = Instant::now();
+        startup(&config, secured, NoTls, probe).await
+    } else if let Some(tls_config) = tls_config {
         let accepts = match probe.wait(stream.negotiate_tls(spec.direct_tls())).await {
             Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tls, tls_started),
             Ok(Err(_)) => {
@@ -584,52 +606,55 @@ async fn database(
             }
         },
     };
-    let ssl = probe
-        .wait(client.query_one(
-            "SELECT ssl, CASE WHEN octet_length(version)<=128 THEN version END, \
+    // pg_stat_ssl describes TLS only. It would report a GSS session as plaintext.
+    if !spec.driver_options.gss_encryption {
+        let ssl = probe
+            .wait(client.query_one(
+                "SELECT ssl, CASE WHEN octet_length(version)<=128 THEN version END, \
              CASE WHEN octet_length(cipher)<=128 THEN cipher END, client_dn IS NOT NULL \
              FROM pg_stat_ssl WHERE pid=pg_backend_pid()",
-            &[],
-        ))
-        .await;
-    match ssl {
-        Err(stop) => return stopped(stop, report, DiagnosisStageKind::Database, started),
-        Ok(Ok(row)) => {
-            if let (Ok(encrypted), Ok(protocol), Ok(cipher), Ok(client_cert)) = (
-                row.try_get::<_, bool>(0),
-                row.try_get::<_, Option<String>>(1),
-                row.try_get::<_, Option<String>>(2),
-                row.try_get::<_, bool>(3),
-            ) {
-                if protocol.as_ref().is_none_or(|value| value.len() <= 128)
-                    && cipher.as_ref().is_none_or(|value| value.len() <= 128)
-                {
-                    if let Some(stage) = report
-                        .stages
-                        .iter_mut()
-                        .find(|stage| stage.stage == DiagnosisStageKind::Tls)
+                &[],
+            ))
+            .await;
+        match ssl {
+            Err(stop) => return stopped(stop, report, DiagnosisStageKind::Database, started),
+            Ok(Ok(row)) => {
+                if let (Ok(encrypted), Ok(protocol), Ok(cipher), Ok(client_cert)) = (
+                    row.try_get::<_, bool>(0),
+                    row.try_get::<_, Option<String>>(1),
+                    row.try_get::<_, Option<String>>(2),
+                    row.try_get::<_, bool>(3),
+                ) {
+                    if protocol.as_ref().is_none_or(|value| value.len() <= 128)
+                        && cipher.as_ref().is_none_or(|value| value.len() <= 128)
                     {
-                        if matches!(stage.result, StageResult::Passed { .. }) {
-                            stage.result = StageResult::Passed {
-                                elapsed_ms: match stage.result {
-                                    StageResult::Passed { elapsed_ms, .. } => elapsed_ms,
-                                    _ => 0,
-                                },
-                                detail: Some(tls_detail(
-                                    encrypted,
-                                    protocol,
-                                    cipher,
-                                    client_cert,
-                                    mode,
-                                    verification,
-                                )),
-                            };
+                        if let Some(stage) = report
+                            .stages
+                            .iter_mut()
+                            .find(|stage| stage.stage == DiagnosisStageKind::Tls)
+                        {
+                            if matches!(stage.result, StageResult::Passed { .. }) {
+                                stage.result = StageResult::Passed {
+                                    elapsed_ms: match stage.result {
+                                        StageResult::Passed { elapsed_ms, .. } => elapsed_ms,
+                                        _ => 0,
+                                    },
+                                    detail: Some(tls_detail(
+                                        encrypted,
+                                        protocol,
+                                        cipher,
+                                        client_cert,
+                                        mode,
+                                        verification,
+                                    )),
+                                };
+                            }
                         }
                     }
                 }
             }
+            Ok(Err(_)) => {} // Optional server observation; retain successful handshake facts.
         }
-        Ok(Err(_)) => {} // Optional server observation; retain successful handshake facts.
     }
     report.latency_ms = elapsed_ms(overall);
     report.pass(

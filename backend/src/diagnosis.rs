@@ -514,10 +514,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
     let connect_timeout = spec.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
     let mode = spec.tls.mode;
     let pool_hostname_verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
-    record_known_transport_warnings(report, mode, pool_hostname_verification);
-    if pg.environment == Environment::Production && !mode.verifies_chain() {
-        report.warn(DiagnosisWarning::ProductionWithoutVerification);
-    }
+    postgres_transport_warnings(report, pg, &spec);
     let overall = Instant::now();
     let mut routes = match connect_spec::Routes::new(&spec) {
         Ok(routes) => routes,
@@ -1092,6 +1089,27 @@ fn finish_startup(
 
 /// Record transport facts known from configuration before DNS or startup so
 /// a later authentication/database failure cannot hide them.
+fn postgres_transport_warnings(
+    report: &mut Report,
+    pg: &crate::PgStoredConnection,
+    spec: &ResolvedPostgresConnectSpec,
+) {
+    // TLS is disabled for GSS, but that policy requires a mutually
+    // authenticated encrypted stream and never permits plain startup.
+    if spec.driver_options.gss_encryption {
+        return;
+    }
+    let mode = spec.tls.mode;
+    record_known_transport_warnings(
+        report,
+        mode,
+        tls::pool_hostname_verification(&spec.tls, &spec.host),
+    );
+    if pg.environment == Environment::Production && !mode.verifies_chain() {
+        report.warn(DiagnosisWarning::ProductionWithoutVerification);
+    }
+}
+
 fn record_known_transport_warnings(
     report: &mut Report,
     mode: PgTlsMode,
