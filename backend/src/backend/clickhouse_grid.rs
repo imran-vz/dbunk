@@ -279,7 +279,7 @@ impl ClickHouseSession {
         change.validate()?;
         self.grid_policy(false)?;
         self.admit().map_err(|e| e.message)?;
-        let deadline = Instant::now() + BROWSE_TIMEOUT;
+        let deadline = Instant::now() + self.0.connection.browse_timeout(BROWSE_TIMEOUT);
         let id = Uuid::new_v4().to_string();
         let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
         running
@@ -296,7 +296,7 @@ impl ClickHouseSession {
     pub async fn apply_rows(&self, review: Review, id: &str) -> Result<Outcome, String> {
         let audit = self.grid_policy(true)?;
         self.admit().map_err(|e| e.message)?;
-        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let deadline = Instant::now() + self.0.connection.query_timeout(QUERY_TIMEOUT);
         let running = Running::new(&self.0, id).map_err(|e| e.message)?;
         let mut dispatched = false;
         let mut applied = 0;

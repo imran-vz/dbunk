@@ -5,7 +5,7 @@ use super::bounded::{
 };
 use super::{as_ch, native, settings};
 use crate::StoredConnection;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
 
 /// The wire decoders keep their column metadata across flushes and move
@@ -65,11 +65,30 @@ enum State {
 
 pub(crate) struct Driver {
     connection: StoredConnection,
+    query_timeout: Option<Duration>,
+    browse_timeout: Option<Duration>,
     state: Option<Mutex<Option<State>>>,
     closed: watch::Sender<bool>,
 }
 
+pub(super) fn millis(value: u32) -> Duration {
+    Duration::from_millis(u64::from(value))
+}
+
 impl Driver {
+    pub(crate) fn query_timeout(&self, default: Duration) -> Duration {
+        self.query_timeout.unwrap_or(default)
+    }
+
+    pub(crate) fn browse_timeout(&self, default: Duration) -> Duration {
+        self.browse_timeout.unwrap_or(default)
+    }
+
+    pub(super) fn catalog_deadline(&self) -> Option<tokio::time::Instant> {
+        self.browse_timeout
+            .map(|timeout| tokio::time::Instant::now() + timeout)
+    }
+
     pub(crate) fn new(connection: StoredConnection) -> Result<Self, Error> {
         let ch = as_ch(&connection).map_err(Error::refused)?;
         settings::validate(ch).map_err(Error::refused)?;
@@ -84,6 +103,8 @@ impl Driver {
             None
         };
         Ok(Self {
+            query_timeout: ch.options.clickhouse_query_timeout_ms.map(millis),
+            browse_timeout: ch.options.clickhouse_browse_timeout_ms.map(millis),
             connection,
             state: state.map(|lane| Mutex::new(Some(lane))),
             closed: watch::channel(false).0,
@@ -105,6 +126,17 @@ impl Driver {
                 state.take();
             }
         }
+    }
+
+    pub(crate) async fn probe(&self, timeout: Duration) -> Result<(), Error> {
+        let limits = Limits {
+            max_rows: 1,
+            max_bytes: 4096,
+            timeout,
+        };
+        self.run("SELECT 1", None, limits, true)
+            .await
+            .and_then(|rows| super::check_probe(&rows))
     }
 
     pub(crate) async fn run(
@@ -147,23 +179,27 @@ impl Driver {
                 "ClickHouse session closed. Reconnect to continue",
             ));
         }
+        let run = async {
+            let rows = self.perform(sql, id, limits, user, &mut output).await?;
+            #[cfg(feature = "isolated-profile")]
+            match output {
+                Output::Table(_) => {
+                    return Err(Error::new(
+                        Kind::Protocol,
+                        "ClickHouse export returned no metadata",
+                    ))
+                }
+                Output::Rows(writer) => writer.finish().await.map_err(Error::refused)?,
+                Output::Grid => (),
+            }
+            Ok::<_, Error>(rows)
+        };
         let mut rows = tokio::select! {
             biased;
             _ = closed.changed() => return Err(Error::new(Kind::Lost, "ClickHouse session ended")),
-            result = tokio::time::timeout(limits.timeout, self.perform(sql, id, limits, user,&mut output)) =>
+            result = tokio::time::timeout(limits.timeout,run) =>
                 result.map_err(|_| Error::new(Kind::Timeout, "ClickHouse request timed out"))??,
         };
-        #[cfg(feature = "isolated-profile")]
-        match output {
-            Output::Table(_) => {
-                return Err(Error::new(
-                    Kind::Protocol,
-                    "ClickHouse export returned no metadata",
-                ))
-            }
-            Output::Rows(writer) => writer.finish().await.map_err(Error::refused)?,
-            Output::Grid => (),
-        }
         rows.runtime_ms = started.elapsed().as_millis() as u64;
         Ok(rows)
     }
@@ -211,7 +247,18 @@ impl Driver {
             State::Native(socket) => {
                 let ch = as_ch(&self.connection).map_err(Error::refused)?;
                 if socket.is_none() {
-                    *socket = Some(native::connect(ch).await?);
+                    let timeout = ch
+                        .options
+                        .clickhouse_connect_timeout_ms
+                        .map(millis)
+                        .unwrap_or(limits.timeout);
+                    *socket = Some(
+                        tokio::time::timeout(timeout, native::connect(ch))
+                            .await
+                            .map_err(|_| {
+                                Error::new(Kind::Timeout, "ClickHouse TCP login timed out")
+                            })??,
+                    );
                 }
                 native::query(
                     socket.as_mut().expect("opened above"),

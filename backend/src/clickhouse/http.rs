@@ -6,10 +6,14 @@ use reqwest::{Client, ClientBuilder, RequestBuilder, Url};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 
-fn builder() -> ClientBuilder {
+fn builder(gzip: bool) -> ClientBuilder {
     // A redirected POST could replay a mutation, present a client
     // certificate to another service, or leave an SSH route.
     Client::builder()
+        .gzip(gzip)
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
 }
@@ -53,11 +57,19 @@ pub(super) async fn request(
         .server_name
         .as_ref()
         .or(options.tunnel_server_name.as_ref());
-    let client = if override_name.is_none() && !transport::has_material(options) {
+    let gzip = super::settings::compression(ch) == "gzip";
+    let client = if override_name.is_none()
+        && !transport::has_material(options)
+        && options.clickhouse_connect_timeout_ms.is_none()
+        && !gzip
+    {
         static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-        CLIENT.get_or_init(|| build(builder())).clone()?
+        CLIENT.get_or_init(|| build(builder(false))).clone()?
     } else {
-        let mut builder = builder();
+        let mut builder = builder(gzip);
+        if let Some(ms) = options.clickhouse_connect_timeout_ms {
+            builder = builder.connect_timeout(super::driver::millis(ms));
+        }
         if let Some(name) = override_name {
             builder = builder.no_proxy();
             if https {

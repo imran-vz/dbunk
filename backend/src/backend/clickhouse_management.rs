@@ -105,7 +105,7 @@ impl ClickHouseSession {
                 Limits {
                     max_rows: 5000,
                     max_bytes: 8 * 1024 * 1024,
-                    timeout: STRUCTURE_TIMEOUT,
+                    timeout: driver.browse_timeout(STRUCTURE_TIMEOUT),
                 },
             ))
             .await

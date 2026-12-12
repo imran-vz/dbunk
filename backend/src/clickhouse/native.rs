@@ -3,6 +3,7 @@
 //! a startup SET even for restricted accounts and does not expose the query id
 //! or distinguish EndOfStream from a dropped response channel.
 mod columns;
+mod compression;
 mod insert;
 mod labels;
 mod layout;
@@ -22,14 +23,21 @@ pub(super) struct Socket {
     stream: BufReader<Box<dyn Stream>>,
     zone: Option<klickhouse::Tz>,
 }
-type Reader<'a> = Take<&'a mut BufReader<Box<dyn Stream>>>;
+type Reader<'a> = Take<&'a mut (dyn AsyncRead + Send + Unpin)>;
+
+fn reader(input: &mut (dyn AsyncRead + Send + Unpin), limit: u64) -> Reader<'_> {
+    input.take(limit)
+}
 
 fn protocol(message: &str) -> Error {
     Error::new(Kind::Protocol, message)
 }
 
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            return protocol("Malformed or oversized ClickHouse data");
+        }
         Self::new(
             Kind::Lost,
             "ClickHouse TCP connection lost. Check the outcome before retrying",
@@ -169,7 +177,7 @@ async fn hello(socket: &mut Socket, ch: &ClickHouseStoredConnection) -> Result<(
     put_text(&mut request, &ch.password);
     socket.stream.write_all(&request).await?;
     socket.stream.flush().await?;
-    let mut input = (&mut socket.stream).take(256 * 1024);
+    let mut input = reader(&mut socket.stream, 256 * 1024);
     match var(&mut input).await? {
         0 => {}
         2 => return Err(exception(&mut input).await?),
@@ -192,6 +200,7 @@ async fn hello(socket: &mut Socket, ch: &ClickHouseStoredConnection) -> Result<(
 struct Request {
     bytes: Vec<u8>,
     timezone: Option<klickhouse::Tz>,
+    compressed: bool,
 }
 
 fn request(
@@ -238,10 +247,24 @@ fn request(
             setting(key, value);
         }
     }
-    output.extend([0, 2, 0]); // settings terminator, Complete, uncompressed
+    let algorithm = super::settings::compression(ch);
+    let compressed = algorithm != "none";
+    if compressed {
+        put_text(&mut output, "network_compression_method");
+        output.push(1);
+        put_text(&mut output, algorithm);
+    }
+    output.extend([0, 2, u8::from(compressed)]); // settings terminator, Complete, compression
     put_text(&mut output, &sql);
-    output.extend([2, 0, 0, 0, 0]); // Data, empty table, BlockInfo, zero columns and rows
+    output.extend([2, 0]); // Data, empty table name
+    let end = [0, 0, 0]; // BlockInfo, zero columns and rows
+    if compressed {
+        compression::append(&mut output, algorithm, &end)?;
+    } else {
+        output.extend(end);
+    }
     Ok(Request {
+        compressed,
         bytes: output,
         timezone,
     })
@@ -260,7 +283,7 @@ pub(super) async fn query(
     let zone = request.timezone.or(socket.zone);
     socket.stream.write_all(&request.bytes).await?;
     socket.stream.flush().await?;
-    let mut input = (&mut socket.stream).take(limits.max_bytes as u64);
+    let mut input = reader(&mut socket.stream, limits.max_bytes as u64);
     let mut result = ClickHouseRows::default();
     let mut remaining = limits.max_bytes;
     loop {
@@ -269,25 +292,26 @@ pub(super) async fn query(
             remaining = limits.max_bytes;
         }
         match var(&mut input).await? {
-            1 => {
+            packet @ (1 | 7 | 8 | 10) => {
                 let _table = text(&mut input).await?;
-                columns::read(&mut input, &mut result, limits, &mut remaining, zone).await?;
-                output.flush(&mut result).await?;
-                if result.truncated.is_some() {
-                    return Ok(result);
+                let mut discard = ClickHouseRows::default();
+                let data = if packet == 1 {
+                    &mut result
+                } else {
+                    &mut discard
+                };
+                // Log blocks are uncompressed even on compressed connections.
+                if request.compressed && packet != 10 {
+                    compression::read(&mut input, data, limits, &mut remaining, zone).await?;
+                } else {
+                    columns::read(&mut input, data, limits, &mut remaining, zone).await?;
                 }
-            }
-            7 | 8 | 10 => {
-                // Totals, extremes and log blocks are separate from result rows.
-                let _table = text(&mut input).await?;
-                columns::read(
-                    &mut input,
-                    &mut ClickHouseRows::default(),
-                    limits,
-                    &mut remaining,
-                    zone,
-                )
-                .await?;
+                if packet == 1 {
+                    output.flush(&mut result).await?;
+                    if result.truncated.is_some() {
+                        return Ok(result);
+                    }
+                }
             }
             2 => return Err(exception(&mut input).await?),
             3 => {
@@ -347,7 +371,14 @@ mod tests {
         }
     }
 
-    async fn response(mut reply: Vec<u8>) -> Result<ClickHouseRows, Error> {
+    async fn response(reply: Vec<u8>) -> Result<ClickHouseRows, Error> {
+        response_with(&config(), reply).await
+    }
+
+    async fn response_with(
+        ch: &ClickHouseStoredConnection,
+        mut reply: Vec<u8>,
+    ) -> Result<ClickHouseRows, Error> {
         let (client, mut server) = tokio::io::duplex(4096);
         let mut socket = Socket {
             stream: BufReader::new(Box::new(client)),
@@ -363,7 +394,7 @@ mod tests {
         greeting.append(&mut reply);
         server.write_all(&greeting).await.unwrap();
         server.shutdown().await.unwrap();
-        hello(&mut socket, &config()).await.unwrap();
+        hello(&mut socket, ch).await.unwrap();
         let limits = Limits {
             max_rows: 10,
             max_bytes: 4096,
@@ -371,7 +402,7 @@ mod tests {
         };
         query(
             &mut socket,
-            &config(),
+            ch,
             "SELECT 1",
             Some("query-id"),
             limits,
@@ -379,6 +410,46 @@ mod tests {
             &mut super::super::driver::Output::Grid,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn compressed_data_crosses_frames_without_eating_the_next_packet() {
+        let mut ch = config();
+        for algorithm in ["lz4", "zstd"] {
+            ch.options.clickhouse_compression = Some(algorithm.into());
+            let mut block = vec![0, 1, 1];
+            put_text(&mut block, "note");
+            put_text(&mut block, "String");
+            put_text(&mut block, "snow 雪");
+            let mut packet = vec![1, 0];
+            for bytes in block.chunks(4) {
+                compression::append(&mut packet, algorithm, bytes).unwrap();
+            }
+            packet.extend([3, 0, 0, 0, 7, 0, 5]); // Progress, EndOfStream
+            let rows = response_with(&ch, packet.clone()).await.unwrap();
+            assert_eq!(rows.rows[0][0].as_deref(), Some("snow 雪"));
+            assert_eq!(rows.written_rows, Some(7));
+            packet[2] ^= 1;
+            assert_eq!(
+                response_with(&ch, packet).await.unwrap_err().kind,
+                Kind::Protocol
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_blocks_reject_oversized_expansion_and_trailing_data() {
+        let mut ch = config();
+        ch.options.clickhouse_compression = Some("lz4".into());
+        for body in [vec![0; 4097], vec![0; 4]] {
+            let mut packet = vec![1, 0];
+            compression::append(&mut packet, "lz4", &body).unwrap();
+            packet.push(5);
+            assert_eq!(
+                response_with(&ch, packet).await.unwrap_err().kind,
+                Kind::Protocol
+            );
+        }
     }
 
     #[tokio::test]

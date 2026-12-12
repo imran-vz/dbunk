@@ -145,6 +145,9 @@ fn request_url(
         query_pairs.clear();
         query_pairs.extend_pairs(pairs);
         query_pairs.append_pair("default_format", FORMAT);
+        if super::settings::compression(ch) == "gzip" {
+            query_pairs.append_pair("enable_http_compression", "1");
+        }
         if let Some(id) = query_id {
             query_pairs.append_pair("query_id", id);
         }
@@ -177,7 +180,13 @@ pub(super) async fn http(
     let ch = super::as_ch(connection).map_err(ClickHouseError::refused)?;
     let url = request_url(connection, query_id, user, session)?;
     let started = Instant::now();
-    let request = tokio::time::timeout(limits.timeout, super::http::request(ch, url))
+    let setup = ch
+        .options
+        .clickhouse_connect_timeout_ms
+        .map(super::driver::millis)
+        .unwrap_or(limits.timeout)
+        .min(limits.timeout);
+    let request = tokio::time::timeout(setup, super::http::request(ch, url))
         .await
         .map_err(|_| {
             ClickHouseError::new(
@@ -186,13 +195,26 @@ pub(super) async fn http(
             )
         })?
         .map_err(ClickHouseError::refused)?
-        .timeout(limits.timeout.saturating_sub(started.elapsed()))
-        .body(if output.streaming() {
-            // Avoid parsing Decimal and Int256 through a JSON floating point number.
-            format!("{query} FORMAT JSONCompactStringsEachRowWithNamesAndTypes")
-        } else {
-            query.to_owned()
-        });
+        .timeout(limits.timeout.saturating_sub(started.elapsed()));
+    let sql = if output.streaming() {
+        // Avoid parsing Decimal and Int256 through a JSON floating point number.
+        format!("{query} FORMAT JSONCompactStringsEachRowWithNamesAndTypes")
+    } else {
+        query.to_owned()
+    };
+    let request = if super::settings::compression(ch) == "gzip" {
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let bytes = gzip
+            .write_all(sql.as_bytes())
+            .and_then(|()| gzip.finish())
+            .map_err(|_| ClickHouseError::refused("Could not compress ClickHouse HTTP request"))?;
+        request
+            .header(reqwest::header::CONTENT_ENCODING, "gzip")
+            .body(bytes)
+    } else {
+        request.body(sql)
+    };
     let mut response = request.send().await.map_err(transport)?;
     let status = response.status();
     let written_rows = response
@@ -467,6 +489,32 @@ mod tests {
             }
         }
         reader.finish()
+    }
+
+    #[test]
+    fn transport_options_apply_to_generated_requests_without_overriding_server_settings() {
+        let record:StoredConnection=serde_json::from_value(serde_json::json!({
+            "engine":"ClickHouse","id":"h","name":"h","role":"","host":"db.local","port":8123,"user":"u","password":"","database":"events",
+            "options":{"clickhouseCompression":"GZIP","clickhouseSettings":"connect_timeout=4","clickhouseConnectTimeoutMs":2500,"clickhouseQueryTimeoutMs":3500,"clickhouseBrowseTimeoutMs":1200}
+        })).unwrap();
+        let driver = crate::clickhouse::driver::Driver::new(record.clone()).unwrap();
+        assert_eq!(
+            driver.browse_timeout(Duration::from_secs(5)),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            driver.query_timeout(Duration::from_secs(5)),
+            Duration::from_millis(3500)
+        );
+        for editor in [true, false] {
+            let url = request_url(&record, None, editor, None).unwrap();
+            let pairs = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(pairs["enable_http_compression"], "1");
+            assert_eq!(pairs.contains_key("connect_timeout"), editor);
+            assert!(!url.as_str().contains("2500"));
+        }
     }
 
     #[test]

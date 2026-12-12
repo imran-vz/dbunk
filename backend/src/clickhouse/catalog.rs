@@ -82,24 +82,35 @@ pub struct ClickHouseDictionary {
     pub status: Option<String>,
 }
 
-fn limits(max_rows: usize) -> Limits {
-    Limits {
-        max_rows,
-        max_bytes: CATALOG_BYTES,
-        timeout: CATALOG_TIMEOUT,
-    }
-}
-
 fn text(row: &[Option<String>], index: usize) -> String {
     row.get(index).cloned().flatten().unwrap_or_default()
 }
 
 pub(crate) async fn fetch(connection: &Driver) -> Result<ClickHouseCatalog, ClickHouseError> {
+    // Preserve the per-read defaults. An explicit metadata budget is
+    // shared across the database, table and dictionary requests.
+    let deadline = connection.catalog_deadline();
+    let limits = |max_rows| -> Result<Limits, ClickHouseError> {
+        let timeout = deadline
+            .map(|end| end.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or(CATALOG_TIMEOUT);
+        if timeout.is_zero() {
+            return Err(ClickHouseError::new(
+                bounded::ClickHouseErrorKind::Timeout,
+                "ClickHouse catalog read timed out",
+            ));
+        }
+        Ok(Limits {
+            max_rows,
+            max_bytes: CATALOG_BYTES,
+            timeout,
+        })
+    };
     let databases = bounded::run(
         connection,
         "SELECT name, engine FROM system.databases ORDER BY name",
         None,
-        limits(MAX_DATABASES),
+        limits(MAX_DATABASES)?,
     )
     .await?;
     let external = EXTERNAL_ENGINES
@@ -120,7 +131,7 @@ pub(crate) async fn fetch(connection: &Driver) -> Result<ClickHouseCatalog, Clic
              ORDER BY database, name"
         ),
         None,
-        limits(MAX_OBJECTS),
+        limits(MAX_OBJECTS)?,
     )
     .await?;
     let dictionaries = bounded::run(
@@ -128,7 +139,7 @@ pub(crate) async fn fetch(connection: &Driver) -> Result<ClickHouseCatalog, Clic
         "SELECT database, name, toString(status) AS status FROM system.dictionaries \
          ORDER BY database, name",
         None,
-        limits(MAX_OBJECTS),
+        limits(MAX_OBJECTS)?,
     )
     .await;
     // A lost connection fails the whole catalog; a refused privilege does not.

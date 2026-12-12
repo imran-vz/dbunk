@@ -297,7 +297,7 @@ impl Backend {
     ) -> Result<ClickHouseSession, ClickHouseError> {
         let authority = self.development().map_err(ClickHouseError::refused)?;
         let inner = Arc::downgrade(&self.0);
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let started = tokio::time::Instant::now();
         let resolved = self
             .development_call(move |state| async move {
                 Ok(async {
@@ -320,17 +320,25 @@ impl Backend {
                     let secrets = credentials::read_all_cached(&state.credentials, mode).await?;
                     let mut connection = connection;
                     connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
+                    let crate::StoredConnection::ClickHouse(ch) = &connection else {
+                        return Err("Not a ClickHouse connection".to_owned());
+                    };
+                    let deadline = started
+                        + ch.options
+                            .clickhouse_connect_timeout_ms
+                            .map(|n| Duration::from_millis(u64::from(n)))
+                            .unwrap_or(CONNECT_TIMEOUT);
                     let routed = bastions::route_probe(&state, connection, deadline)
                         .await
                         .map_err(|failure| route_failure(&failure))?;
-                    Ok((id, routed, state.pool.clone()))
+                    Ok((id, routed, state.pool.clone(), deadline))
                 }
                 .await)
             })
             .await
             .map_err(|_| ClickHouseError::refused("Native backend is closing"))?
             .map_err(ClickHouseError::refused)?;
-        let (id, (route, connection), pool) = resolved;
+        let (id, (route, connection), pool, deadline) = resolved;
         let session = ClickHouseSession(Arc::new(Session {
             id,
             policy: resolve_policy(connection.policy()),
@@ -346,19 +354,7 @@ impl Backend {
             running: std::sync::Mutex::new(HashMap::new()),
             sorting_keys: std::sync::Mutex::new(HashMap::new()),
         }));
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let limits = Limits {
-            max_rows: 1,
-            max_bytes: 4096,
-            timeout: remaining.max(Duration::from_millis(1)),
-        };
-        if let Err(error) = session
-            .0
-            .connection
-            .run("SELECT 1", None, limits, true)
-            .await
-            .and_then(|rows| crate::clickhouse::check_probe(&rows))
-        {
+        if let Err(error) = session.0.connection.probe(remaining(deadline)?).await {
             session.close().await;
             return Err(connect_failure(&error));
         }
@@ -637,16 +633,12 @@ impl ClickHouseSession {
                 return Ok(ClickHouseQueryOutcome::NeedsConfirmation(statements))
             }
         };
-        let limits = Limits {
-            max_rows: QUERY_MAX_ROWS,
-            max_bytes: QUERY_MAX_BYTES,
-            timeout: QUERY_TIMEOUT,
-        };
+        let deadline = tokio::time::Instant::now() + connection.query_timeout(QUERY_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
         let rows = running
             .wait(async {
                 let _guard = if changes_session {
-                    let guard = self.0.grid.write(QUERY_TIMEOUT).await?;
+                    let guard = self.0.grid.write(remaining(deadline)?).await?;
                     self.admit()?;
                     // Invalidate before dispatch: a lost response can still mean
                     // that a schema, row or session setting was changed.
@@ -654,6 +646,11 @@ impl ClickHouseSession {
                     Some(guard)
                 } else {
                     None
+                };
+                let limits = Limits {
+                    max_rows: QUERY_MAX_ROWS,
+                    max_bytes: QUERY_MAX_BYTES,
+                    timeout: remaining(deadline)?,
                 };
                 connection.run(sql, Some(query_id), limits, true).await
             })
@@ -692,10 +689,20 @@ impl ClickHouseSession {
         let connection = self.admit().map_err(|e| e.message)?;
         let id = uuid::Uuid::new_v4().to_string();
         let sql = format!("SELECT * FROM {}", object_source(database, table));
+        let deadline =
+            tokio::time::Instant::now() + connection.query_timeout(Duration::from_secs(3600));
         let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
         running
             .wait(async {
-                let _guard = self.0.grid.read(BROWSE_TIMEOUT).await?;
+                let _guard = self
+                    .0
+                    .grid
+                    .read(
+                        connection
+                            .browse_timeout(BROWSE_TIMEOUT)
+                            .min(remaining(deadline)?),
+                    )
+                    .await?;
                 connection
                     .export(
                         &sql,
@@ -703,7 +710,7 @@ impl ClickHouseSession {
                         Limits {
                             max_rows: 1_000_000,
                             max_bytes: 64 * 1024 * 1024,
-                            timeout: Duration::from_secs(3600),
+                            timeout: remaining(deadline)?,
                         },
                         sink,
                     )
@@ -730,7 +737,7 @@ impl ClickHouseSession {
         query_id: &str,
     ) -> Result<ClickHouseRows, ClickHouseError> {
         let connection = self.admit()?;
-        let deadline = tokio::time::Instant::now() + BROWSE_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + connection.browse_timeout(BROWSE_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
         running
             .wait(async {
@@ -811,7 +818,7 @@ impl ClickHouseSession {
         query_id: &str,
     ) -> Result<ClickHouseStructure, ClickHouseError> {
         let connection = self.admit()?;
-        let deadline = tokio::time::Instant::now() + STRUCTURE_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + connection.browse_timeout(STRUCTURE_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
         running
             .wait(async {

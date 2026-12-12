@@ -242,7 +242,21 @@ pub(crate) fn import_pair(key: &str, value: &str) -> Result<String, String> {
     }
 }
 
+pub(super) fn compression(ch: &ClickHouseStoredConnection) -> &'static str {
+    match ch.options.clickhouse_compression.as_deref() {
+        None => "none",
+        Some(s) if s.eq_ignore_ascii_case("none") => "none",
+        Some(s) if s.eq_ignore_ascii_case("gzip") && !ch.options.clickhouse_native => "gzip",
+        Some(s) if s.eq_ignore_ascii_case("lz4") && ch.options.clickhouse_native => "lz4",
+        Some(s) if s.eq_ignore_ascii_case("zstd") && ch.options.clickhouse_native => "zstd",
+        _ => "unsupported",
+    }
+}
+
 pub(super) fn validate(ch: &ClickHouseStoredConnection) -> Result<(), String> {
+    if compression(ch) == "unsupported" {
+        return Err("Use gzip for ClickHouse HTTP, lz4 or zstd for native TCP, or none".into());
+    }
     parse(ch.options.clickhouse_settings.as_deref())?;
     crate::dispatch::transport::validate_material(&ch.options, ch.use_https, true)?;
     if ch.options.clickhouse_native {

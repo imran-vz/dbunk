@@ -124,14 +124,26 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
 // Public surface — query execution
 // ---------------------------------------------------------------------------
 
-/// One-shot query used by probes and legacy operations. Never discard a
+/// A fresh authenticated probe has its own connection deadline, independent
+/// of the time allowed for editor statements.
+pub(crate) async fn ping(connection: &StoredConnection) -> Result<(), String> {
+    let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
+    let timeout = as_ch(connection)?
+        .options
+        .clickhouse_connect_timeout_ms
+        .map(driver::millis)
+        .unwrap_or(std::time::Duration::from_secs(10));
+    driver.probe(timeout).await.map_err(|e| e.message)
+}
+
+/// One-shot query used by legacy operations. Never discard a
 /// truncation marker when converting to the older string-only shape.
 pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<QueryResult, String> {
     let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
     let limits = bounded::Limits {
         max_rows: 10_000,
         max_bytes: 32 * 1024 * 1024,
-        timeout: std::time::Duration::from_secs(300),
+        timeout: driver.query_timeout(std::time::Duration::from_secs(300)),
     };
     let rows = driver
         .run(query, None, limits, true)
@@ -258,8 +270,8 @@ pub async fn fetch_table_structure(
     schema: &str,
     table: &str,
 ) -> Result<TableStructure, String> {
-    let deadline = tokio::time::Instant::now() + STRUCTURE_TIMEOUT;
     let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
+    let deadline = tokio::time::Instant::now() + driver.browse_timeout(STRUCTURE_TIMEOUT);
     fetch_table_structure_bounded(&driver, schema, table, None, deadline)
         .await
         .map_err(|error| error.message)
