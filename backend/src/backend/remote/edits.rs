@@ -284,6 +284,9 @@ impl Column {
         if !tds && (self.ty.contains('<') || self.user_type.is_some()) {
             return collection::encode(self, value, new);
         }
+        if !tds && self.key.is_some() && matches!(self.ty.as_str(), "counter" | "duration") {
+            return Err(UNSUPPORTED.into());
+        }
         self.scalar(tds, &self.ty, value, new)
     }
 
@@ -393,10 +396,15 @@ impl Column {
                     Ok(uuid.to_string())
                 }
             }
-            (false, "inet") => value
-                .parse::<std::net::IpAddr>()
-                .map(|ip| literal(&ip.to_string()))
-                .map_err(|_| invalid()),
+            (false, "inet") => {
+                let ip = value.parse::<std::net::IpAddr>().map_err(|_| invalid())?;
+                // InetAddress.getByName collapses a mapped IPv6 address to
+                // four bytes, which can select a different partition.
+                if matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) {
+                    return Err(UNSUPPORTED.into());
+                }
+                Ok(literal(&ip.to_string()))
+            }
             (
                 true,
                 "date" | "time" | "datetime" | "smalldatetime" | "datetime2" | "datetimeoffset",

@@ -3,17 +3,18 @@
 mod numeric;
 mod types;
 use super::{Column, INVALID, MAX_VALUE, UNSUPPORTED};
+use numeric::decimal_identity;
 pub(super) use numeric::number;
 use std::collections::HashSet;
 pub(super) use types::{bind, needs_schema, Type};
 
-const SYNTAX: &str = "Use JSON arrays for Cassandra lists, sets and tuples, or objects for maps and UDTs. Supply every tuple position and UDT field";
+const SYNTAX: &str = "Use arrays for lists, sets and tuples, objects for maps and UDTs, or [key, value] pairs for compound map keys. Supply every tuple position and UDT field";
 const EMPTY: &str = "An empty collection cannot safely guard a Cassandra row. Use NULL to clear it";
 const TOO_LARGE: &str =
     "Review Cassandra values with at most 4,096 entries and 64 KiB of encoded data";
 
 fn with_type<T>(column: &Column, f: impl FnOnce(&Type) -> Result<T, String>) -> Result<T, String> {
-    if column.key.is_some() || !column.writable {
+    if column.key.is_none() && !column.writable {
         return Err(UNSUPPORTED.into());
     }
     let parsed;
@@ -26,6 +27,18 @@ fn with_type<T>(column: &Column, f: impl FnOnce(&Type) -> Result<T, String>) -> 
     };
     if matches!(ty, Type::Scalar(_)) || !ty.editable() {
         return Err(UNSUPPORTED.into());
+    }
+    if column.key.is_some() {
+        // Tuples are implicitly frozen. Collections and UDTs must be
+        // explicitly frozen at the outermost level to make a single key.
+        let frozen = column
+            .ty
+            .trim_start()
+            .strip_prefix("frozen")
+            .is_some_and(|rest| rest.trim_start().starts_with('<'));
+        if (!frozen && !matches!(ty, Type::Tuple(_))) || !ty.key_safe() {
+            return Err(UNSUPPORTED.into());
+        }
     }
     f(ty)
 }
@@ -62,6 +75,27 @@ fn json_string(input: &mut &str) -> Result<String, String> {
 }
 
 pub(super) fn encode(column: &Column, value: &str, new: bool) -> Result<String, String> {
+    encode_as(column, value, new, false)
+}
+
+pub(super) fn clustering_identity(
+    column: &Column,
+    value: &str,
+    new: bool,
+    literal: &str,
+) -> Result<String, String> {
+    if column.ty == "decimal" {
+        return decimal_identity(value);
+    }
+    if (column.ty.contains('<') || column.user_type.is_some())
+        && with_type(column, |ty| Ok(ty.has_decimal()))?
+    {
+        return encode_as(column, value, new, true);
+    }
+    Ok(literal.to_owned())
+}
+
+fn encode_as(column: &Column, value: &str, new: bool, comparator: bool) -> Result<String, String> {
     if value.len() > MAX_VALUE {
         return Err(TOO_LARGE.into());
     }
@@ -73,6 +107,7 @@ pub(super) fn encode(column: &Column, value: &str, new: bool) -> Result<String, 
                 input: value,
                 column,
                 json,
+                comparator,
                 remaining: 4096,
             };
             let encoded = cursor.value(ty, true)?;
@@ -92,6 +127,7 @@ struct Cursor<'a> {
     input: &'a str,
     column: &'a Column,
     json: bool,
+    comparator: bool,
     remaining: usize,
 }
 
@@ -187,9 +223,42 @@ impl Cursor<'_> {
         ))
     }
 
+    // Keep scale in the literal, but compare map keys and set members as
+    // Cassandra does. Reparse only decimal-bearing members with the same
+    // bounded cursor. The comparator pass never recurses into another pass.
+    fn distinct_item(
+        &mut self,
+        ty: &Type,
+        object_key: bool,
+        seen: &mut HashSet<String>,
+    ) -> Result<String, String> {
+        let parse = |cursor: &mut Self| match ty {
+            Type::Scalar(s) => cursor.scalar(s, object_key),
+            _ => cursor.value(ty, false),
+        };
+        let mut compare = Self {
+            comparator: true,
+            ..*self
+        };
+        let item = parse(self)?;
+        let identity = if !self.comparator && ty.has_decimal() {
+            parse(&mut compare)?
+        } else {
+            item.clone()
+        };
+        if !seen.insert(identity) {
+            return Err("Duplicate Cassandra map key or set element".into());
+        }
+        Ok(item)
+    }
+
     fn collection(&mut self, ty: &Type, root: bool) -> Result<String, String> {
         let list = matches!(ty, Type::List(_) | Type::Vector(..));
-        let (open, close) = if list || (self.json && matches!(ty, Type::Set(_))) {
+        // JSON object names can only be strings. For compound keys use
+        // an array of [key, value] pairs without stringifying the key.
+        let pairs = self.json
+            && matches!(ty, Type::Map(key, _) if !matches!(key.as_ref(), Type::Scalar(_)));
+        let (open, close) = if list || pairs || (self.json && matches!(ty, Type::Set(_))) {
             ('[', ']')
         } else {
             ('{', '}')
@@ -198,7 +267,7 @@ impl Cursor<'_> {
         let mut items = Vec::new();
         let mut distinct = HashSet::new();
         if self.consume(close) {
-            if root || matches!(ty, Type::Vector(..)) {
+            if (root && self.column.key.is_none()) || matches!(ty, Type::Vector(..)) {
                 return Err(EMPTY.into());
             }
             return Ok(if list { "[]" } else { "{}" }.into());
@@ -207,23 +276,19 @@ impl Cursor<'_> {
             self.entry()?;
             let item = match ty {
                 Type::Map(key, ty) => {
-                    let Type::Scalar(key) = key.as_ref() else {
-                        return Err(UNSUPPORTED.into());
-                    };
-                    let name = self.scalar(key, true)?;
-                    if !distinct.insert(name.clone()) {
-                        return Err("Duplicate Cassandra map key".into());
+                    if pairs {
+                        self.require('[')?;
                     }
-                    self.require(':')?;
-                    format!("{name}:{}", self.value(ty, false)?)
-                }
-                Type::List(element) | Type::Vector(element, _) | Type::Set(element) => {
-                    let item = self.value(element, false)?;
-                    if !list && !distinct.insert(item.clone()) {
-                        return Err("Duplicate Cassandra set element".into());
+                    let name = self.distinct_item(key, !pairs, &mut distinct)?;
+                    self.require(if pairs { ',' } else { ':' })?;
+                    let value = self.value(ty, false)?;
+                    if pairs {
+                        self.require(']')?;
                     }
-                    item
+                    format!("{name}:{value}")
                 }
+                Type::Set(element) => self.distinct_item(element, false, &mut distinct)?,
+                Type::List(element) | Type::Vector(element, _) => self.value(element, false)?,
                 _ => return Err(UNSUPPORTED.into()),
             };
             items.push(item);
@@ -246,15 +311,18 @@ impl Cursor<'_> {
     fn scalar(&mut self, ty: &str, key: bool) -> Result<String, String> {
         self.input = self.input.trim_start();
         let integer = matches!(ty, "tinyint" | "smallint" | "int" | "bigint" | "varint");
-        let numeric =
-            integer || matches!(ty, "decimal" | "float" | "double" | "date" | "timestamp");
+        let numeric = integer
+            || matches!(
+                ty,
+                "decimal" | "float" | "double" | "date" | "timestamp" | "time"
+            );
         let temporal = matches!(ty, "date" | "time" | "timestamp");
         let token = if self.json
             && (key
                 || (!numeric && ty != "boolean")
                 || (matches!(
                     ty,
-                    "varint" | "decimal" | "double" | "float" | "date" | "timestamp"
+                    "varint" | "decimal" | "double" | "float" | "date" | "timestamp" | "time"
                 ) && self.input.starts_with('"')))
         {
             json_string(&mut self.input)?
@@ -282,12 +350,8 @@ impl Cursor<'_> {
                 return Err(INVALID.into());
             }
         }
-        if ty == "inet"
-            && token
-                .parse::<std::net::Ipv6Addr>()
-                .is_ok_and(|ip| ip.to_ipv4_mapped().is_some())
-        {
-            return Err(UNSUPPORTED.into());
+        if self.comparator && ty == "decimal" {
+            return decimal_identity(&token);
         }
         self.column.scalar(false, ty, &token, false)
     }

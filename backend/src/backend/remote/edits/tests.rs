@@ -463,7 +463,10 @@ fn cql_collections_reject_ambiguous_types_duplicates_and_non_literals() {
         ("set<int>", "[1,1]"),
         ("list<text>", "[null]"),
         ("list<text>", "[]"),
-        ("set<float>", "[0.1]"),
+        ("set<float>", "[0.1,0.10]"),
+        ("set<decimal>", "[1e1,10.00]"),
+        ("map<decimal,text>", r#"{"-0.0":"x","0":"y"}"#),
+        ("set<frozen<tuple<decimal,int>>>", "[[1.0,2],[1,2]]"),
         ("list<text>", r#"["\u0000"]"#),
         ("list<int>", "[1,]"),
         ("list<int>", "[1e2]"),
@@ -487,10 +490,18 @@ fn cql_collections_reject_ambiguous_types_duplicates_and_non_literals() {
     assert!(shape.columns["name"]
         .encode(false, &too_many, true)
         .is_err());
-    let mut shape = collection_shape("frozen<list<int>>");
-    let key = shape.columns.get_mut("name").unwrap();
-    key.key = Some((0, 0));
-    assert!(key.encode(false, "[1]", false).is_err());
+    for ty in [
+        "list<int>",
+        "map<text,int>",
+        "set<int>",
+        "frozen<tuple<duration,text>>",
+        "vector<float, 2>",
+    ] {
+        let mut shape = cql_columns();
+        let key = shape.columns.get_mut("tenant").unwrap();
+        key.ty = ty.into();
+        assert!(key.encode(false, "[1]", true).is_err());
+    }
 }
 
 #[test]
@@ -630,4 +641,148 @@ fn cql_vectors_and_numeric_inputs_do_not_round_or_admit_expressions() {
             .encode(false, raw, true)
             .is_err());
     }
+}
+
+fn keyed_shape(partition: &str, clustering: &str) -> Shape {
+    cql_shape(
+        rows(&[&["id"]]),
+        rows(&[
+            &["tenant", partition, "partition_key", "0"],
+            &["id", clustering, "clustering", "0"],
+            &["name", "text", "regular", "-1"],
+        ]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn frozen_udt_and_tuple_keys_bind_the_original_row_in_all_three_writes() {
+    let mut shape = keyed_shape("frozen<loc>", "frozen<tuple<int,text>>");
+    collection::bind(
+        &mut shape,
+        &rows(&[&["loc", "['city','zip']", "['text','int']"]]),
+    )
+    .unwrap();
+    let mut edit: RowsChange = change().into();
+    edit.rows[0][1] = Some("(7,'north')".into());
+    edit.rows[0][2] = Some(r#"{"city":'O''Brien',"zip":42}"#.into());
+    let key = r#"WHERE "tenant" = {"city":'O''Brien',"zip":42} AND "id" = (7,'north')"#;
+    let sql = plan::render(Cassandra, &shape, &edit).unwrap().0;
+    assert!(sql.contains(key));
+    assert!(sql.ends_with(r#"IF "name" = 'O''Brien ';"#));
+    edit.action = RowsAction::Delete;
+    let sql = plan::render(Cassandra, &shape, &edit).unwrap().0;
+    assert!(sql.contains(key));
+    assert!(sql.ends_with(r#"IF "name" = 'O''Brien ';"#));
+    edit.action = RowsAction::Insert;
+    edit.rows[0][1] = Some(r#"[7,"north"]"#.into());
+    edit.rows[0][2] = Some(r#"{"zip":42,"city":"O'Brien"}"#.into());
+    let sql = plan::render(Cassandra, &shape, &edit).unwrap().0;
+    assert!(sql.ends_with(
+        r#"VALUES ('O''Brien ', (7,'north'), {"city":'O''Brien',"zip":42}) IF NOT EXISTS;"#
+    ));
+    let mut duplicate = edit.rows[0].clone();
+    duplicate[1] = Some("(7,'north')".into());
+    duplicate[2] = Some(r#"{"city":'O''Brien',"zip":42}"#.into());
+    edit.rows.push(duplicate);
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .err()
+        .unwrap()
+        .contains("more than once"));
+    edit.action = RowsAction::Update {
+        values: vec![(1, None)],
+    };
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .err()
+        .unwrap()
+        .contains("cannot be changed"));
+}
+
+#[test]
+fn ordered_components_and_unordered_frozen_keys_have_distinct_identities() {
+    let mut edit: RowsChange = change().into();
+    edit.action = RowsAction::Insert;
+    let shape = keyed_shape("frozen<map<text,int>>", "frozen<set<int>>");
+    edit.rows[0][1] = Some("[10,2]".into());
+    edit.rows[0][2] = Some(r#"{"b":2,"a":1}"#.into());
+    let mut second = edit.rows[0].clone();
+    second[1] = Some("[2,10]".into());
+    second[2] = Some(r#"{"a":1,"b":2}"#.into());
+    edit.rows.push(second);
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .err()
+        .unwrap()
+        .contains("more than once"));
+    let ordered = keyed_shape("frozen<map<text,int>>", "frozen<list<int>>");
+    assert_eq!(plan::render(Cassandra, &ordered, &edit).unwrap().1.len(), 2);
+    edit.rows[1][1] = Some("[2,2]".into());
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .err()
+        .unwrap()
+        .contains("Duplicate"));
+}
+
+#[test]
+fn cql_decimal_identity_uses_partition_scale_and_clustering_comparison() {
+    let shape = keyed_shape("decimal", "tuple<text,decimal>");
+    let mut edit: RowsChange = change().into();
+    edit.action = RowsAction::Insert;
+    edit.rows[0][1] = Some(r#"["x","1.0"]"#.into());
+    edit.rows[0][2] = Some("2.0".into());
+    let mut second = edit.rows[0].clone();
+    second[1] = Some(r#"["x","1.00"]"#.into());
+    second[2] = Some("2.00".into());
+    edit.rows.push(second);
+    let (sql, statements) = plan::render(Cassandra, &shape, &edit).unwrap();
+    assert_eq!(statements.len(), 2);
+    assert!(sql.contains("('x',1.00), 2.00"));
+    edit.rows[1][2] = Some("20e-1".into());
+    assert!(plan::render(Cassandra, &shape, &edit)
+        .err()
+        .unwrap()
+        .contains("more than once"));
+}
+
+#[test]
+fn compound_map_keys_and_finite_float_members_round_trip_without_aliases() {
+    let shape = collection_shape("map<frozen<tuple<int,text>>,frozen<set<float>>>");
+    let column = &shape.columns["name"];
+    let json = r#"[[[42,"a'b"],[0.1,-2]]]"#;
+    let cql = "{(42,'a''b'):{-2.0,0.1}}";
+    assert_eq!(column.encode(false, json, true).unwrap(), cql);
+    assert_eq!(column.encode(false, cql, false).unwrap(), cql);
+    for invalid in [
+        r#"[[[42,"x"],[1]],[[42,"x"],[2]]]"#,
+        r#"[[[42,"x"],[0.1,0.100]]]"#,
+        r#"[[[42,"x"],[16777217]]]"#,
+        "{(42,'x'):{NaN}}",
+        "{(42,'x'):{1.0}} IF EXISTS",
+    ] {
+        assert!(column.encode(false, invalid, true).is_err());
+    }
+}
+
+#[test]
+fn scalar_key_aliases_preserve_time_precision_and_reject_address_collapse() {
+    let shape = keyed_shape("inet", "time");
+    let mut edit = change();
+    edit.row[1] = Some("'00:00:00.000000123'".into());
+    edit.row[2] = Some("::ffff:192.0.2.1".into());
+    assert!(statement(Cassandra, &shape, &edit).is_err());
+    edit.row[2] = Some("2001:db8::1".into());
+    let mut insert: RowsChange = edit.into();
+    insert.action = RowsAction::Insert;
+    let mut second = insert.rows[0].clone();
+    second[1] = Some("123".into());
+    second[2] = Some("2001:db8:0:0:0:0:0:1".into());
+    insert.rows.push(second);
+    assert!(plan::render(Cassandra, &shape, &insert)
+        .err()
+        .unwrap()
+        .contains("more than once"));
+    assert!(temporal::cql("time", "86400000000000").is_err());
+    assert_eq!(
+        temporal::cql("timestamp", "1970-01-01 01:00:00.001+0100").unwrap(),
+        "1"
+    );
 }

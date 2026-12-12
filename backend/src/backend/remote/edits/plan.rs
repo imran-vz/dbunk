@@ -141,11 +141,12 @@ impl<'a> Projection<'a> {
         })
     }
 
-    fn keys(&self, row: &[Option<String>], insert: bool) -> Result<String, String> {
+    fn keys(&self, row: &[Option<String>], insert: bool) -> Result<(String, Vec<String>), String> {
         let Some(key) = &self.key else {
-            return Ok(String::new());
+            return Ok((String::new(), Vec::new()));
         };
         let mut predicates = Vec::new();
+        let mut identity = Vec::with_capacity(key.len());
         let mut bytes = 0;
         for &i in key {
             let (name, spec) = &self.columns[i];
@@ -154,15 +155,28 @@ impl<'a> Projection<'a> {
             if bytes > MAX_SQL / 4 {
                 return Err("The primary key is too large to review".into());
             }
-            predicates.push(if insert {
-                // Duplicate detection must use the PK's collation even when
-                // the loaded text would compare differently byte-for-byte.
-                format!("{name} = {}", spec.encode(self.tds, value, true)?)
+            if self.tds {
+                let predicate = if insert {
+                    format!("{name} = {}", spec.encode(true, value, true)?)
+                } else {
+                    spec.compare(true, name, value)?
+                };
+                identity.push(predicate.clone());
+                predicates.push(predicate);
             } else {
-                spec.compare(self.tds, name, value)?
-            });
+                // Cassandra hashes the actual partition-key bytes but
+                // locates clustering rows with the typed comparator. Keep
+                // components separate and never put an identity in CQL.
+                let literal = spec.encode(false, value, insert)?;
+                identity.push(if matches!(spec.key, Some((1, _))) {
+                    collection::clustering_identity(spec, value, insert, &literal)?
+                } else {
+                    literal.clone()
+                });
+                predicates.push(format!("{name} = {literal}"));
+            }
         }
-        Ok(predicates.join(" AND "))
+        Ok((predicates.join(" AND "), identity))
     }
 
     fn insert(&self, row: &[Option<String>], keys: &str) -> Result<String, String> {
@@ -340,7 +354,7 @@ pub(super) fn render(
     for (i, row) in change.rows.iter().enumerate() {
         let number = i + 1;
         let at_row = |error: String| format!("Row {number}: {error}");
-        let keys = table
+        let (keys, identity) = table
             .keys(row, matches!(change.action, RowsAction::Insert))
             .map_err(at_row)?;
         let statement = match &change.action {
@@ -351,7 +365,7 @@ pub(super) fn render(
         let Some(statement) = statement.map_err(at_row)? else {
             continue;
         };
-        if !keys.is_empty() && !seen.insert(keys) {
+        if !identity.is_empty() && !seen.insert(identity) {
             return Err(at_row("A primary key occurs more than once".into()));
         }
         let start = source.len() + usize::from(!source.is_empty());

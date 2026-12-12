@@ -2,6 +2,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
 use num_bigint::BigInt;
 use scylla::deserialize::{row::ColumnIterator, value::DeserializeValue};
+use scylla::serialize::{value::SerializeValue, writers::CellWriter};
 use scylla::value::CqlValue;
 use std::fmt::{self, Write};
 
@@ -10,6 +11,7 @@ pub(super) fn decode(
     mut remaining: usize,
 ) -> Result<Option<Vec<Option<String>>>, String> {
     let mut cells = Vec::with_capacity(row.columns_remaining());
+    let mut scratch = Vec::new();
     for column in row {
         let column = column.map_err(|_| "Invalid Cassandra result column")?;
         let Some(slice) = column.slice else {
@@ -21,13 +23,55 @@ pub(super) fn decode(
         }
         let value = CqlValue::deserialize(column.spec.typ(), Some(slice))
             .map_err(|_| format!("Could not decode Cassandra column {}", column.index + 1))?;
-        let Some(cell) = render(value, remaining) else {
+        // A short tuple/UDT is padded with NULL by the driver. Its wire
+        // bytes can hash to a different partition than explicit trailing
+        // NULLs. Preserve the raw bytes rather than offering a lossy key.
+        let raw = slice.as_slice();
+        let exact = match &value {
+            CqlValue::Boolean(_) => matches!(raw, [0 | 1]),
+            CqlValue::Tuple(_)
+            | CqlValue::UserDefinedType { .. }
+            | CqlValue::List(_)
+            | CqlValue::Set(_)
+            | CqlValue::Map(_) => {
+                scratch.clear();
+                value
+                    .serialize(
+                        column.spec.typ(),
+                        CellWriter::new_without_size(&mut scratch),
+                    )
+                    .is_ok()
+                    && scratch.as_slice() == raw
+            }
+            _ => true,
+        };
+        let cell = if exact {
+            render(value, remaining)
+        } else {
+            render_raw(raw, remaining)
+        };
+        let Some(cell) = cell else {
             return Ok(None);
         };
         remaining -= cell.len();
         cells.push(Some(cell));
     }
     Ok(Some(cells))
+}
+
+// Intentionally outside the typed literal grammar.
+fn render_raw(raw: &[u8], limit: usize) -> Option<String> {
+    let size = raw.len().checked_mul(2)?.checked_add(7)?;
+    if size > limit {
+        return None;
+    }
+    let mut text = String::with_capacity(size);
+    text.push_str("raw(0x");
+    for byte in raw {
+        write!(text, "{byte:02x}").ok()?;
+    }
+    text.push(')');
+    Some(text)
 }
 
 struct Cell {
@@ -54,6 +98,17 @@ fn render(value: CqlValue, limit: usize) -> Option<String> {
     Some(cell.text)
 }
 
+// Decimal and varint text cannot retain redundant sign extension.
+// The driver's binary display preserves it and stays outside edit syntax.
+fn exact_integer(bytes: &[u8]) -> bool {
+    match bytes {
+        [] => false,
+        [0, next, ..] if *next < 0x80 => false,
+        [0xff, next, ..] if *next >= 0x80 => false,
+        _ => bytes.len() <= 4096,
+    }
+}
+
 impl Cell {
     // Driver Display falls back to placeholders for out-of-range temporal
     // values and leaves UDT field identifiers unquoted. Descend into every
@@ -62,20 +117,17 @@ impl Cell {
         if depth > 32 {
             return Err(fmt::Error);
         }
-        const MAX_INTEGER_BYTES: usize = 4096;
         match value {
             CqlValue::Text(s) | CqlValue::Ascii(s) if depth == 0 => self.write_str(s),
             CqlValue::Inet(ip) if depth == 0 => write!(self, "{ip}"),
-            CqlValue::Varint(n) if n.as_signed_bytes_be_slice().len() <= MAX_INTEGER_BYTES => {
+            CqlValue::Varint(n) if exact_integer(n.as_signed_bytes_be_slice()) => {
                 write!(
                     self,
                     "{}",
                     BigInt::from_signed_bytes_be(n.as_signed_bytes_be_slice())
                 )
             }
-            CqlValue::Decimal(d)
-                if d.as_signed_be_bytes_slice_and_exponent().0.len() <= MAX_INTEGER_BYTES =>
-            {
+            CqlValue::Decimal(d) if exact_integer(d.as_signed_be_bytes_slice_and_exponent().0) => {
                 let (bytes, scale) = d.as_signed_be_bytes_slice_and_exponent();
                 self.write_str(&decimal(bytes, scale))
             }
@@ -205,6 +257,43 @@ mod tests {
         assert!(decode(row, 3).unwrap().is_none());
         let short = ColumnIterator::new(&specs, FrameSlice::new_borrowed(&bytes[..15]));
         assert!(decode(short, 4).is_err());
+    }
+
+    #[test]
+    fn short_tuples_and_noncanonical_scalars_are_never_retargeted() {
+        use scylla::deserialize::FrameSlice;
+        use scylla::frame::response::result::{ColumnSpec, ColumnType, NativeType, TableSpec};
+        let table = TableSpec::borrowed("ks", "t");
+        let tuple = ColumnType::Tuple(vec![
+            ColumnType::Native(NativeType::Int),
+            ColumnType::Native(NativeType::Text),
+        ]);
+        let specs = [
+            ColumnSpec::borrowed("short", tuple.clone(), table.clone()),
+            ColumnSpec::borrowed("full", tuple, table.clone()),
+            ColumnSpec::borrowed("flag", ColumnType::Native(NativeType::Boolean), table),
+        ];
+        let mut bytes = Vec::new();
+        for n in [8i32, 4, 7, 12, 4, 7, -1, 1] {
+            bytes.extend_from_slice(&n.to_be_bytes());
+        }
+        bytes.push(2);
+        let row = ColumnIterator::new(&specs, FrameSlice::new_borrowed(&bytes));
+        assert_eq!(
+            decode(row, 256).unwrap().unwrap(),
+            vec![
+                Some("raw(0x0000000400000007)".into()),
+                Some("(7,null)".into()),
+                Some("raw(0x02)".into()),
+            ]
+        );
+        let n = CqlVarint::from_signed_bytes_be(vec![0, 7]);
+        assert_eq!(
+            render(CqlValue::Varint(n), 64).unwrap(),
+            "blobAsVarint(0x0007)"
+        );
+        assert!(exact_integer(&[0, 0x80]));
+        assert!(!exact_integer(&[0xff, 0xff]));
     }
 
     #[test]

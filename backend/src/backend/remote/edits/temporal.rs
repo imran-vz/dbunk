@@ -49,14 +49,26 @@ pub(super) fn cql(ty: &str, value: &str) -> Result<String, String> {
                 .strip_prefix('\'')
                 .and_then(|s| s.strip_suffix('\''))
                 .unwrap_or(value);
-            let time = time.parse::<NaiveTime>().map_err(|_| INVALID)?;
+            let time = if let Ok(nanos) = time.parse::<u64>() {
+                let seconds = u32::try_from(nanos / 1_000_000_000).map_err(|_| INVALID)?;
+                NaiveTime::from_num_seconds_from_midnight_opt(
+                    seconds,
+                    (nanos % 1_000_000_000) as u32,
+                )
+                .ok_or(INVALID)?
+            } else {
+                time.parse::<NaiveTime>().map_err(|_| INVALID)?
+            };
             Ok(literal(&exact_time(time, 9)?))
         }
         "timestamp" => {
             if let Ok(ms) = value.parse::<i64>() {
                 return Ok(ms.to_string());
             }
-            let date = DateTime::parse_from_rfc3339(value).map_err(|_| INVALID)?;
+            let date = DateTime::parse_from_rfc3339(value)
+                .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f%z"))
+                .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
+                .map_err(|_| INVALID)?;
             let ns = date.timestamp_subsec_nanos();
             if ns >= 1_000_000_000 || !ns.is_multiple_of(1_000_000) {
                 return Err(INVALID.into());

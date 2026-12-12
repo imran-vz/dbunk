@@ -96,9 +96,9 @@ impl Type {
     pub(super) fn editable(&self) -> bool {
         match self {
             Self::Scalar(ty) => ty != "counter",
-            Self::Set(item) => item.distinct(),
+            Self::Set(item) => item.key_safe(),
             Self::List(item) => item.editable(),
-            Self::Map(key, value) => key.distinct() && value.editable(),
+            Self::Map(key, value) => key.key_safe() && value.editable(),
             Self::Vector(item, width) => {
                 (1..=4096).contains(width)
                     && matches!(item.as_ref(), Self::Scalar(ty) if matches!(ty.as_str(),"tinyint"|"smallint"|"int"|"bigint"|"float"|"double"))
@@ -108,11 +108,28 @@ impl Type {
         }
     }
 
-    fn distinct(&self) -> bool {
-        // Sets and map keys need a one-to-one canonical spelling. Decimal
-        // scale, floating-point aliases and compound comparators can disagree
-        // with string equality.
-        matches!(self, Self::Scalar(ty) if !matches!(ty.as_str(),"decimal"|"float"|"double"|"duration"|"counter"))
+    // Tuple components and fields of a frozen type are serialized as one
+    // value. Duration, counters and vectors have no supported key comparator.
+    pub(super) fn key_safe(&self) -> bool {
+        match self {
+            Self::Scalar(ty) => !matches!(ty.as_str(), "duration" | "counter"),
+            Self::Vector(..) => false,
+            Self::Set(item) | Self::List(item) => item.key_safe(),
+            Self::Map(key, value) => key.key_safe() && value.key_safe(),
+            Self::Tuple(fields) => fields.iter().all(Self::key_safe),
+            Self::Udt { fields, .. } => fields.iter().all(|(_, field)| field.key_safe()),
+        }
+    }
+
+    pub(super) fn has_decimal(&self) -> bool {
+        match self {
+            Self::Scalar(ty) => ty == "decimal",
+            Self::Vector(..) => false,
+            Self::Set(item) | Self::List(item) => item.has_decimal(),
+            Self::Map(key, value) => key.has_decimal() || value.has_decimal(),
+            Self::Tuple(fields) => fields.iter().any(Self::has_decimal),
+            Self::Udt { fields, .. } => fields.iter().any(|(_, field)| field.has_decimal()),
+        }
     }
 }
 

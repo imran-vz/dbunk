@@ -77,6 +77,21 @@ impl Decimal {
     }
 }
 
+// Equality in Cassandra's decimal comparator ignores scale. This is a
+// comparison key only, never a replacement for the submitted CQL literal.
+pub(super) fn decimal_identity(value: &str) -> Result<String, String> {
+    if value.len() > MAX_DIGITS {
+        return Err(INVALID.into());
+    }
+    let number = Decimal::parse(value)?;
+    let (negative, digits, scale) = number.normalized();
+    if digits.is_empty() {
+        return Ok("0".into());
+    }
+    let sign = if negative { "-" } else { "" };
+    Ok(format!("{sign}{digits}e{}", -scale))
+}
+
 pub(in super::super) fn number(ty: &str, value: &str) -> Result<String, String> {
     if value.len() > MAX_DIGITS {
         return Err(INVALID.into());
