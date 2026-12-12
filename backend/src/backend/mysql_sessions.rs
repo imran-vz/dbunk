@@ -33,6 +33,7 @@ use std::time::Duration;
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
+use super::grid_changes::{Change, Outcome, Review};
 use super::{Backend, StatementClassSummary};
 use crate::schema_edit::{SchemaBaseline, SchemaDraft, SchemaEditPreview, SessionApply};
 use crate::{credentials, storage, StoredConnection};
@@ -264,6 +265,8 @@ enum Request {
     },
     /// Plan 033: apply a reviewed schema edit on a dedicated connection.
     SchemaApply(Box<SchemaApplyRequest>),
+    GridReview(uuid::Uuid, Box<Change>),
+    GridApply(Box<Review>),
 }
 
 struct SchemaApplyRequest {
@@ -281,6 +284,8 @@ enum Reply {
     Definition(String),
     SchemaBaseline(Box<SchemaBaseline>),
     SchemaApply(SessionApply),
+    GridReview(Box<Review>),
+    GridApply(Outcome),
 }
 
 type Envelope = (
@@ -295,8 +300,8 @@ struct Tracker {
     /// Queued ids; `true` once cancelled.
     queued: HashMap<u64, bool>,
     running: Option<u64>,
-    /// Stops the running schema apply, which runs on its own connection:
-    /// `KILL QUERY` on the session thread would not reach it.
+    /// Schema apply uses a dedicated connection. Grid transactions need
+    /// cancellation across the whole sequence, even between statements.
     stop_apply: Option<watch::Sender<bool>>,
 }
 
@@ -356,6 +361,7 @@ struct Shared {
     requests: mpsc::Sender<Envelope>,
     retire: watch::Sender<bool>,
     status: watch::Receiver<MySqlSessionStatus>,
+    epoch: watch::Receiver<uuid::Uuid>,
     /// Side connection target for `KILL QUERY`; the route stays up while the
     /// worker lives.
     cancel: (MySqlConnectOptions, u64),
@@ -365,6 +371,44 @@ struct Shared {
 }
 
 impl MySqlSession {
+    /// Any editor command, applied schema edit or consumed row review
+    /// changes this generation. A reconnect always creates a new one.
+    pub fn data_epoch(&self) -> uuid::Uuid {
+        *self.0.epoch.borrow()
+    }
+
+    pub async fn review_rows(
+        &self,
+        request: MySqlRequestId,
+        change: Change,
+    ) -> Result<Review, String> {
+        change.validate()?;
+        let request_body = Request::GridReview(self.data_epoch(), Box::new(change));
+        match self
+            .request(request.0, request_body)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Reply::GridReview(review) => Ok(*review),
+            _ => unreachable!("grid review reply"),
+        }
+    }
+
+    pub async fn apply_rows(
+        &self,
+        request: MySqlRequestId,
+        review: Review,
+    ) -> Result<Outcome, String> {
+        match self
+            .request(request.0, Request::GridApply(Box::new(review)))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            Reply::GridApply(outcome) => Ok(outcome),
+            _ => unreachable!("grid apply reply"),
+        }
+    }
+
     pub fn connection_id(&self) -> &str {
         &self.0.connection_id
     }

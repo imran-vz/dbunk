@@ -1,5 +1,7 @@
 //! The session worker: owns the connection and its SSH route, runs one
 //! request at a time and closes for good on failure or retirement.
+mod grid;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -119,12 +121,14 @@ pub(super) fn spawn(
     let (status, observe) = watch::channel(MySqlSessionStatus::Open);
     let tracker = Arc::new(Mutex::new(Tracker::default()));
     let kill = (opened.options.clone(), opened.session.thread);
+    let (epoch, generation) = watch::channel(uuid::Uuid::new_v4());
     let shared = Arc::new(Shared {
         connection_id: opened.connection_id.clone(),
         server: opened.session.server.clone(),
         requests,
         retire,
         status: observe,
+        epoch: generation,
         cancel: kill.clone(),
         socket_directory: opened
             .bridge
@@ -136,6 +140,8 @@ pub(super) fn spawn(
     let owner = inner.clone();
     let default_database = opened.session.server.database.clone();
     let worker = Worker {
+        epoch,
+        pages: Default::default(),
         connection: opened.session.connection,
         connection_id: opened.connection_id,
         resolved: opened.resolved,
@@ -159,6 +165,8 @@ pub(super) fn spawn(
 }
 
 struct Worker {
+    epoch: watch::Sender<uuid::Uuid>,
+    pages: grid::Pages,
     connection: MySqlConnection,
     connection_id: String,
     /// Secret and route applied; used for policy and the shared introspection.
@@ -196,21 +204,41 @@ impl Worker {
             };
             // A cancelled request never runs; neither does one whose caller
             // is gone.
-            if !self.tracker.lock().await.start(id) {
+            let mut tracker = self.tracker.lock().await;
+            if !tracker.start(id) {
                 let _ = reply.send(Err(MySqlSessionError::Cancelled));
                 continue;
             }
             if reply.is_closed() {
-                self.tracker.lock().await.finish(id);
+                tracker.finish(id);
                 continue;
             }
+            // Install this under the same lock as start(). A cancellation
+            // between validation and the first write must not be missed.
+            let grid_stop = if matches!(&request, Request::GridReview(..) | Request::GridApply(_)) {
+                let (stop, stopped) = watch::channel(false);
+                tracker.stop_apply = Some(stop);
+                Some(stopped)
+            } else {
+                None
+            };
+            drop(tracker);
+            if matches!(&request, Request::Query { .. } | Request::SchemaApply(_)) {
+                self.advance_epoch();
+            }
+            let grid_count = match &request {
+                Request::GridApply(review) => Some(review.count()),
+                _ => None,
+            };
             // A schema apply runs on its own connection and its DDL may
             // already be committing; abandoning it would skip the audit and
             // hide the outcome, so it always runs to completion. Retirement
             // (and a cancel, through the tracker) stops it instead: the
             // running statement gets `KILL QUERY` and no further one runs,
             // and retirement takes effect once it reports.
-            let outcome = if let Request::SchemaApply(edit) = request {
+            let outcome = if let Some(stopped) = grid_stop {
+                self.grid(request, stopped, &mut retired).await
+            } else if let Request::SchemaApply(edit) = request {
                 let (stop, stopped) = watch::channel(false);
                 self.tracker.lock().await.stop_apply = Some(stop.clone());
                 let work = self.schema_apply(*edit, stopped);
@@ -253,7 +281,17 @@ impl Worker {
                     self.status
                         .send_replace(MySqlSessionStatus::Closed(Some(reason.clone())));
                     // Unknown protocol state: drop without COM_QUIT.
-                    let _ = reply.send(Err(MySqlSessionError::Closed(Some(reason))));
+                    let response = if let Some(total) = grid_count {
+                        Ok(Reply::GridApply(super::Outcome {
+                            applied: 0,
+                            total,
+                            error: Some(format!("{reason}. Check the stored rows before retrying")),
+                            uncertain: true,
+                        }))
+                    } else {
+                        Err(MySqlSessionError::Closed(Some(reason)))
+                    };
+                    let _ = reply.send(response);
                     return;
                 }
             }
@@ -293,7 +331,9 @@ impl Worker {
                     ))),
                 }
             }
-            Request::SchemaApply(_) => unreachable!("handled by the run loop"),
+            Request::SchemaApply(_) | Request::GridApply(_) | Request::GridReview(..) => {
+                unreachable!("handled by the run loop")
+            }
             request => self.bounded_metadata(request).await,
         }
     }
@@ -401,7 +441,11 @@ impl Worker {
                 .map(|baseline| Reply::SchemaBaseline(Box::new(baseline)))
                 .map_err(|error| Failure::Request(MySqlSessionError::Database(error)))
             }
-            Request::Query { .. } | Request::Structure { .. } | Request::SchemaApply(_) => {
+            Request::Query { .. }
+            | Request::Structure { .. }
+            | Request::SchemaApply(_)
+            | Request::GridApply(_)
+            | Request::GridReview(..) => {
                 unreachable!("handled before the bounded metadata path")
             }
         }
@@ -486,6 +530,19 @@ impl Worker {
             .map_err(Failure::from_sqlx)?;
         let mut result = page(collector.finish(elapsed(started)), limit);
         result.approximate = order.approximate;
+        if result.columns.is_empty() {
+            let description = self
+                .connection
+                .describe(sql.as_str())
+                .await
+                .map_err(Failure::from_sqlx)?;
+            result.columns = description
+                .columns()
+                .iter()
+                .map(|column| column.name().to_owned())
+                .collect();
+        }
+        self.pages.remember(database, table, &result);
         Ok(result)
     }
 
@@ -1093,8 +1150,7 @@ pub(super) async fn cancel(
             Target::Running => tracker.stop_apply.clone(),
         }
     };
-    // A schema apply's statement runs on its own connection; its executor
-    // sends the `KILL QUERY` to that thread.
+    // Schema and grid executors own the cancellation of multi-step work.
     if let Some(stop) = stop_apply {
         stop.send_replace(true);
         return Ok(MySqlCancel::Interrupted);
