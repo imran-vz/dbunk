@@ -16,6 +16,47 @@ fn id() -> String {
     Uuid::new_v4().to_string()
 }
 
+fn designed_table(
+    dialect: structure_diff::Dialect,
+    namespace: &str,
+    name: &str,
+) -> Result<String, String> {
+    use structure_diff::{
+        create::{Column, Initial, Key, Table},
+        Dialect::*,
+    };
+    let (ty, label, key) = match dialect {
+        Postgres => ("bigint", "text", Key::Primary),
+        Mysql => ("int", "varchar(64)", Key::Primary),
+        Sqlite => ("INTEGER", "TEXT", Key::Primary),
+        ClickHouse => ("UInt64", "String", Key::Sorting),
+        SqlServer => ("int", "nvarchar(60)", Key::Primary),
+        Cassandra => ("int", "text", Key::Partition),
+    };
+    Table {
+        dialect,
+        namespace: namespace.into(),
+        name: name.into(),
+        columns: vec![
+            Column {
+                name: "id".into(),
+                data_type: ty.into(),
+                nullable: false,
+                key,
+                initial: (dialect == Postgres).then_some(Initial::Identity),
+            },
+            Column {
+                name: "label".into(),
+                data_type: label.into(),
+                nullable: true,
+                key: Key::None,
+                initial: (dialect == Postgres).then(|| Initial::Text("O'Brien".into())),
+            },
+        ],
+    }
+    .statement()
+}
+
 #[tokio::main(worker_threads = 3)]
 async fn main() -> Result<(), String> {
     if env::var("DBUNK_ADAPTER_FIXTURE").as_deref() != Ok("disposable-loopback") {
@@ -28,6 +69,23 @@ async fn main() -> Result<(), String> {
         .parse::<u16>()
         .map_err(|_| "invalid port")?;
     let secret = env::var("DBUNK_FIXTURE_SECRET").map_err(|_| "Missing fixture credential")?;
+    if kind == "postgres" {
+        let ddl = designed_table(structure_diff::Dialect::Postgres, "public", "designed")?;
+        let client = debug::dial(port, &secret).await?;
+        client
+            .batch_execute(&ddl)
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = client
+            .query_one(
+                "INSERT INTO public.designed DEFAULT VALUES RETURNING id,label",
+                &[],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(row.get::<_, i64>(0), 1);
+        assert_eq!(row.get::<_, String>(1), "O'Brien");
+    }
     if kind == "postgres-debug" {
         return tokio::time::timeout(
             std::time::Duration::from_secs(35),
@@ -136,7 +194,7 @@ async fn main() -> Result<(), String> {
         let result = session
             .execute(
                 session.ticket(),
-                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)".into(),
+                designed_table(structure_diff::Dialect::Sqlite, "main", "items")?,
                 true,
             )
             .await
@@ -1074,7 +1132,15 @@ async fn main() -> Result<(), String> {
                     .map_err(|e| format!("{name}: {e}"))?;
             }
             let table = format!("items_{}", kind.replace('-', "_"));
-            session.query(format!("CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(64)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
+            session
+                .query(
+                    designed_table(structure_diff::Dialect::Mysql, "dbunk", &table)?,
+                    Some("dbunk".into()),
+                    true,
+                    session.request_id(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             if kind == "mysql-failover" {
                 session.query("CREATE TABLE seed_route(id INT PRIMARY KEY AUTO_INCREMENT, label VARCHAR(64) NOT NULL) ENGINE=InnoDB".into(),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
                 exercise_seed(&backend, session.connection_id()).await?;
@@ -1571,7 +1637,7 @@ async fn main() -> Result<(), String> {
                 }
             }
             let table = format!("grid_{}", kind.replace('-', "_"));
-            let ddl=format!("CREATE TABLE default.{table} (id UInt64, label Nullable(String)) ENGINE=MergeTree ORDER BY id");
+            let ddl = designed_table(structure_diff::Dialect::ClickHouse, "default", &table)?;
             session
                 .query(&ddl, true, &id())
                 .await
@@ -1941,13 +2007,21 @@ async fn main() -> Result<(), String> {
                 "sqlserver-strict" => "items_strict",
                 _ => "items",
             };
+            let designed = if kind.starts_with("cassandra") {
+                designed_table(structure_diff::Dialect::Cassandra, "dbunk", "items")?
+            } else {
+                format!(
+                    "{}\nGO\nINSERT INTO dbo.items VALUES(1,N'before')",
+                    designed_table(structure_diff::Dialect::SqlServer, "dbo", "items")?
+                )
+            };
             let (db, setup) = if kind.starts_with("cassandra") {
                 ("dbunk",vec![
               "CREATE KEYSPACE dbunk WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
-              "CREATE TABLE dbunk.items (id int PRIMARY KEY, label text)",
+              designed.as_str(),
               "INSERT INTO dbunk.items (id,label) VALUES (1,'before')"])
             } else {
-                ("dbo",vec!["CREATE TABLE dbo.items(id int PRIMARY KEY, label nvarchar(60))\nGO\nINSERT INTO dbo.items VALUES(1,N'before')"])
+                ("dbo", vec![designed.as_str()])
             };
             for source in setup {
                 let owned = source.replace("items", table);

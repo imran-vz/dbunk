@@ -130,7 +130,7 @@ fn signature(db: Dialect, kind: Kind, data: &[u8]) -> Option<[u8; 32]> {
     Some(Sha256::digest(serde_json::to_vec(&item).ok()?).into())
 }
 
-fn quote(db: Dialect, name: &str) -> String {
+pub(super) fn quote(db: Dialect, name: &str) -> String {
     match db {
         Dialect::Mysql => quote_backtick(name),
         Dialect::ClickHouse => quote_identifier(name),

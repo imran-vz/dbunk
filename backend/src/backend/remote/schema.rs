@@ -81,7 +81,7 @@ fn cql_type(spec: &str) -> Option<String> {
 
 // No free-form SQL fragments in structural fields. Extra database-specific
 // clauses can be added to the generated statement in the query editor.
-fn data_type(tds: bool, spec: &str) -> Result<String, String> {
+pub(in crate::backend) fn data_type(tds: bool, spec: &str) -> Result<String, String> {
     let spec = spec.trim().to_ascii_lowercase();
     if !tds {
         return cql_type(&spec).ok_or_else(|| {

@@ -1,6 +1,7 @@
 //! Offline, directional table comparison. Snapshots own bounded, typed
 //! catalog observations only. This module has no session or execution API.
 mod capture;
+pub mod create;
 mod objects;
 mod postgres;
 mod selection;
@@ -21,8 +22,8 @@ const INVALID: &str = "Table metadata is incomplete or contains duplicate names"
 const DIRECTION: &str =
     "Bring target toward source. Additions are source-only. Removals are target-only.";
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-enum Dialect {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Dialect {
     #[serde(rename = "SQLite")]
     Sqlite,
     #[serde(rename = "MySQL")]

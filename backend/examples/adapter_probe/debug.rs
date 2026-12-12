@@ -2,7 +2,7 @@
 use dbunk_lib::backend::pg_debug::DebugCommand::*;
 use tokio_postgres::{Client, NoTls};
 
-async fn dial(port: u16, password: &str) -> Result<Client, String> {
+pub(super) async fn dial(port: u16, password: &str) -> Result<Client, String> {
     let (client, connection) = tokio_postgres::Config::new()
         .host("127.0.0.1")
         .port(port)

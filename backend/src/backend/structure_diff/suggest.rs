@@ -11,7 +11,7 @@ use crate::{quote_backtick, quote_double};
 #[derive(Clone)]
 pub(super) struct Scalar {
     position: usize,
-    spec: String,
+    pub(super) spec: String,
     default: Option<String>,
 }
 
