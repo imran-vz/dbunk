@@ -6,12 +6,12 @@ use dbunk_lib::backend::{
         ClickHouseCatalog, ClickHouseError, ClickHouseErrorKind, ClickHouseQueryOutcome,
         ClickHouseRows, ClickHouseSession, ClickHouseStructure,
     },
-    remote::{QueryOutcome, RemoteSession, Review},
+    remote::{EncryptedParameter, QueryOutcome, RemoteSession, Review},
 };
 
 pub enum Approval {
     Http,
-    Remote(Review),
+    Remote { review: Review, encrypted: bool },
 }
 
 #[derive(Clone)]
@@ -55,6 +55,10 @@ impl TabularSession {
         }
     }
 
+    pub fn always_encrypted(&self) -> bool {
+        matches!(self, Self::Remote(s) if !s.is_closed() && s.always_encrypted())
+    }
+
     pub async fn close(&self) {
         match self {
             Self::Http(s) => s.close().await,
@@ -90,9 +94,16 @@ impl TabularSession {
     pub async fn query(
         &self,
         sql: &str,
+        parameters: Option<Vec<EncryptedParameter>>,
         approval: Option<Approval>,
         id: &str,
     ) -> Result<QueryOutcome<Approval>, ClickHouseError> {
+        let encrypted = parameters.is_some();
+        if encrypted && !self.always_encrypted() {
+            return Err(
+                self.error("Always Encrypted requires an enabled SQL Server session".into())
+            );
+        }
         match self {
             Self::Http(s) => s
                 .query(sql, matches!(approval, Some(Approval::Http)), id)
@@ -105,14 +116,28 @@ impl TabularSession {
                 }),
             Self::Remote(s) => {
                 let review = match approval {
-                    Some(Approval::Remote(review)) => Some(review),
-                    _ => None,
+                    Some(Approval::Remote {
+                        review,
+                        encrypted: reviewed,
+                    }) if reviewed == encrypted => Some(review),
+                    None => None,
+                    _ => {
+                        return Err(self
+                            .error("Execution mode changed. Review the statement again.".into()));
+                    }
                 };
-                match s.query(sql, review, id).await.map_err(|e| self.error(e))? {
+                let outcome = match parameters {
+                    Some(parameters) => s.query_encrypted(sql, parameters, review, id).await,
+                    None => s.query(sql, review, id).await,
+                };
+                match outcome.map_err(|e| self.error(e))? {
                     QueryOutcome::Results(rows) => Ok(QueryOutcome::Results(rows)),
-                    QueryOutcome::NeedsConfirmation(classes, review) => Ok(
-                        QueryOutcome::NeedsConfirmation(classes, Approval::Remote(review)),
-                    ),
+                    QueryOutcome::NeedsConfirmation(classes, review) => {
+                        Ok(QueryOutcome::NeedsConfirmation(
+                            classes,
+                            Approval::Remote { review, encrypted },
+                        ))
+                    }
                 }
             }
         }

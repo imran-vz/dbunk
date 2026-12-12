@@ -3,6 +3,7 @@
 //! closing aborts it. Results are bounded by the backend and shown in the
 //! shared grid. SQL Server and Cassandra base tables allow reviewed cell edits. Documents are not persisted across launches.
 use crate::grid_changes_view::{Binding, Driver};
+mod encrypted;
 mod schema;
 mod tools;
 use super::{
@@ -107,6 +108,7 @@ pub struct ClickHouseDocument {
     connection: String,
     mode: Mode,
     editor: Option<(Entity<Editor>, Entity<AccessibleEditor>)>,
+    encrypted: Option<encrypted::Input>,
     grid: Entity<ResultGrid>,
     engine: &'static str,
     results: Vec<(String, Rc<dbunk_lib::backend::data::BrowseTableResult>)>,
@@ -223,6 +225,7 @@ impl ClickHouseDocument {
             connection,
             mode,
             editor,
+            encrypted: None,
             grid,
             engine,
             results: Vec::new(),
@@ -314,6 +317,14 @@ impl ClickHouseDocument {
             self.status = "Stopped: the session ended".into();
         }
         let current = self.sessions.read(cx).session(&self.connection);
+        if self.encrypted.as_ref().is_some_and(|input| {
+            phase != ConnectionPhase::Connected
+                || current.as_ref().is_none_or(|s| !input.belongs_to(s))
+        }) {
+            self.encrypted = None;
+            self.confirmation = None;
+            self.status = "Session ended. Encrypted parameters cleared.".into();
+        }
         if self
             .confirmation
             .as_ref()
@@ -574,12 +585,29 @@ impl ClickHouseDocument {
         })
     }
 
-    fn run_statement(&mut self, cx: &mut Context<Self>) {
+    fn run_statement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode != Mode::Query || self.run.is_some() {
             return;
         }
+        if let Some(input) = &self.encrypted {
+            if self.confirmation.is_some() {
+                self.status = "Confirm or cancel the reviewed statement first".into();
+                cx.notify();
+                return;
+            }
+            if input.composing(window, cx) {
+                self.status = "Finish editing the encrypted parameters before running".into();
+                cx.notify();
+                return;
+            }
+        }
         match self.statement(cx) {
-            Ok(sql) => self.execute(sql, None, cx),
+            Ok(sql) => {
+                self.execute(sql, None, cx);
+                if self.encrypted.is_some() && self.run.is_some() {
+                    self.focus_document(window, cx);
+                }
+            }
             Err(message) => {
                 self.status = message;
                 cx.notify();
@@ -593,6 +621,27 @@ impl ClickHouseDocument {
         };
         self.confirmation = None;
         self.error = None;
+        let parameters = match self
+            .encrypted
+            .as_ref()
+            .map(|input| input.lock(&session, &sql, cx))
+            .transpose()
+        {
+            Ok(parameters) => parameters,
+            Err(message) => {
+                if approval.is_some()
+                    || self
+                        .encrypted
+                        .as_ref()
+                        .is_some_and(|input| !input.belongs_to(&session))
+                {
+                    self.encrypted = None;
+                }
+                self.status = message;
+                cx.notify();
+                return;
+            }
+        };
         self.next_request += 1;
         let request = self.next_request;
         let query_id = uuid::Uuid::new_v4().to_string();
@@ -602,7 +651,7 @@ impl ClickHouseDocument {
         let read = self
             .host
             .runtime
-            .spawn(async move { reader.query(&statement, approval, &id).await });
+            .spawn(async move { reader.query(&statement, parameters, approval, &id).await });
         let abort = read.abort_handle();
         let task = cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -611,6 +660,9 @@ impl ClickHouseDocument {
                     return;
                 }
                 let session = this.run.take().map(|run| run.session);
+                if !matches!(&result, Ok(Ok(QueryOutcome::NeedsConfirmation(..)))) {
+                    this.encrypted = None;
+                }
                 match (result, session) {
                     (Ok(Ok(QueryOutcome::Results(sets))), session) => {
                         this.results = sets
@@ -684,6 +736,7 @@ impl ClickHouseDocument {
         if self.run.is_some() {
             self.next_request += 1;
             self.stop_run(true);
+            self.encrypted = None;
             self.changes.detach(cx);
             self.status = if self.engine == "ClickHouse" {
                 "Stopped"
@@ -729,9 +782,11 @@ impl ClickHouseDocument {
                             "clickhouse-run",
                             "Run",
                             Some("⌘↵"),
-                            connected && !running,
+                            connected
+                                && !running
+                                && !(self.encrypted.is_some() && self.confirmation.is_some()),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.run_statement(cx)))
+                        .on_click(cx.listener(|this, _, window, cx| this.run_statement(window, cx)))
                         .tooltip(ui::tooltip("Run statement or selection (Cmd-Enter)"))
                         .tooltip_show_delay(ui::tooltip_delay()),
                     )
@@ -747,6 +802,32 @@ impl ClickHouseDocument {
                         .tooltip(ui::tooltip("Stop (Cmd-.)"))
                         .tooltip_show_delay(ui::tooltip_delay()),
                     );
+                if connected
+                    && self
+                        .sessions
+                        .read(cx)
+                        .session(&self.connection)
+                        .is_some_and(|s| s.always_encrypted())
+                {
+                    let toggle = ui::tool_button(
+                        "sqlserver-encrypted-parameters",
+                        "Encrypted parameters",
+                        None,
+                        !running,
+                        self.encrypted.is_some(),
+                    );
+                    bar =
+                        bar.child(
+                            toggle
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_encrypted(window, cx)
+                                }))
+                                .tooltip(ui::tooltip(
+                                    "Bind a value to each ? in one SQL statement. Close to clear.",
+                                ))
+                                .tooltip_show_delay(ui::tooltip_delay()),
+                        );
+                }
             }
             Mode::Data { .. } => {
                 bar = ui::toolbar_strip()
@@ -956,6 +1037,7 @@ impl Render for ClickHouseDocument {
                             .text_size(px(style::FONT_DATA))
                             .children(editor),
                     )
+                    .children(self.encrypted.as_ref().map(encrypted::Input::view))
                     .child(div().flex_1().min_h_0().child(self.grid.clone()))
                     .into_any_element()
             }
@@ -979,7 +1061,9 @@ impl Render for ClickHouseDocument {
             .role(Role::Group)
             .aria_label(SharedString::from(self.title()))
             .key_context("ClickHouseDocument")
-            .on_action(cx.listener(|this, _: &RunStatement, _, cx| this.run_statement(cx)))
+            .on_action(
+                cx.listener(|this, _: &RunStatement, window, cx| this.run_statement(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &StopQuery, _, cx| this.stop(cx)))
             .size_full()
             .flex()
@@ -1031,6 +1115,7 @@ impl Render for ClickHouseDocument {
                                             cx,
                                         );
                                     } else {
+                                        this.encrypted = None;
                                         this.status =
                                             "Statement or session changed. Run again to review."
                                                 .into();
@@ -1048,6 +1133,7 @@ impl Render for ClickHouseDocument {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirmation = None;
+                                this.encrypted = None;
                                 this.status = "Not run".into();
                                 cx.notify();
                             })),
