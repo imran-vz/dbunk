@@ -999,6 +999,7 @@ fn row_to_connection_with_logging(
             }
         }
         DatabaseEngine::Redis => StoredConnection::Redis(RedisStoredConnection {
+            sentinel_password: String::new(),
             options,
             id,
             name,
@@ -1120,6 +1121,8 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
     ) && valid::<crate::PgDriverOptions>(
         row.get("driver_options"),
         &[
+            "alternateHosts",
+            "channelBinding",
             "applicationName",
             "timeZone",
             "lockTimeoutMs",
@@ -2437,6 +2440,7 @@ mod tests {
                 ssh_tunnel: SshTunnelConfig::default(),
             }),
             StoredConnection::Redis(RedisStoredConnection {
+                sentinel_password: String::new(),
                 options: Default::default(),
                 organization: Default::default(),
                 id: "redis-policy".into(),

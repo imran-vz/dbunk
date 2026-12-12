@@ -848,20 +848,26 @@ impl RedisWorkspace {
             .flex()
             .flex_col()
             .child(header)
-            .when((self.cluster_node || self.cluster_primaries.is_some()) && self.session.is_some(), |tree| {
-                tree.child(
-                    div()
-                        .flex_none()
-                        .px(px(style::INSET_BAR))
-                        .py(px(style::S3))
-                        .text_size(px(style::FONT_SMALL))
-                        .text_color(style::dim())
-                        .child(match self.cluster_primaries {
-                            Some(count) => format!("Cluster · {count} primaries. Server commands use one node."),
-                            None => "Cluster node only. Scans and counts exclude other shards.".into(),
-                        }),
-                )
-            })
+            .when(
+                (self.cluster_node || self.cluster_primaries.is_some()) && self.session.is_some(),
+                |tree| {
+                    tree.child(
+                        div()
+                            .flex_none()
+                            .px(px(style::INSET_BAR))
+                            .py(px(style::S3))
+                            .text_size(px(style::FONT_SMALL))
+                            .text_color(style::dim())
+                            .child(match self.cluster_primaries {
+                                Some(count) => format!(
+                                    "Cluster · {count} primaries. Server commands use one node."
+                                ),
+                                None => "Cluster node only. Scans and counts exclude other shards."
+                                    .into(),
+                            }),
+                    )
+                },
+            )
             .child(body)
             .into_any_element()
     }

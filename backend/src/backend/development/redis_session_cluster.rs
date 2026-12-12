@@ -84,7 +84,9 @@ impl Connections {
         let (index, value) = if self.routes.is_some() && cursor != "0" {
             let (epoch, value) = cursor.split_once(':').ok_or_else(invalid)?;
             if epoch.parse::<uuid::Uuid>().ok() != Some(self.epoch) {
-                return Err(RedisSessionError::Failed("Redis Cluster changed. Restart the scan with 0".into()));
+                return Err(RedisSessionError::Failed(
+                    "Redis Cluster changed. Restart the scan with 0".into(),
+                ));
             }
             let (node, value) = value.split_once(':').ok_or_else(invalid)?;
             let index: usize = node.parse().map_err(|_| invalid())?;
@@ -268,10 +270,17 @@ impl Console {
             };
             // Scripts and modules can manufacture MOVED-like errors after
             // changing data. A watched or transactional socket cannot move.
-            if !self.in_multi && self.pin.is_none() && !head.contains('.')
-                && !matches!(head.as_str(), "WATCH" | "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO")
+            if !self.in_multi
+                && self.pin.is_none()
+                && !head.contains('.')
+                && !matches!(
+                    head.as_str(),
+                    "WATCH" | "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+                )
             {
-                if let Target::Slot(key) = target { attempt.slot = Some(key); }
+                if let Target::Slot(key) = target {
+                    attempt.slot = Some(key);
+                }
             }
             if target == Target::Lookup {
                 if let Some(outcome) = confirmation {
@@ -336,10 +345,15 @@ impl Console {
                     self.reject("The first command after MULTI must identify a Redis Cluster key")
                 );
             }
-            node = attempt.asking.unwrap_or_else(|| self.pin.or(slot).map_or(0, |key| routes.owner(key)));
+            node = attempt
+                .asking
+                .unwrap_or_else(|| self.pin.or(slot).map_or(0, |key| routes.owner(key)));
         }
         if let Some(check) = preflight(tokens) {
-            if let Some(reason) = session.measure(&check, self.lanes[node].db, node, attempt).await? {
+            if let Some(reason) = session
+                .measure(&check, self.lanes[node].db, node, attempt)
+                .await?
+            {
                 return Ok(self.reject(reason));
             }
         }
@@ -426,7 +440,10 @@ impl Attempt {
     }
 
     pub(super) fn wire<'a>(&'a mut self, socket: &'a mut MultiplexedConnection) -> Wire<'a> {
-        Wire { socket, attempt: self }
+        Wire {
+            socket,
+            attempt: self,
+        }
     }
 }
 
@@ -438,68 +455,110 @@ pub(super) struct Wire<'a> {
 }
 
 impl redis::aio::ConnectionLike for Wire<'_> {
-    fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> redis::RedisFuture<'a, redis::Value> {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
         Box::pin(async move {
-            let interrupted = || redis::RedisError::from((redis::ErrorKind::ClientError, "Cluster redirect"));
-            if self.attempt.redirect.is_some() { return Err(interrupted()); }
+            let interrupted =
+                || redis::RedisError::from((redis::ErrorKind::ClientError, "Cluster redirect"));
+            if self.attempt.redirect.is_some() {
+                return Err(interrupted());
+            }
             if self.attempt.asking.is_some() {
-                let ok = redis::cmd("ASKING").query_async::<redis::Value>(self.socket).await?;
-                if !matches!(ok, redis::Value::Okay) { return Err(interrupted()); }
+                let ok = redis::cmd("ASKING")
+                    .query_async::<redis::Value>(self.socket)
+                    .await?;
+                if !matches!(ok, redis::Value::Okay) {
+                    return Err(interrupted());
+                }
             }
             let error = match self.socket.send_packed_command(cmd).await {
                 Ok(redis::Value::ServerError(error)) => redis::RedisError::from(error),
                 Err(error) => error,
                 Ok(value) => return Ok(value),
             };
-            if self.attempt.capture(&error) { Err(interrupted()) } else { Err(error) }
+            if self.attempt.capture(&error) {
+                Err(interrupted())
+            } else {
+                Err(error)
+            }
         })
     }
 
-    fn req_packed_commands<'a>(&'a mut self, cmd: &'a redis::Pipeline, offset: usize, count: usize)
-        -> redis::RedisFuture<'a, Vec<redis::Value>> {
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
         redis::aio::ConnectionLike::req_packed_commands(self.socket, cmd, offset, count)
     }
 
-    fn get_db(&self) -> i64 { redis::aio::ConnectionLike::get_db(self.socket) }
+    fn get_db(&self) -> i64 {
+        redis::aio::ConnectionLike::get_db(self.socket)
+    }
 }
 
 impl Connections {
     pub(super) fn invalidate_scan(&self) -> RedisSessionError {
         self.stale.store(true, std::sync::atomic::Ordering::Release);
-        RedisSessionError::Failed("Redis Cluster topology changed. Refresh the keyspace and restart the scan".into())
+        RedisSessionError::Failed(
+            "Redis Cluster topology changed. Refresh the keyspace and restart the scan".into(),
+        )
     }
 
-    async fn refresh(&mut self, seed: &RedisStoredConnection, moved: Option<&cluster::Redirect>) -> Result<(), RedisSessionError> {
+    async fn refresh(
+        &mut self,
+        seed: &RedisStoredConnection,
+        moved: Option<&cluster::Redirect>,
+    ) -> Result<(), RedisSessionError> {
         self.check()?;
         let console = self.console.get_mut();
         if console.in_multi || console.pin.is_some() {
-            return Err(RedisSessionError::Failed("Finish the pinned Redis transaction before refreshing the cluster".into()));
+            return Err(RedisSessionError::Failed(
+                "Finish the pinned Redis transaction before refreshing the cluster".into(),
+            ));
         }
-        let Some(routes) = &self.routes else { return Ok(()) };
+        let Some(routes) = &self.routes else {
+            return Ok(());
+        };
         let source = moved.map_or(0, |r| routes.owner(r.slot));
         let reply = {
             let mut lane = self.browse[source].lock().await;
-            self.query::<redis::Value>(&mut lane.connection, redis::cmd("CLUSTER").arg("SLOTS")).await?
+            self.query::<redis::Value>(&mut lane.connection, redis::cmd("CLUSTER").arg("SLOTS"))
+                .await?
         };
-        let next = routes.snapshot(source, &reply).map_err(|_| self.lose(cluster::CHANGED.into()))?;
-        if moved.is_some_and(|r| r.target(&next).is_none() || !routes.owner_changed(&next,r.slot)) {
+        let next = routes
+            .snapshot(source, &reply)
+            .map_err(|_| self.lose(cluster::CHANGED.into()))?;
+        if moved.is_some_and(|r| r.target(&next).is_none() || !routes.owner_changed(&next, r.slot))
+        {
             return Err(self.lose(cluster::CHANGED.into()));
         }
         if routes.same_ownership(&next) {
-            self.stale.store(false, std::sync::atomic::Ordering::Release);
+            self.stale
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
-        if self.routes.as_mut().is_some_and(|routes| routes.remap(&next)) {
+        if self
+            .routes
+            .as_mut()
+            .is_some_and(|routes| routes.remap(&next))
+        {
             self.epoch = uuid::Uuid::new_v4();
-            self.stale.store(false, std::sync::atomic::Ordering::Release);
+            self.stale
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
         // A promoted replica has no authenticated lane yet. Rediscover from
         // the original user-provided seeds, verifying role and identity of
         // every new socket before atomically replacing the old set.
-        let (verified, sockets) = tokio::time::timeout(REDIS_OPEN_TIMEOUT, cluster::open::<2>(seed))
-            .await.map_err(|_| self.lose(cluster::CHANGED.into()))?
-            .map_err(|_| self.lose(cluster::CHANGED.into()))?;
+        let (verified, sockets) =
+            tokio::time::timeout(REDIS_OPEN_TIMEOUT, cluster::open::<2>(seed))
+                .await
+                .map_err(|_| self.lose(cluster::CHANGED.into()))?
+                .map_err(|_| self.lose(cluster::CHANGED.into()))?;
         if !verified.same_ownership(&next) || moved.is_some_and(|r| r.target(&verified).is_none()) {
             return Err(self.lose(cluster::CHANGED.into()));
         }
@@ -507,12 +566,20 @@ impl Connections {
         Ok(())
     }
 
-    async fn follow(&mut self, seed: &RedisStoredConnection, redirect: &cluster::Redirect) -> Result<Attempt, RedisSessionError> {
+    async fn follow(
+        &mut self,
+        seed: &RedisStoredConnection,
+        redirect: &cluster::Redirect,
+    ) -> Result<Attempt, RedisSessionError> {
         let mut retry = Attempt::default();
         if redirect.asking {
             // ASK is temporary. It never changes slot ownership and cannot
             // authorize even a single connection to an unknown endpoint.
-            let Some(node) = self.routes.as_ref().and_then(|routes| redirect.target(routes)) else {
+            let Some(node) = self
+                .routes
+                .as_ref()
+                .and_then(|routes| redirect.target(routes))
+            else {
                 return Err(self.lose(cluster::CHANGED.into()));
             };
             // A key in transit can disappear from either node during SCAN.
@@ -528,7 +595,9 @@ impl Connections {
 
 impl RedisSession {
     pub async fn overview(&self) -> Result<RedisOverview, RedisSessionError> {
-        let Some(seed) = &self.cluster_seed else { return self.active.read().await.overview().await; };
+        let Some(seed) = &self.cluster_seed else {
+            return self.active.read().await.overview().await;
+        };
         let mut active = self.active.write().await;
         let result = active.overview().await;
         if active.stale.load(std::sync::atomic::Ordering::Acquire) {
@@ -538,43 +607,72 @@ impl RedisSession {
         result
     }
 
-    pub async fn scan(&self, db: u8, cursor: Option<String>, pattern: &str) -> Result<RedisScanPage, RedisSessionError> {
+    pub async fn scan(
+        &self,
+        db: u8,
+        cursor: Option<String>,
+        pattern: &str,
+    ) -> Result<RedisScanPage, RedisSessionError> {
         let active = self.active.read().await;
-        if active.stale.load(std::sync::atomic::Ordering::Acquire) { return Err(active.invalidate_scan()); }
+        if active.stale.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(active.invalidate_scan());
+        }
         active.scan(db, cursor, pattern).await
     }
 
     pub async fn run(&self, tokens: Vec<Vec<u8>>, confirmed: bool) -> Outcome {
         let mut attempt = Attempt::default();
         let Some(seed) = &self.cluster_seed else {
-            return self.active.read().await.run(&tokens, confirmed, &mut attempt).await;
+            return self
+                .active
+                .read()
+                .await
+                .run(&tokens, confirmed, &mut attempt)
+                .await;
         };
         // The write lock keeps WATCH / MULTI and the topology fixed between
         // a rejected command and its one permitted follow-up.
         let mut active = self.active.write().await;
         let result = active.run(&tokens, confirmed, &mut attempt).await;
-        let Some(redirect) = attempt.redirect else { return result; };
+        let Some(redirect) = attempt.redirect else {
+            return result;
+        };
         let mut retry = active.follow(seed, &redirect).await?;
         let result = active.run(&tokens, confirmed, &mut retry).await;
-        if retry.redirect.is_some() { return Err(active.lose(cluster::CHANGED.into())); }
+        if retry.redirect.is_some() {
+            return Err(active.lose(cluster::CHANGED.into()));
+        }
         result
     }
 
-    pub async fn inspect(&self, db: u8, key: String) -> Result<RedisKeyInspection, RedisSessionError> {
+    pub async fn inspect(
+        &self,
+        db: u8,
+        key: String,
+    ) -> Result<RedisKeyInspection, RedisSessionError> {
         let mut attempt = Attempt::default();
         let Some(seed) = &self.cluster_seed else {
-            return self.active.read().await.inspect(db, &key, &mut attempt).await;
+            return self
+                .active
+                .read()
+                .await
+                .inspect(db, &key, &mut attempt)
+                .await;
         };
         let mut active = self.active.write().await;
         let result = active.inspect(db, &key, &mut attempt).await;
-        let Some(redirect) = attempt.redirect else { return result; };
+        let Some(redirect) = attempt.redirect else {
+            return result;
+        };
         let mut retry = active.follow(seed, &redirect).await?;
         // Dropping an inspection after ASKING must not leave that flag armed
         // for an unrelated request on the browse lane.
         let mut guard = InFlight(Some(&active));
         let result = active.inspect(db, &key, &mut retry).await;
         guard.0 = None;
-        if retry.redirect.is_some() { return Err(active.lose(cluster::CHANGED.into())); }
+        if retry.redirect.is_some() {
+            return Err(active.lose(cluster::CHANGED.into()));
+        }
         result
     }
 }

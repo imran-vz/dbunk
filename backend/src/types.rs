@@ -445,6 +445,13 @@ pub enum MySqlTlsMode {
     VerifyIdentity,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqliteAttachment {
+    pub schema: String,
+    pub path: String,
+}
+
 /// Additional driver settings. The connection's engine determines the valid
 /// subset. Secrets live exclusively in the credential store.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +462,22 @@ pub struct AdapterOptions {
     pub client_key: Option<String>,
     pub mysql_tls: Option<MySqlTlsMode>,
     pub mysql_socket: Option<String>,
+    pub mysql_hosts: Option<String>,
+    pub mysql_sql_mode: Option<String>,
+    pub mysql_lock_wait_secs: Option<u32>,
+    pub transaction_isolation: Option<String>,
+    pub sql_application_name: Option<String>,
+    pub sql_language: Option<String>,
+    pub sql_date_format: Option<String>,
+    pub sql_lock_timeout_ms: Option<u32>,
+    pub redis_cluster: bool,
+    pub redis_sentinel_user: Option<String>,
+    pub clickhouse_native: bool,
+    pub clickhouse_session: bool,
+    pub clickhouse_settings: Option<String>,
+    pub sqlcipher: bool,
+    pub cipher_compatibility: Option<u8>,
+    pub sqlite_attachments: Vec<SqliteAttachment>,
     pub mysql_charset: Option<String>,
     pub mysql_collation: Option<String>,
     pub mysql_time_zone: Option<String>,
@@ -466,10 +489,17 @@ pub struct AdapterOptions {
     pub busy_timeout_ms: Option<u32>,
     pub foreign_keys: Option<bool>,
     pub local_dc: Option<String>,
+    pub cassandra_peers: Option<String>,
+    pub cassandra_seeds_only: bool,
+    pub cassandra_rack: Option<String>,
+    pub cassandra_page_size: Option<u32>,
+    pub cassandra_keepalive_secs: Option<u32>,
     pub consistency: Option<String>,
     pub serial_consistency: Option<String>,
     pub compression: Option<String>,
     pub aad_token: bool,
+    pub sql_kerberos: bool,
+    pub sql_azure_redirect: bool,
     pub redis_sentinel: Option<String>,
     pub redis_resp3: bool,
     pub server_name: Option<String>,
@@ -743,6 +773,12 @@ pub(crate) struct PgTlsOptions {
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PgDriverOptions {
+    #[serde(skip)]
+    pub(crate) tls_name_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_hosts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -802,16 +838,14 @@ pub(crate) struct SqliteStoredConnection {
     pub name: String,
     /// File path to the SQLite database (or `:memory:`).
     pub database: String,
-    /// Sentinel fields preserved for wire-compatibility with the
-    /// frontend's flat `Connection` shape (host/port/user/password
-    /// are `required` on the TS side). Always empty for SQLite.
+    /// Retain legacy endpoint fields. SQLCipher keys exist only on hydrated records.
     #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub port: u16,
     #[serde(default)]
     pub user: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub password: String,
     pub role: String,
     #[serde(default)]
@@ -866,6 +900,8 @@ pub(crate) struct ClickHouseStoredConnection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RedisStoredConnection {
+    #[serde(skip)]
+    pub sentinel_password: String,
     #[serde(default)]
     pub options: AdapterOptions,
     pub id: String,
@@ -1003,7 +1039,13 @@ impl StoredConnection {
             }
             Self::ClickHouse(c) => {
                 if c.port == 0 {
-                    if c.use_https {
+                    if c.options.clickhouse_native {
+                        if c.use_https {
+                            9440
+                        } else {
+                            9000
+                        }
+                    } else if c.use_https {
                         8443
                     } else {
                         8123
@@ -1197,6 +1239,7 @@ impl StoredConnection {
                 c.port = port;
             }
             Self::MySQL(c) => {
+                c.options.tunnel_server_name = Some(c.host.clone());
                 c.host = host;
                 c.port = port;
             }

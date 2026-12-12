@@ -116,11 +116,12 @@ pub(crate) async fn run_routed(
         }
     }
     connect_spec::validate_connection(pg)?;
-    let spec = ResolvedPostgresConnectSpec::from_postgres(pg);
+    let mut spec = ResolvedPostgresConnectSpec::from_postgres(pg);
     let duration = spec
         .connect_timeout
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT)
         .min(MAX_DURATION);
+    spec.connect_timeout = Some(duration);
     let mut probe = Probe {
         deadline: tokio::time::Instant::now() + duration,
         cancellation,

@@ -70,8 +70,12 @@ fn sentinels(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
         }
         return Ok(Vec::new());
     };
-    if stored.options.redis_sentinel_user.as_deref().is_some_and(|name|
-        name.trim().is_empty() || name.len() > 256 || name.contains('\0')) {
+    if stored
+        .options
+        .redis_sentinel_user
+        .as_deref()
+        .is_some_and(|name| name.trim().is_empty() || name.len() > 256 || name.contains('\0'))
+    {
         return Err("Enter a Sentinel username of up to 256 bytes".into());
     }
     if stored.ssh_tunnel.enabled || stored.options.tunnel_server_name.is_some() {

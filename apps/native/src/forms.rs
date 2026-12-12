@@ -39,6 +39,7 @@ pub enum FormEvent {
 enum FormAction {
     Submit,
     ImportUri,
+    ImportService,
     Test,
     Cancel,
     Reset,
@@ -115,6 +116,7 @@ pub struct Form {
     engine: engine::Engine,
     toggles: engine::Toggles,
     saved_aad_token: bool,
+    saved_kerberos: bool,
     /// The field whose editor has focus at the last render; its well shows
     /// the accent edge.
     focused_field: Option<&'static str>,
@@ -152,6 +154,7 @@ impl Form {
             engine: engine::Engine::Postgres,
             toggles: engine::Toggles::default(),
             saved_aad_token: false,
+            saved_kerberos: false,
             focused_field: None,
         }
     }
@@ -298,6 +301,7 @@ impl Form {
             form.toggles = engine::Toggles::from_settings(settings);
             if form.engine == engine::Engine::SqlServer {
                 form.saved_aad_token = form.toggles.aad_token;
+                form.saved_kerberos = form.toggles.kerberos;
             }
             form.environment = policy.environment;
             form.safe = policy.safe_mode;
@@ -312,6 +316,46 @@ impl Form {
             ("path", "Database file", String::new()),
             ("host", "Host", data.host),
             ("port", "Port", data.port.to_string()),
+            (
+                "pg-hosts",
+                "Alternate hosts",
+                data.driver_options.alternate_hosts.unwrap_or_default(),
+            ),
+            (
+                "channel-binding",
+                "Channel binding",
+                data.driver_options.channel_binding.unwrap_or_default(),
+            ),
+            ("pg-service", "Service name", String::new()),
+            ("peers", "Peer mapping (IP=IP:port)", String::new()),
+            ("rack", "Local rack", String::new()),
+            ("cql-page-size", "Page size (1 to 5000)", String::new()),
+            ("cql-keepalive", "Keepalive (seconds)", String::new()),
+            ("mysql-mode", "SQL mode (comma separated)", String::new()),
+            (
+                "mysql-lock-wait",
+                "InnoDB lock wait (seconds)",
+                String::new(),
+            ),
+            (
+                "transaction-isolation",
+                "Transaction isolation",
+                String::new(),
+            ),
+            ("sql-app", "Application name", String::new()),
+            ("sql-language", "Language", String::new()),
+            ("sql-date-format", "Date order (e.g. ymd)", String::new()),
+            ("sql-lock-timeout", "Lock timeout (ms)", String::new()),
+            ("mysql-hosts", "Alternate hosts", String::new()),
+            ("ch-settings", "Settings (name=value)", String::new()),
+            ("sentinel-user", "Sentinel user", String::new()),
+            ("sentinel-password", "Sentinel password", String::new()),
+            (
+                "cipher-compatibility",
+                "SQLCipher version (1 to 4)",
+                String::new(),
+            ),
+            ("attachments", "Attachments (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
             ("mysql-socket", "Unix socket", String::new()),
             ("mysql-charset", "Character set", String::new()),
@@ -448,7 +492,14 @@ impl Form {
                 .iter()
                 .find(|(engine_key, _)| *engine_key == key)
                 .map_or(value, |(_, engine_value)| engine_value.clone());
-            form.field(key, label, value, key == "password", window, cx);
+            form.field(
+                key,
+                label,
+                value,
+                matches!(key, "password" | "sentinel-password"),
+                window,
+                cx,
+            );
         }
         form.update_engine_labels(cx);
         if let Some(initial) = form
@@ -582,6 +633,8 @@ impl Form {
             },
             driver_options: DevelopmentDriverOptions {
                 statement_timeout_ms: numeric("statement-timeout")?,
+                alternate_hosts: optional("pg-hosts"),
+                channel_binding: optional("channel-binding"),
                 application_name: optional("application-name"),
                 time_zone: optional("time-zone"),
                 lock_timeout_ms: numeric("lock-timeout")?,
@@ -646,6 +699,7 @@ impl Form {
         // engine. Fresh editors also keep secrets out of the new undo stack.
         for key in [
             "password",
+            "sentinel-password",
             "root-cert",
             "client-cert",
             "client-key",
@@ -667,6 +721,7 @@ impl Form {
                 "host" => "Host",
                 "database" if cassandra => "Keyspace",
                 "database" => "Database",
+                "password" if self.engine == engine::Engine::Sqlite => "SQLCipher passphrase",
                 "password" if token => "Microsoft Entra access token",
                 "password" => "Database password",
                 _ => continue,
@@ -686,7 +741,9 @@ impl Form {
     }
 
     fn needs_fresh_sql_secret(&self) -> bool {
-        self.engine == engine::Engine::SqlServer && self.saved_aad_token != self.toggles.aad_token
+        self.engine == engine::Engine::SqlServer
+            && !self.toggles.kerberos
+            && (self.saved_kerberos || self.saved_aad_token != self.toggles.aad_token)
     }
 
     /// The credential gate cannot be dismissed until storage is ready: the
@@ -703,7 +760,10 @@ impl Form {
             Kind::Connection { .. } => {
                 let mut errors = validation::connection(self.engine, |key| self.value(key, cx));
                 if self.engine == engine::Engine::SqlServer {
-                    if !self.toggles.aad_token && self.value("user", cx).trim().is_empty() {
+                    if !self.toggles.aad_token
+                        && !self.toggles.kerberos
+                        && self.value("user", cx).trim().is_empty()
+                    {
                         errors.push(("user", "Enter a SQL Server login".into()));
                     }
                     if self.needs_fresh_sql_secret() && self.value("password", cx).is_empty() {
@@ -752,6 +812,9 @@ impl Form {
                 !self.confirm_reset
                     && (settings.state == DevelopmentCredentialState::NeedsUnlock
                         || self.mode == DevelopmentStorageMode::EncryptedSqlite)
+            }
+            Kind::Connection { id } if key == "pg-service" => {
+                id.is_none() && self.engine == engine::Engine::Postgres
             }
             Kind::Connection { .. } if !self.toggles.shows(self.engine, key) => false,
             Kind::Connection { .. }
@@ -807,6 +870,10 @@ impl Form {
             self.message = None;
         }
         match action {
+            FormAction::ImportService => {
+                self.import_service(window, cx);
+                return;
+            }
             FormAction::ImportUri => {
                 self.import_uri(window, cx);
                 return;
@@ -881,18 +948,22 @@ impl Form {
                 return;
             }
             FormAction::EngineToggle(toggle) => {
+                let old = self.toggles.clickhouse_port();
                 self.toggles.flip(toggle);
-                if toggle == engine::Toggle::Https {
-                    let (old, new) = if self.toggles.https {
-                        ("8123", "8443")
-                    } else {
-                        ("8443", "8123")
-                    };
-                    if self.value("port", cx).trim() == old {
-                        self.replace_field("port", new.into(), window, cx);
-                    }
+                if matches!(toggle, engine::Toggle::Https | engine::Toggle::ChNative)
+                    && self.value("port", cx).trim() == old
+                {
+                    self.replace_field("port", self.toggles.clickhouse_port().into(), window, cx);
                 }
-                if toggle == engine::Toggle::EntraToken {
+                if toggle == engine::Toggle::RedisCluster {
+                    self.replace_field("sentinel-password", String::new(), window, cx);
+                }
+                if matches!(
+                    toggle,
+                    engine::Toggle::EntraToken
+                        | engine::Toggle::Kerberos
+                        | engine::Toggle::SqlCipher
+                ) {
                     self.replace_field("password", String::new(), window, cx);
                     self.update_engine_labels(cx);
                 }
@@ -992,6 +1063,15 @@ impl Form {
                     }
                 };
                 let id = id.clone();
+                let create = id.is_none()
+                    && self.engine == engine::Engine::Sqlite
+                    && self.toggles.create_file;
+                let sentinel = self.value("sentinel-password", cx);
+                let password = if self.shows_field("password") {
+                    password
+                } else {
+                    String::new()
+                };
                 let organization = DevelopmentConnectionOrganization {
                     folder: self.value("folder", cx),
                     is_favorite: self.favorite,
@@ -999,14 +1079,28 @@ impl Form {
                     project: self.value("project", cx),
                 };
                 Box::pin(async move {
+                    if create
+                        && let DevelopmentEngineConnection::SQLite(sqlite) = &form
+                        && let Err(error) = backend
+                            .create_sqlite_database(sqlite.clone(), password.clone())
+                            .await
+                    {
+                        return (None, Err(error));
+                    }
                     match backend
-                        .save_development_engine_connection(id, form, password, organization)
+                        .save_engine_with_credentials(id, form, password, sentinel, organization)
                         .await
                     {
                         Ok(connection) => {
                             let id = connection.id;
                             (Some(id), Ok(None))
                         }
+                        Err(error) if create => (
+                            None,
+                            Err(format!(
+                                "The database file was created. Turn off Create new file before saving again. {error}"
+                            )),
+                        ),
                         Err(error) => (None, Err(error)),
                     }
                 })

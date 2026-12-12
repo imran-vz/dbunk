@@ -366,11 +366,14 @@ async fn connect(
         .read_only(stored.read_only)
         .foreign_keys(true)
         .statement_cache_capacity(16);
-    let options = crate::dispatch::transport::sqlite_options(options, &stored.options)
-        .map_err(|_| TableSeedError::UnsupportedTarget)?;
-    let mut connection = SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|e| sqlx_failure(&e))?;
+    let mut connection = crate::backend::sqlite_files::open(
+        options,
+        &stored.options,
+        &stored.password,
+        stored.read_only,
+    )
+    .await
+    .map_err(|_| TableSeedError::UnsupportedTarget)?;
     // A cancelled job interrupts whatever statement is running.
     let watched = control.clone();
     let installed = match connection.lock_handle().await {

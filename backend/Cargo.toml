@@ -40,10 +40,14 @@ required-features = ["isolated-profile"]
 default = []
 # Honors DBUNK_DEV_CONFIG_DIR in optimized builds, for measurement runs
 # against a disposable profile, and exposes the native host facade.
-isolated-profile = ["dep:num-bigint", "dep:scylla", "dep:tiberius", "dep:tokio-util"]
+isolated-profile = ["dep:scylla", "dep:tiberius", "dep:tokio-util"]
 
 [dependencies]
-num-bigint = { version = "0.4", optional = true }
+crc = "3"
+klickhouse = { version = "=0.17.0", default-features = false, features = ["bfloat16","compression"] }
+# Use SQLCipher's SQLite implementation for both keyed and ordinary files.
+libsqlite3-sys = { version = "=0.30.1", features = ["bundled-sqlcipher-vendored-openssl"] }
+num-bigint = "0.4"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 scylla = { version = "=1.10.0", optional = true, default-features = false, features = ["rustls-023"] }
 tiberius = { version = "=0.12.3", optional = true, default-features = false, features = ["chrono", "tds73", "rustls"] }
@@ -93,6 +97,9 @@ regex-syntax = "0.8"
 # so schema-edit baselines can be cross-checked against the catalog.
 sqlparser = { version = "0.63", default-features = false, features = ["std"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+tiberius = { version = "=0.12.3", optional = true, default-features = false, features = ["integrated-auth-gssapi"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -105,3 +112,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 serial_test = "3"
 # Checks generated postcodes against libaddressinput patterns.
 regex = "1"
+
+[[example]]
+name = "adapter_probe"
+required-features = ["isolated-profile"]

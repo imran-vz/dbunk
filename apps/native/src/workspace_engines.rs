@@ -120,8 +120,7 @@ fn fate(
         // credential change (`retire_data`); the lane sees its session close.
         Some(DevelopmentEngineConnection::MySQL(_)) => Fate::Keep,
         _ if record_of(current) != record_of(opened) => Fate::Close,
-        // A SQLite session reads only its record: no secret, no route.
-        Some(DevelopmentEngineConnection::SQLite(_)) => Fate::Keep,
+        Some(DevelopmentEngineConnection::SQLite(ref c)) if !c.options.sqlcipher => Fate::Keep,
         // Redis and ClickHouse resolve a secret and route at open.
         _ if edited => Fate::Close,
         _ => Fate::Keep,

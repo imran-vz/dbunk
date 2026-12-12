@@ -589,7 +589,11 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
 
     use std::sync::atomic::{AtomicBool, Ordering};
     fn slots(moved: bool) -> String {
-        let (first, second, a, b) = if moved { ("two","one","b","a") } else { ("one","two","a","b") };
+        let (first, second, a, b) = if moved {
+            ("two", "one", "b", "a")
+        } else {
+            ("one", "two", "a", "b")
+        };
         format!("*2\r\n*3\r\n:0\r\n:8191\r\n*3\r\n+{first}\r\n:6379\r\n+{}\r\n*3\r\n:8192\r\n:16383\r\n*3\r\n+{second}\r\n:6379\r\n+{}\r\n", a.repeat(40), b.repeat(40))
     }
     type Log = Arc<Mutex<Vec<(usize, String)>>>;
@@ -634,12 +638,12 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
                     "STRLEN" if index == 0 => "-ASK 5061 two:6379\r\n".into(),
                     "STRLEN" => ":3\r\n".into(),
                     "GET" => "$3\r\nabc\r\n".into(),
-                    "SET" if args[2]=="ask" && index==1 => "-ASK 12182 one:6379\r\n".into(),
-                    "SET" if args[2]=="move" && index==1 => {
+                    "SET" if args[2] == "ask" && index == 1 => "-ASK 12182 one:6379\r\n".into(),
+                    "SET" if args[2] == "move" && index == 1 => {
                         moved.store(true, Ordering::SeqCst);
                         "-MOVED 12182 one:6379\r\n".into()
                     }
-                    "SET" if args[2]=="3" => "-MOVED 12182 elsewhere:6379\r\n".into(),
+                    "SET" if args[2] == "3" => "-MOVED 12182 elsewhere:6379\r\n".into(),
                     "SCAN" => format!(
                         "*2\r\n$1\r\n0\r\n*1\r\n$3\r\n{}\r\n",
                         if index == 0 { "bar" } else { "foo" }
@@ -664,7 +668,10 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
     }
     let log = Log::default();
     let moved = Arc::new(AtomicBool::new(false));
-    let sockets = vec![lane(0, log.clone(), moved.clone()).await, lane(1, log.clone(), moved.clone()).await];
+    let sockets = vec![
+        lane(0, log.clone(), moved.clone()).await,
+        lane(1, log.clone(), moved.clone()).await,
+    ];
     let routes = cluster::Routes::parse(
         &redis::parse_redis_value(slots(false).as_bytes()).unwrap(),
         "seed",
@@ -673,10 +680,14 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
     let seed = serde_json::from_value(serde_json::json!({
         "id":"test", "name":"test", "role":"", "host":"offline.invalid", "port":6379,
         "user":"", "password":"", "options":{"redisCluster":true}
-    })).unwrap();
+    }))
+    .unwrap();
     let active = Connections {
-        connection_id: "test".into(), policy: OPEN, default_db: 0,
-        epoch: uuid::Uuid::new_v4(), stale: AtomicBool::new(false),
+        connection_id: "test".into(),
+        policy: OPEN,
+        default_db: 0,
+        epoch: uuid::Uuid::new_v4(),
+        stale: AtomicBool::new(false),
         routes: Some(routes),
         console: tokio::sync::Mutex::new(cluster_session::Console::new(sockets)),
         browse: vec![
@@ -686,8 +697,12 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         lost: Mutex::new(None),
     };
     let session = RedisSession {
-        connection_id: "test".into(), policy: OPEN, default_db: 0, _route: None,
-        cluster_seed: Some(seed), active: tokio::sync::RwLock::new(active),
+        connection_id: "test".into(),
+        policy: OPEN,
+        default_db: 0,
+        _route: None,
+        cluster_seed: Some(seed),
+        active: tokio::sync::RwLock::new(active),
     };
     let first = session.scan(0, None, "*").await.unwrap();
     assert_eq!(first.keys[0].name, b"bar");
@@ -725,24 +740,65 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         ]
     );
     log.lock().unwrap().clear();
-    assert!(matches!(run("GET bar").await.unwrap(), RedisConsoleOutcome::Reply {
-        value: RedisValue::Text(value), .. } if value == "abc"));
-    assert_eq!(*log.lock().unwrap(), [
-        (0, "STRLEN bar".into()),
-        (1, "ASKING".into()), (1, "STRLEN bar".into()),
-        (1, "ASKING".into()), (1, "GET bar".into())
-    ]);
+    assert!(
+        matches!(run("GET bar").await.unwrap(), RedisConsoleOutcome::Reply {
+        value: RedisValue::Text(value), .. } if value == "abc")
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (0, "STRLEN bar".into()),
+            (1, "ASKING".into()),
+            (1, "STRLEN bar".into()),
+            (1, "ASKING".into()),
+            (1, "GET bar".into())
+        ]
+    );
     log.lock().unwrap().clear();
     run("SET foo ask").await.unwrap();
-    assert_eq!(*log.lock().unwrap(), [(1,"SET foo ask".into()), (0,"ASKING".into()), (0,"SET foo ask".into())]);
-    assert!(matches!(session.scan(0, Some(cursor), "*").await, Err(RedisSessionError::Failed(_))));
-    let old_cursor = session.scan(0, None, "*").await.unwrap().next_cursor.unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (1, "SET foo ask".into()),
+            (0, "ASKING".into()),
+            (0, "SET foo ask".into())
+        ]
+    );
+    assert!(matches!(
+        session.scan(0, Some(cursor), "*").await,
+        Err(RedisSessionError::Failed(_))
+    ));
+    let old_cursor = session
+        .scan(0, None, "*")
+        .await
+        .unwrap()
+        .next_cursor
+        .unwrap();
     log.lock().unwrap().clear();
     run("SET foo move").await.unwrap();
-    assert_eq!(*log.lock().unwrap(), [(1,"SET foo move".into()), (1,"CLUSTER SLOTS".into()), (0,"SET foo move".into())]);
-    assert!(matches!(session.scan(0, Some(old_cursor), "*").await, Err(RedisSessionError::Failed(_))));
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (1, "SET foo move".into()),
+            (1, "CLUSTER SLOTS".into()),
+            (0, "SET foo move".into())
+        ]
+    );
+    assert!(matches!(
+        session.scan(0, Some(old_cursor), "*").await,
+        Err(RedisSessionError::Failed(_))
+    ));
     log.lock().unwrap().clear();
-    assert!(matches!(run("SET foo 3").await, Err(RedisSessionError::Lost(_))));
-    assert!(matches!(run("GET bar").await, Err(RedisSessionError::Lost(_))));
-    assert_eq!(*log.lock().unwrap(), [(0, "SET foo 3".into()), (0, "CLUSTER SLOTS".into())]);
+    assert!(matches!(
+        run("SET foo 3").await,
+        Err(RedisSessionError::Lost(_))
+    ));
+    assert!(matches!(
+        run("GET bar").await,
+        Err(RedisSessionError::Lost(_))
+    ));
+    assert_eq!(
+        *log.lock().unwrap(),
+        [(0, "SET foo 3".into()), (0, "CLUSTER SLOTS".into())]
+    );
 }

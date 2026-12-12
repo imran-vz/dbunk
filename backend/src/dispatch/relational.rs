@@ -162,6 +162,7 @@ fn sqlite_dsn(database: &str) -> Result<String, String> {
 fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
     match connection {
         StoredConnection::PostgreSQL(c) => {
+            crate::postgres::connect_spec::validate_sqlx(c)?;
             if c.host.is_empty() || c.user.is_empty() {
                 return Err("PostgreSQL host and user are required".to_string());
             }
@@ -172,12 +173,7 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
             // `PgConnectOptions` directly; this string only serves the
             // sqlx-Any fallback below.
             let tls = crate::postgres::tls::ResolvedTls::from_postgres(c);
-            crate::postgres::tls::log_sqlx_verify_full_downgrade(
-                &tls,
-                &c.host,
-                &c.id,
-                "schema explorer (SQLx-Any) connection",
-            );
+
             Ok(format!(
                 "postgres://{}@{}:{}/{}?{}&password={}",
                 percent_encode_url_component(&c.user),
@@ -198,6 +194,15 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
             }
             let port = if c.port == 0 { 3306 } else { c.port };
             let mode = super::transport::mysql_mode(c)?;
+            if c.options.mysql_hosts.is_some()
+                || c.options
+                    .server_name
+                    .as_deref()
+                    .is_some_and(|name| name != c.host)
+                || (mode == "verify_identity" && c.options.tunnel_server_name.is_some())
+            {
+                return Err("Use the native MySQL session for server identity and routing".into());
+            }
             let (charset, collation) = super::transport::mysql_encoding(&c.options)?;
             let host = if let Ok(ip) = c.host.parse::<std::net::Ipv6Addr>() {
                 format!("[{ip}]")
@@ -229,6 +234,11 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
                 }
             }
             Ok(dsn)
+        }
+        StoredConnection::SQLite(c)
+            if c.options.sqlcipher || !c.options.sqlite_attachments.is_empty() =>
+        {
+            Err("Use a native session for SQLCipher and attached files".into())
         }
         StoredConnection::SQLite(c) => sqlite_dsn(&c.database),
         StoredConnection::ClickHouse(_) => Err("ClickHouse uses HTTP client".to_string()),
@@ -1463,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn postgres_dsn_downgrades_tunneled_verify_full_to_verify_ca() {
+    fn postgres_dsn_refuses_to_weaken_tunneled_verify_full() {
         let mut connection = postgres_connection("user", "password", "database");
         let StoredConnection::PostgreSQL(pg) = &mut connection else {
             unreachable!()
@@ -1475,9 +1485,7 @@ mod tests {
             ..Default::default()
         });
 
-        let dsn = sqlx_dsn(&connection).expect("dsn should build");
-
-        assert!(dsn.contains("?sslmode=verify-ca&"), "{dsn}");
+        assert!(sqlx_dsn(&connection).unwrap_err().contains("TLS name"));
     }
 
     #[test]

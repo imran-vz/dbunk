@@ -49,17 +49,41 @@ pub(super) async fn request(
     let https = url.scheme() == "https";
     let options = &ch.options;
     transport::validate_material(options, https, true)?;
-    let client = if options.tunnel_server_name.is_none() && !transport::has_material(options) {
+    let override_name = options
+        .server_name
+        .as_ref()
+        .or(options.tunnel_server_name.as_ref());
+    let client = if override_name.is_none() && !transport::has_material(options) {
         static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
         CLIENT.get_or_init(|| build(builder())).clone()?
     } else {
         let mut builder = builder();
-        if let Some(name) = &options.tunnel_server_name {
+        if let Some(name) = override_name {
             builder = builder.no_proxy();
             if https {
-                let local = route(&mut url, name)?;
-                builder =
-                    builder.resolve(url.domain().ok_or("Invalid ClickHouse TLS name")?, local);
+                let addresses = if options.tunnel_server_name.is_some() {
+                    vec![route(&mut url, name)?]
+                } else {
+                    let hostname = url
+                        .host_str()
+                        .ok_or("Missing ClickHouse address")?
+                        .trim_matches(['[', ']']);
+                    let port = url.port_or_known_default().ok_or("Missing HTTPS port")?;
+                    let addresses: Vec<_> = tokio::net::lookup_host((hostname, port))
+                        .await
+                        .map_err(|_| "Cannot resolve ClickHouse address")?
+                        .collect();
+                    if addresses.is_empty() {
+                        return Err("Cannot resolve ClickHouse address".into());
+                    }
+                    url.set_host(Some(name))
+                        .map_err(|_| "Invalid ClickHouse HTTPS server name")?;
+                    addresses
+                };
+                builder = builder.resolve_to_addrs(
+                    url.domain().ok_or("Use a DNS name for HTTPS identity")?,
+                    &addresses,
+                );
             }
         }
         if transport::has_material(options) {

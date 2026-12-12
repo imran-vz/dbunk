@@ -3,6 +3,117 @@ use super::*;
 use gpui::EntityInputHandler;
 
 impl Form {
+    pub(super) fn import_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.kind, Kind::Connection { id: None })
+            || self.engine != engine::Engine::Postgres
+            || self.busy
+        {
+            return;
+        }
+        let service = self.value("pg-service", cx).trim().to_owned();
+        if service.is_empty() {
+            self.fail("Enter a service name before choosing the file");
+            cx.notify();
+            return;
+        }
+        if self.fields.iter().any(|field| {
+            field
+                .editor
+                .update(cx, |e, cx| e.marked_text_range(window, cx).is_some())
+        }) {
+            self.fail("Finish text composition before importing");
+            cx.notify();
+            return;
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self.busy = true;
+        self.message = None;
+        for field in &self.fields {
+            field
+                .editor
+                .update(cx, |editor, _| editor.set_read_only(true));
+        }
+        cx.notify();
+        let runtime = self.host.runtime.clone();
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => runtime
+                    .spawn_blocking(move || {
+                        dbunk_lib::backend::connection_uri::read_postgres_service(
+                            &paths[0], &service,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Could not import the service".into()))
+                    .map(Some),
+                Ok(Ok(_)) => Ok(None),
+                _ => Err("Could not choose the service file".into()),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                for field in &this.fields {
+                    field
+                        .editor
+                        .update(cx, |editor, _| editor.set_read_only(false));
+                }
+                match result {
+                    Ok(Some(parsed)) => {
+                        let options = parsed.driver_options;
+                        this.tls = parsed.tls.mode;
+                        for (key, text) in [
+                            ("host", parsed.host),
+                            ("port", parsed.port.to_string()),
+                            ("user", parsed.user),
+                            ("database", parsed.database),
+                            ("password", parsed.password.unwrap_or_default()),
+                            ("root-cert", parsed.tls.root_cert_path.unwrap_or_default()),
+                            (
+                                "client-cert",
+                                parsed.tls.client_cert_path.unwrap_or_default(),
+                            ),
+                            ("client-key", parsed.tls.client_key_path.unwrap_or_default()),
+                            ("server-name", parsed.tls.server_name.unwrap_or_default()),
+                            ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
+                            (
+                                "channel-binding",
+                                options.channel_binding.unwrap_or_default(),
+                            ),
+                            (
+                                "application-name",
+                                options.application_name.unwrap_or_default(),
+                            ),
+                            ("time-zone", options.time_zone.unwrap_or_default()),
+                            ("lock-timeout", number(options.lock_timeout_ms)),
+                            ("statement-timeout", number(options.statement_timeout_ms)),
+                            (
+                                "idle-timeout",
+                                number(options.idle_in_transaction_timeout_ms),
+                            ),
+                            ("connect-timeout", number(options.connect_timeout_ms)),
+                            ("keepalive", number(options.keepalive_seconds)),
+                            (
+                                "search-path",
+                                options.default_search_path.unwrap_or_default().join(", "),
+                            ),
+                            ("role", options.default_role.unwrap_or_default()),
+                        ] {
+                            this.replace_field(key, text, window, cx);
+                        }
+                        this.note("Service imported. Review the settings before connecting");
+                    }
+                    Ok(None) => {}
+                    Err(error) => this.fail(error),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn import_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !matches!(self.kind, Kind::Connection { id: None }) {
             return;
@@ -28,14 +139,30 @@ impl Form {
         // prevent repeated imports from retaining earlier passwords in undo.
         for (key, value) in [
             ("host", parsed.host),
+            ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
             ("user", parsed.user),
         ] {
             self.replace_field(key, value, window, cx);
         }
-        if let Some(password) = parsed.password {
-            self.replace_field("password", password, window, cx);
+        for (key, value) in [
+            ("channel-binding", parsed.channel_binding),
+            ("application-name", parsed.application_name),
+            (
+                "connect-timeout",
+                parsed.connect_timeout_ms.map(|v| v.to_string()),
+            ),
+        ] {
+            if let Some(text) = value {
+                self.replace_field(key, text, window, cx);
+            }
+        }
+        // An imported endpoint must never inherit another host's password or
+        // client certificate, even on a second import into the same form.
+        self.replace_field("password", parsed.password.unwrap_or_default(), window, cx);
+        for key in ["root-cert", "client-cert", "client-key", "server-name"] {
+            self.replace_field(key, String::new(), window, cx);
         }
         if let Some(mode) = parsed.tls_mode {
             self.tls = mode;
@@ -67,7 +194,7 @@ impl Form {
             .editor
             .focus_handle(cx)
             .is_focused(window);
-        let secret = key == "password";
+        let secret = matches!(key, "password" | "sentinel-password");
         let editor = self.field_editor(value, secret, window, cx);
         let field = &mut self.fields[index];
         if focused {

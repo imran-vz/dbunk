@@ -29,7 +29,10 @@ pub async fn probe(connection: &RedisStoredConnection) -> Result<(u64, RedisCapa
         // Test every primary before reporting a healthy cluster. The server
         // metadata below describes one primary, never a cluster key total.
         let (_, nodes) = super::topology::cluster::open::<1>(connection).await?;
-        nodes.into_iter().next().ok_or("Redis Cluster has no primaries")?
+        nodes
+            .into_iter()
+            .next()
+            .ok_or("Redis Cluster has no primaries")?
     } else {
         super::topology::open::<1>(connection).await?
     };
@@ -94,11 +97,11 @@ pub async fn probe(connection: &RedisStoredConnection) -> Result<(u64, RedisCapa
 
     if !connection.options.redis_cluster {
         match redis::cmd("DBSIZE").query_async::<u64>(&mut conn).await {
-        Ok(size) => {
-            caps.db_size = Some(size);
-            log::debug!("probe: DBSIZE → {}", size);
-        }
-        Err(err) => log::warn!("probe: DBSIZE failed (continuing) → {}", err),
+            Ok(size) => {
+                caps.db_size = Some(size);
+                log::debug!("probe: DBSIZE → {}", size);
+            }
+            Err(err) => log::warn!("probe: DBSIZE failed (continuing) → {}", err),
         }
     }
 

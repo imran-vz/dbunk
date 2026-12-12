@@ -182,6 +182,7 @@ mod tests {
     #[test]
     fn rewrite_connection_endpoint_keeps_redis_tunnel_metadata() {
         let connection = StoredConnection::Redis(RedisStoredConnection {
+            sentinel_password: String::new(),
             options: Default::default(),
             organization: Default::default(),
             id: "redis-1".into(),

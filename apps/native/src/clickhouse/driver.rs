@@ -41,6 +41,13 @@ impl TabularSession {
         }
     }
 
+    pub fn epoch(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Remote(s) => s.data_epoch(),
+            Self::Http(_) => None,
+        }
+    }
+
     pub fn closed(&self) -> bool {
         match self {
             Self::Http(s) => s.is_closed(),

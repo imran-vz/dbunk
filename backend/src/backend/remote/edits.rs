@@ -12,7 +12,10 @@ const CONFLICT: &str = "The original row or value changed. No update was applied
 const UNCERTAIN: &str = "Could not confirm the update. Check the stored value before retrying";
 const UNSUPPORTED: &str = "This column type cannot be edited losslessly. Use the query editor";
 const INVALID: &str = "The value does not match the column type";
-const CATALOG: Limits = Limits { max_rows: 4096, max_bytes: 2 * 1024 * 1024 };
+const CATALOG: Limits = Limits {
+    max_rows: 4096,
+    max_bytes: 2 * 1024 * 1024,
+};
 const MAX_VALUE: usize = 64 * 1024;
 const MAX_SQL: usize = 1024 * 1024;
 
@@ -57,7 +60,8 @@ fn sql_metadata(schema: &str, table: &str) -> String {
     let object = literal(&format!("{}.{}", bracket(schema), bracket(table)));
     // A caller-owned transaction could roll back after OUTPUT. Do not silently
     // join it, or start a new transaction in IMPLICIT_TRANSACTIONS mode.
-    format!(r#"IF @@TRANCOUNT <> 0 OR (@@OPTIONS & 2) <> 0
+    format!(
+        r#"IF @@TRANCOUNT <> 0 OR (@@OPTIONS & 2) <> 0
     THROW 50001, 'Finish the transaction and turn off implicit transactions before editing cells', 1;
 SELECT c.name, t.name, ic.key_ordinal, c.is_identity, c.is_nullable, c.max_length,
        CONCAT(DB_ID(), ':', o.object_id, ':', CONVERT(varchar(33), o.modify_date, 126)),
@@ -71,26 +75,44 @@ JOIN sys.indexes AS i ON i.object_id=o.object_id AND i.is_primary_key=1 AND i.is
 LEFT JOIN sys.index_columns AS ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id
     AND ic.column_id=c.column_id AND ic.key_ordinal>0
 WHERE o.object_id=OBJECT_ID(N{object}, N'U') AND o.is_ms_shipped=0
-ORDER BY c.column_id"#)
+ORDER BY c.column_id"#
+    )
 }
 
 fn sql_shape(result: Rows) -> Result<Shape, String> {
-    if result.truncated || !result.additional.is_empty() { return Err(STALE.into()); }
-    let first = result.rows.first().ok_or("Editing requires a base table with an enabled primary key")?;
+    if result.truncated || !result.additional.is_empty() {
+        return Err(STALE.into());
+    }
+    let first = result
+        .rows
+        .first()
+        .ok_or("Editing requires a base table with an enabled primary key")?;
     let identity = cell(first, 6)?.to_owned();
     let mut columns = BTreeMap::new();
     for row in &result.rows {
-        let key = row.get(2).ok_or(STALE)?.as_deref()
-            .map(|s| s.parse::<i32>().map(|i| (0, i))).transpose().map_err(|_| STALE)?;
+        let key = row
+            .get(2)
+            .ok_or(STALE)?
+            .as_deref()
+            .map(|s| s.parse::<i32>().map(|i| (0, i)))
+            .transpose()
+            .map_err(|_| STALE)?;
         let usable = cell(row, 7)? == "1";
-        if key.is_some() && !usable { return Err("The primary key contains a hidden, computed, masked or unsupported column".into()); }
+        if key.is_some() && !usable {
+            return Err(
+                "The primary key contains a hidden, computed, masked or unsupported column".into(),
+            );
+        }
         let column = Column {
             key,
             ty: cell(row, 1)?.to_owned(),
             writable: usable && key.is_none() && cell(row, 3)? == "0",
             nullable: cell(row, 4)? == "1",
             length: cell(row, 5)?.parse().map_err(|_| STALE)?,
-            exact_numeric: Some((cell(row, 8)?.parse().map_err(|_| STALE)?, cell(row, 9)?.parse().map_err(|_| STALE)?)),
+            exact_numeric: Some((
+                cell(row, 8)?.parse().map_err(|_| STALE)?,
+                cell(row, 9)?.parse().map_err(|_| STALE)?,
+            )),
         };
         if cell(row, 6)? != identity || columns.insert(cell(row, 0)?.to_owned(), column).is_some() {
             return Err(STALE.into());
@@ -109,15 +131,22 @@ fn cql_shape(table: Rows, result: Rows) -> Result<Shape, String> {
         let kind = cell(row, 2)?;
         let position = cell(row, 3)?.parse::<i32>().map_err(|_| STALE)?;
         let key = match kind {
-            "partition_key" => Some((0,position)),
-            "clustering" => Some((1,position)),
+            "partition_key" => Some((0, position)),
+            "clustering" => Some((1, position)),
             "regular" | "static" => None,
             _ => return Err(STALE.into()),
         };
         let column = Column {
-            ty: cell(row, 1)?.to_owned(), key, writable: kind == "regular", nullable: true, length: -1, exact_numeric: None,
+            ty: cell(row, 1)?.to_owned(),
+            key,
+            writable: kind == "regular",
+            nullable: true,
+            length: -1,
+            exact_numeric: None,
         };
-        if columns.insert(cell(row, 0)?.to_owned(), column).is_some() { return Err(STALE.into()); }
+        if columns.insert(cell(row, 0)?.to_owned(), column).is_some() {
+            return Err(STALE.into());
+        }
     }
     Ok(Shape { identity, columns })
 }
@@ -127,20 +156,35 @@ impl RemoteSession {
     /// current database, principal, transaction state or visible data.
     pub fn data_epoch(&self) -> Option<Uuid> {
         let slot = self.0.socket.try_lock().ok()?;
-        if self.is_closed() { return None; }
+        if self.is_closed() {
+            return None;
+        }
         Some(slot.as_ref()?.generation)
     }
 
     async fn edit_shape(&self, schema: &str, table: &str, id: &str) -> Result<Shape, String> {
         check_names(schema, table)?;
         match self.engine() {
-            DatabaseEngine::SqlServer => sql_shape(self.metadata(&sql_metadata(schema, table), CATALOG, id).await?),
+            DatabaseEngine::SqlServer => sql_shape(
+                self.metadata(&sql_metadata(schema, table), CATALOG, id)
+                    .await?,
+            ),
             DatabaseEngine::Cassandra => {
                 if schema == "system" || schema.starts_with("system_") {
                     return Err("System keyspaces are not editable".into());
                 }
-                let filter = format!("keyspace_name = {} AND table_name = {}", literal(schema), literal(table));
-                let table = self.metadata(&format!("SELECT id FROM system_schema.tables WHERE {filter}"), CATALOG, id).await?;
+                let filter = format!(
+                    "keyspace_name = {} AND table_name = {}",
+                    literal(schema),
+                    literal(table)
+                );
+                let table = self
+                    .metadata(
+                        &format!("SELECT id FROM system_schema.tables WHERE {filter}"),
+                        CATALOG,
+                        id,
+                    )
+                    .await?;
                 let columns = self.metadata(&format!(r#"SELECT column_name, "type", kind, "position" FROM system_schema.columns WHERE {filter}"#), CATALOG, id).await?;
                 cql_shape(table, columns)
             }
@@ -149,16 +193,28 @@ impl RemoteSession {
     }
 
     pub async fn review_cell(&self, change: CellChange) -> Result<CellReview, String> {
-        if let Err(SafetyRefusal::Blocked { reason, .. }) = assert_permitted(&self.0.policy, &WriteIntent::RowMutation, false) {
+        if let Err(SafetyRefusal::Blocked { reason, .. }) =
+            assert_permitted(&self.0.policy, &WriteIntent::RowMutation, false)
+        {
             return Err(reason.into());
         }
-        if self.data_epoch() != Some(change.epoch) { return Err(STALE.into()); }
-        let shape = self.edit_shape(&change.database, &change.table, &Uuid::new_v4().to_string()).await?;
+        if self.data_epoch() != Some(change.epoch) {
+            return Err(STALE.into());
+        }
+        let shape = self
+            .edit_shape(&change.database, &change.table, &Uuid::new_v4().to_string())
+            .await?;
         let sql = statement(self.engine(), &shape, &change)?;
-        let generation = self.data_epoch().filter(|epoch| *epoch == change.epoch).ok_or(STALE)?;
+        let generation = self
+            .data_epoch()
+            .filter(|epoch| *epoch == change.epoch)
+            .ok_or(STALE)?;
         Ok(CellReview {
-            token: Review::new(generation, &sql), sql, shape,
-            database: change.database, table: change.table,
+            token: Review::new(generation, &sql),
+            sql,
+            shape,
+            database: change.database,
+            table: change.table,
         })
     }
 
@@ -167,24 +223,37 @@ impl RemoteSession {
         let authorization = assert_permitted(&self.0.policy, &intent, true)
             .map_err(|_| "This connection does not allow cell updates")?;
         let epoch = self.data_epoch().ok_or(STALE)?;
-        if review.sql.len() > MAX_SQL || review.token != Review::new(epoch, &review.sql)
+        if review.sql.len() > MAX_SQL
+            || review.token != Review::new(epoch, &review.sql)
             || self.edit_shape(&review.database, &review.table, id).await? != review.shape
         {
             return Err(STALE.into());
         }
         // Request::User rechecks both the exact SQL and the generation under
         // the execution lock, covering intervening commands in another tab.
-        let result = self.run(&review.sql, Limits { max_rows: 2, max_bytes: 512 * 1024 }, id, Request::User(Some(review.token))).await
+        let result = self
+            .run(
+                &review.sql,
+                Limits {
+                    max_rows: 2,
+                    max_bytes: 512 * 1024,
+                },
+                id,
+                Request::User(Some(review.token)),
+            )
+            .await
             .map_err(|error| {
                 if self.engine() == DatabaseEngine::Cassandra {
                     // An LWT may have been applied even if it timed out. A
                     // fresh connection must discard all older paging state.
                     self.0.invalidate();
                     format!("{error}. {UNCERTAIN}")
-                } else { error }
+                } else {
+                    error
+                }
             })?;
         match applied(self.engine(), &result) {
-            Some(true) => {},
+            Some(true) => {}
             Some(false) => return Err(CONFLICT.into()),
             None => {
                 self.0.invalidate();
@@ -192,7 +261,11 @@ impl RemoteSession {
             }
         }
         if authorization.audit_disposition() == AuditDisposition::RequiredAfterSuccess {
-            let operation = if self.engine() == DatabaseEngine::SqlServer { "sql_server_cell_edit" } else { "cassandra_cell_edit" };
+            let operation = if self.engine() == DatabaseEngine::SqlServer {
+                "sql_server_cell_edit"
+            } else {
+                "cassandra_cell_edit"
+            };
             gate::record_override(&self.0.pool, &self.0.id, operation, &intent).await;
         }
         Ok(())
@@ -200,18 +273,21 @@ impl RemoteSession {
 }
 
 fn applied(engine: DatabaseEngine, result: &Rows) -> Option<bool> {
-    if result.truncated || !result.additional.is_empty() { return None; }
+    if result.truncated || !result.additional.is_empty() {
+        return None;
+    }
     let label = result.columns.first()?.0.as_str();
     match engine {
         DatabaseEngine::SqlServer if label == "dbunk_applied" && result.columns.len() == 1 => {
             match result.rows.as_slice() {
                 [] => Some(false),
-                [row] if cell(row,0).ok() == Some("1") => Some(true),
+                [row] if cell(row, 0).ok() == Some("1") => Some(true),
                 _ => None,
             }
         }
-        DatabaseEngine::Cassandra if label == "[applied]" && result.rows.len() == 1 =>
-            cell(&result.rows[0], 0).ok()?.parse().ok(),
+        DatabaseEngine::Cassandra if label == "[applied]" && result.rows.len() == 1 => {
+            cell(&result.rows[0], 0).ok()?.parse().ok()
+        }
         _ => None,
     }
 }
@@ -225,7 +301,9 @@ impl Column {
         let check_length = |bytes: usize| {
             if self.length >= 0 && bytes > self.length as usize {
                 Err("Value exceeds the column length".to_owned())
-            } else { Ok(()) }
+            } else {
+                Ok(())
+            }
         };
         let ty = self.ty.as_str();
         match (tds, ty) {
@@ -234,16 +312,23 @@ impl Column {
                     // A non-Unicode code page can silently replace a character
                     // with '?'. Never infer the server's code page from the UI.
                     if new && !value.is_ascii() {
-                        return Err("Use the query editor for non-ASCII writes to a non-Unicode column".into());
+                        return Err(
+                            "Use the query editor for non-ASCII writes to a non-Unicode column"
+                                .into(),
+                        );
                     }
-                    if new { check_length(value.len())?; }
+                    if new {
+                        check_length(value.len())?;
+                    }
                 } else {
                     check_length(value.encode_utf16().count() * 2)?;
                 }
                 Ok(format!("N{}", literal(value)))
             }
             (false, "text" | "varchar" | "ascii") => {
-                if ty == "ascii" && !value.is_ascii() { return Err(invalid()); }
+                if ty == "ascii" && !value.is_ascii() {
+                    return Err(invalid());
+                }
                 Ok(literal(value))
             }
             (true, "bit") => match value {
@@ -251,7 +336,10 @@ impl Column {
                 "1" | "true" => Ok("1".into()),
                 _ => Err(invalid()),
             },
-            (false, "boolean") => value.parse::<bool>().map(|v| v.to_string()).map_err(|_| invalid()),
+            (false, "boolean") => value
+                .parse::<bool>()
+                .map(|v| v.to_string())
+                .map_err(|_| invalid()),
             (_, "tinyint" | "smallint" | "int" | "bigint") => {
                 let n = value.parse::<i64>().map_err(|_| invalid())?;
                 let fits = match ty {
@@ -261,15 +349,23 @@ impl Column {
                     "int" => i32::try_from(n).is_ok(),
                     _ => true,
                 };
-                if !fits { return Err(invalid()); }
+                if !fits {
+                    return Err(invalid());
+                }
                 Ok(n.to_string())
             }
             (true, "numeric" | "decimal") => {
                 let (precision, scale) = self.exact_numeric.ok_or(STALE)?;
-                if !(1..=38).contains(&precision) || scale > precision { return Err(STALE.into()); }
+                if !(1..=38).contains(&precision) || scale > precision {
+                    return Err(STALE.into());
+                }
                 let unsigned = value.strip_prefix('-').unwrap_or(value);
                 let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-                if whole.is_empty() || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit())
+                if whole.is_empty()
+                    || !whole
+                        .bytes()
+                        .chain(fraction.bytes())
+                        .all(|b| b.is_ascii_digit())
                     || whole.trim_start_matches('0').len() > usize::from(precision - scale)
                     || fraction.len() > usize::from(scale)
                 {
@@ -279,21 +375,36 @@ impl Column {
                 // zero padding. Never round to fit the declared scale.
                 let whole = whole.trim_start_matches('0');
                 let fraction = fraction.trim_end_matches('0');
-                let sign = if value.starts_with('-') && !(whole.is_empty() && fraction.is_empty()) { "-" } else { "" };
+                let sign = if value.starts_with('-') && !(whole.is_empty() && fraction.is_empty()) {
+                    "-"
+                } else {
+                    ""
+                };
                 let point = if fraction.is_empty() { "" } else { "." };
                 let whole = if whole.is_empty() { "0" } else { whole };
-                Ok(format!("CONVERT(decimal({precision},{scale}), '{sign}{whole}{point}{fraction}')"))
+                Ok(format!(
+                    "CONVERT(decimal({precision},{scale}), '{sign}{whole}{point}{fraction}')"
+                ))
             }
-            (false, "varint") if value.len() <= 4096 => {
-                value.parse::<num_bigint::BigInt>().map(|n| n.to_string()).map_err(|_| invalid())
-            }
+            (false, "varint") if value.len() <= 4096 => value
+                .parse::<num_bigint::BigInt>()
+                .map(|n| n.to_string())
+                .map_err(|_| invalid()),
             (true, "uniqueidentifier") | (false, "uuid" | "timeuuid") => {
                 let uuid = Uuid::parse_str(value).map_err(|_| invalid())?;
-                if ty == "timeuuid" && uuid.get_version_num() != 1 { return Err(invalid()); }
-                if tds { Ok(literal(&uuid.to_string())) } else { Ok(uuid.to_string()) }
+                if ty == "timeuuid" && uuid.get_version_num() != 1 {
+                    return Err(invalid());
+                }
+                if tds {
+                    Ok(literal(&uuid.to_string()))
+                } else {
+                    Ok(uuid.to_string())
+                }
             }
-            (false, "inet") => value.parse::<std::net::IpAddr>()
-                .map(|ip| literal(&ip.to_string())).map_err(|_| invalid()),
+            (false, "inet") => value
+                .parse::<std::net::IpAddr>()
+                .map(|ip| literal(&ip.to_string()))
+                .map_err(|_| invalid()),
             (_, "date") => {
                 let date = value.parse::<chrono::NaiveDate>().map_err(|_| invalid())?;
                 if tds {
@@ -303,9 +414,13 @@ impl Column {
                 }
             }
             (false, "timestamp") => {
-                if let Ok(ms) = value.parse::<i64>() { return Ok(ms.to_string()); }
+                if let Ok(ms) = value.parse::<i64>() {
+                    return Ok(ms.to_string());
+                }
                 let date = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| invalid())?;
-                if !date.timestamp_subsec_nanos().is_multiple_of(1_000_000) { return Err(invalid()); }
+                if !date.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+                    return Err(invalid());
+                }
                 Ok(date.timestamp_millis().to_string())
             }
             (true, "varbinary") | (false, "blob") => {
@@ -329,7 +444,10 @@ impl Column {
             return Ok(format!("DATALENGTH(CONVERT(nvarchar(max), {name})) = {bytes} AND CONVERT(varbinary(max), CONVERT(nvarchar(max), {name})) = CONVERT(varbinary(max), {value})"));
         }
         if tds && self.ty == "varbinary" {
-            return Ok(format!("DATALENGTH({name}) = {} AND {name} = {value}", (value.len()-2)/2));
+            return Ok(format!(
+                "DATALENGTH({name}) = {} AND {name} = {value}",
+                (value.len() - 2) / 2
+            ));
         }
         Ok(format!("{name} = {value}"))
     }
@@ -350,7 +468,9 @@ fn statement(engine: DatabaseEngine, shape: &Shape, change: &CellChange) -> Resu
     let name = change.columns.get(change.index).ok_or(STALE)?;
     let target = shape.columns.get(name).ok_or(STALE)?;
     if !target.writable || target.key.is_some() {
-        return Err("Primary keys, generated, identity, masked and static columns cannot be edited".into());
+        return Err(
+            "Primary keys, generated, identity, masked and static columns cannot be edited".into(),
+        );
     }
     let old = row[name];
     if old == change.value.as_deref() {
@@ -371,7 +491,9 @@ fn statement(engine: DatabaseEngine, shape: &Shape, change: &CellChange) -> Resu
         Some(value) => target.compare(tds, &name, value)?,
         None if tds => format!("{name} IS NULL"),
         // IF col = null also matches a deleted row and can re-create it.
-        None => return Err("Cannot safely edit a missing Cassandra value. Use the query editor".into()),
+        None => {
+            return Err("Cannot safely edit a missing Cassandra value. Use the query editor".into())
+        }
     };
     let mut key = BTreeMap::new();
     for (column, spec) in &shape.columns {
@@ -389,11 +511,19 @@ fn statement(engine: DatabaseEngine, shape: &Shape, change: &CellChange) -> Resu
     let mut bytes = 0;
     for ((kind, position), (column, spec)) in key {
         let next = expected.get_mut(usize::from(kind)).ok_or(STALE)?;
-        if *next != position { return Err(STALE.into()); }
+        if *next != position {
+            return Err(STALE.into());
+        }
         *next += 1;
-        let value = row.get(column).copied().flatten().ok_or("Every primary-key column must be loaded and non-NULL")?;
+        let value = row
+            .get(column)
+            .copied()
+            .flatten()
+            .ok_or("Every primary-key column must be loaded and non-NULL")?;
         bytes += value.len();
-        if bytes > MAX_SQL / 4 { return Err("The primary key is too large to review".into()); }
+        if bytes > MAX_SQL / 4 {
+            return Err("The primary key is too large to review".into());
+        }
         predicates.push(spec.compare(tds, &quote(column), value)?);
     }
     let object = format!("{}.{}", quote(&change.database), quote(&change.table));
@@ -405,7 +535,9 @@ fn statement(engine: DatabaseEngine, shape: &Shape, change: &CellChange) -> Resu
     } else {
         format!("UPDATE {object} SET {name} = {new}\nWHERE {keys}\nIF {guard};")
     };
-    if sql.len() > MAX_SQL { return Err("The cell update exceeds 1 MiB".into()); }
+    if sql.len() > MAX_SQL {
+        return Err("The cell update exceeds 1 MiB".into());
+    }
     if tds && super::sql_server::batches::split(&sql)?.as_slice() != [sql.as_str()] {
         return Err("The edit contains an ambiguous SQL Server batch boundary".into());
     }
@@ -419,9 +551,14 @@ mod tests {
 
     fn rows(data: &[&[&str]]) -> Rows {
         Rows {
-            rows: data.iter().map(|row| row.iter().map(|value|
-                (!value.is_empty()).then(|| (*value).to_string())
-            ).collect()).collect(),
+            rows: data
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| (!value.is_empty()).then(|| (*value).to_string()))
+                        .collect()
+                })
+                .collect(),
             ..Rows::default()
         }
     }
@@ -432,7 +569,11 @@ mod tests {
             database: "d]b".into(),
             table: "t\"able".into(),
             columns: vec!["name".into(), "id".into(), "tenant".into()],
-            row: vec![Some("O'Brien ".into()), Some("42".into()), Some("west".into())],
+            row: vec![
+                Some("O'Brien ".into()),
+                Some("42".into()),
+                Some("west".into()),
+            ],
             index: 0,
             value: Some("a'; DROP TABLE t; --".into()),
         }
@@ -440,10 +581,15 @@ mod tests {
 
     fn sql_columns() -> Shape {
         sql_shape(rows(&[
-            &["id","bigint","2","1","0","8","1:2:3","1","19","0"],
-            &["name","nvarchar","","0","1","80","1:2:3","1","0","0"],
-            &["tenant","varchar","1","0","0","16","1:2:3","1","0","0"],
-        ])).unwrap()
+            &["id", "bigint", "2", "1", "0", "8", "1:2:3", "1", "19", "0"],
+            &[
+                "name", "nvarchar", "", "0", "1", "80", "1:2:3", "1", "0", "0",
+            ],
+            &[
+                "tenant", "varchar", "1", "0", "0", "16", "1:2:3", "1", "0", "0",
+            ],
+        ]))
+        .unwrap()
     }
 
     #[test]
@@ -451,13 +597,16 @@ mod tests {
         let shape = sql_columns();
         let mut edit = change();
         let sql = statement(SqlServer, &shape, &edit).unwrap();
-        assert!(sql.starts_with("UPDATE TOP (1) [d]]b].[t\"able] SET [name] = N'a''; DROP TABLE t; --'"));
+        assert!(sql
+            .starts_with("UPDATE TOP (1) [d]]b].[t\"able] SET [name] = N'a''; DROP TABLE t; --'"));
         assert!(sql.contains("OUTPUT 1 AS [dbunk_applied]"));
         assert!(sql.contains("DATALENGTH(CONVERT(nvarchar(max), [name])) = 16"));
         assert!(sql.contains("CONVERT(varbinary(max), N'O''Brien ')"));
         assert!(sql.contains("[id] = 42"));
         edit.row[0] = None;
-        assert!(statement(SqlServer, &shape, &edit).unwrap().contains("[name] IS NULL"));
+        assert!(statement(SqlServer, &shape, &edit)
+            .unwrap()
+            .contains("[name] IS NULL"));
         edit.row[1] = Some("0 OR 1=1".into());
         assert!(statement(SqlServer, &shape, &edit).is_err());
         edit.columns.remove(1);
@@ -474,7 +623,9 @@ mod tests {
         name.exact_numeric = Some((5, 2));
         edit.row[0] = Some("-0.25".into());
         edit.value = Some("999.99".into());
-        assert!(statement(SqlServer, &shape, &edit).unwrap().contains("decimal(5,2), '999.99'"));
+        assert!(statement(SqlServer, &shape, &edit)
+            .unwrap()
+            .contains("decimal(5,2), '999.99'"));
         for value in ["1000.00", "0.259", "-00.25", "1'); DELETE FROM t; --"] {
             edit.value = Some(value.into());
             assert!(statement(SqlServer, &shape, &edit).is_err());
@@ -489,11 +640,15 @@ mod tests {
 
     #[test]
     fn cql_requires_partition_clustering_and_an_existing_regular_value() {
-        let shape = cql_shape(rows(&[&["table-id"]]), rows(&[
-            &["id","int","clustering","0"],
-            &["tenant","text","partition_key","0"],
-            &["name","text","regular","-1"],
-        ])).unwrap();
+        let shape = cql_shape(
+            rows(&[&["table-id"]]),
+            rows(&[
+                &["id", "int", "clustering", "0"],
+                &["tenant", "text", "partition_key", "0"],
+                &["name", "text", "regular", "-1"],
+            ]),
+        )
+        .unwrap();
         let mut edit = change();
         let sql = statement(Cassandra, &shape, &edit).unwrap();
         assert_eq!(sql, "UPDATE \"d]b\".\"t\"\"able\" SET \"name\" = 'a''; DROP TABLE t; --'\nWHERE \"tenant\" = 'west' AND \"id\" = 42\nIF \"name\" = 'O''Brien ';");
@@ -513,7 +668,8 @@ mod tests {
         sql.rows.push(vec![Some("1".into())]);
         assert_eq!(applied(SqlServer, &sql), None);
         let mut cql = Rows::new(vec![("[applied]".into(), "boolean".into())]);
-        cql.rows.push(vec![Some("false".into()), Some("stale".into())]);
+        cql.rows
+            .push(vec![Some("false".into()), Some("stale".into())]);
         assert_eq!(applied(Cassandra, &cql), Some(false));
         cql.rows[0] = vec![Some("true".into())];
         assert_eq!(applied(Cassandra, &cql), Some(true));

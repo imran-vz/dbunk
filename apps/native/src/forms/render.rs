@@ -157,7 +157,7 @@ impl Form {
     }
 
     /// Whether `key` is a field of this form and currently shown.
-    fn shows_field(&self, key: &str) -> bool {
+    pub(super) fn shows_field(&self, key: &str) -> bool {
         self.fields.iter().any(|field| field.key == key) && self.field_visible(key)
     }
 
@@ -515,6 +515,19 @@ impl Form {
                 cx,
             )));
         }
+        if engine == Engine::SqlServer {
+            for (toggle, label) in [
+                (engine::Toggle::Kerberos, "Kerberos ticket"),
+                (engine::Toggle::AzureRedirect, "Azure redirection"),
+            ] {
+                endpoint = endpoint.child(div().col_span(2).child(self.button(
+                    label,
+                    FormAction::EngineToggle(toggle),
+                    self.toggles.get(toggle),
+                    cx,
+                )));
+            }
+        }
         for key in ["user", "password"] {
             if let Some(input) = field(self, key) {
                 endpoint =
@@ -527,7 +540,27 @@ impl Form {
         }
         let mut section = ui::section("Connection").child(endpoint);
         if engine == Engine::Sqlite {
-            section = section.child(hint("Choose an existing database file."));
+            let mut buttons = chip_row().child(self.button(
+                "SQLCipher",
+                FormAction::EngineToggle(engine::Toggle::SqlCipher),
+                self.toggles.sqlcipher,
+                cx,
+            ));
+            if self.engine_selectable() {
+                buttons = buttons.child(self.button(
+                    "Create new file on save",
+                    FormAction::EngineToggle(engine::Toggle::CreateFile),
+                    self.toggles.create_file,
+                    cx,
+                ));
+            }
+            section = section
+                .child(buttons)
+                .child(hint(if self.toggles.create_file {
+                    "Enter a new absolute path. Existing files are never replaced."
+                } else {
+                    "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
+                }));
         } else if engine == Engine::SqlServer {
             section = section.child(hint(
                 r"For a named instance, use host\instance and clear Port. SSH requires a host and TCP port.",
@@ -570,20 +603,63 @@ impl Form {
 
         let driver_fields: &[&str] = match engine {
             Engine::Postgres => &engine::POSTGRES_ONLY,
-            Engine::Sqlite => &["busy-timeout", "sqlite-cache", "sqlite-mmap"],
+            Engine::Sqlite => &[
+                "busy-timeout",
+                "sqlite-cache",
+                "sqlite-mmap",
+                "cipher-compatibility",
+                "attachments",
+            ],
             Engine::MySql => &[
                 "mysql-socket",
+                "mysql-hosts",
                 "mysql-charset",
                 "mysql-collation",
                 "mysql-time-zone",
+                "mysql-mode",
+                "mysql-lock-wait",
+                "transaction-isolation",
             ],
-            Engine::ClickHouse => &["ch-threads", "ch-time", "ch-memory"],
-            Engine::Redis => &["redis-sentinel"],
-            Engine::SqlServer => &[],
-            Engine::Cassandra => &["consistency", "serial-consistency", "compression"],
+            Engine::ClickHouse => &["ch-threads", "ch-time", "ch-memory", "ch-settings"],
+            Engine::Redis => &["redis-sentinel", "sentinel-user", "sentinel-password"],
+            Engine::SqlServer => &[
+                "sql-app",
+                "sql-language",
+                "sql-date-format",
+                "sql-lock-timeout",
+                "transaction-isolation",
+            ],
+            Engine::Cassandra => &[
+                "consistency",
+                "serial-consistency",
+                "compression",
+                "peers",
+                "rack",
+                "cql-page-size",
+                "cql-keepalive",
+            ],
         };
         if !driver_fields.is_empty() {
             let mut driver = grid(2);
+            if engine == Engine::Postgres
+                && matches!(self.kind, Kind::Connection { id: None })
+                && let Some(service) = field(self, "pg-service")
+            {
+                driver = driver.child(service).child(self.button(
+                    "Import service file…",
+                    FormAction::ImportService,
+                    false,
+                    cx,
+                ));
+            }
+            if engine == Engine::Cassandra {
+                driver = driver.child(self.button(
+                    "Contact points only",
+                    FormAction::EngineToggle(engine::Toggle::SeedsOnly),
+                    self.toggles.seeds_only,
+                    cx,
+                ));
+            }
             for key in driver_fields {
                 if let Some(input) = field(self, key) {
                     driver = driver.child(input);
@@ -599,9 +675,21 @@ impl Form {
                 ));
             }
             if engine == Engine::Redis {
-                let toggle = engine::Toggle::RedisResp3;
-                driver=driver.child(self.button("RESP3",FormAction::EngineToggle(toggle),self.toggles.get(toggle),cx))
-                    .child(hint("For Sentinel, enter the service name and use the Sentinel hosts and port above. Credentials apply to the primary.").col_span_full());
+                for (label, toggle) in [
+                    ("RESP3", engine::Toggle::RedisResp3),
+                    ("Cluster", engine::Toggle::RedisCluster),
+                ] {
+                    driver = driver.child(self.button(
+                        label,
+                        FormAction::EngineToggle(toggle),
+                        self.toggles.get(toggle),
+                        cx,
+                    ));
+                }
+                driver=driver.child(hint(if self.toggles.redis_cluster{"Use database 0 and comma-separated cluster seeds. The client connects to discovered primary nodes."}else{"For Sentinel, enter its service, hosts and port. The main login is for the primary."}).col_span_full());
+            }
+            if engine == Engine::Sqlite {
+                driver=driver.child(hint(r#"Attachments use [{"schema":"archive","path":"/data/archive.db"}]. Encrypted files share one key."#).col_span_full());
             }
             content = content.child(ui::section("Driver options").child(driver));
         }

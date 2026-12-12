@@ -20,7 +20,7 @@ mod cluster_session;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
-use cluster_session::{Console, Attempt};
+use cluster_session::{Attempt, Console};
 use redis::aio::MultiplexedConnection;
 use std::time::Duration;
 
@@ -319,16 +319,23 @@ impl RedisSession {
     pub fn default_db(&self) -> u8 {
         self.default_db
     }
-
 }
 
 impl Connections {
-    fn new(connection: &RedisStoredConnection, policy: RedisPolicy, routes: Option<cluster::Routes>, sockets: Vec<[topology::Socket; 2]>) -> Self {
+    fn new(
+        connection: &RedisStoredConnection,
+        policy: RedisPolicy,
+        routes: Option<cluster::Routes>,
+        sockets: Vec<[topology::Socket; 2]>,
+    ) -> Self {
         let mut console = Vec::with_capacity(sockets.len());
         let mut browse = Vec::with_capacity(sockets.len());
         for [commands, reads] in sockets {
             console.push(Lane::new(commands, connection.db_number));
-            browse.push(tokio::sync::Mutex::new(Lane::new(reads, connection.db_number)));
+            browse.push(tokio::sync::Mutex::new(Lane::new(
+                reads,
+                connection.db_number,
+            )));
         }
         Self {
             connection_id: connection.id.clone(),
@@ -438,11 +445,17 @@ impl Connections {
         }
         let measured = match self.switch_db(&mut lane, db).await {
             Ok(()) if attempt.slot.is_some() => {
-                match tokio::time::timeout(REDIS_COMMAND_TIMEOUT,pipe.query_async::<Vec<i64>>(&mut lane.connection)).await {
+                match tokio::time::timeout(
+                    REDIS_COMMAND_TIMEOUT,
+                    pipe.query_async::<Vec<i64>>(&mut lane.connection),
+                )
+                .await
+                {
                     Err(_) => return Err(self.lose(timeout_message())),
                     Ok(Err(error)) if attempt.capture(&error) => return Err(attempt.interrupted()),
-                    Ok(Err(error)) if self.topology_changed(&error) || is_transport(&error) =>
-                        return Err(self.lose(redis_connection::redis_err(error))),
+                    Ok(Err(error)) if self.topology_changed(&error) || is_transport(&error) => {
+                        return Err(self.lose(redis_connection::redis_err(error)))
+                    }
                     Ok(Err(_)) if attempt.asking.is_some() => return Err(attempt.interrupted()),
                     Ok(Err(_)) => return Ok(None),
                     Ok(Ok(sizes)) => Ok(sizes),
@@ -574,11 +587,24 @@ impl Connections {
             for name in &names {
                 pipe.cmd("TYPE").arg(name);
             }
-            match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, pipe.query_async(&mut lane.connection)).await {
+            match tokio::time::timeout(
+                REDIS_COMMAND_TIMEOUT,
+                pipe.query_async(&mut lane.connection),
+            )
+            .await
+            {
                 Err(_) => return Err(self.lose(timeout_message())),
-                Ok(Err(error)) if self.topology_changed(&error) => return Err(self.invalidate_scan()),
-                Ok(Err(error)) if is_transport(&error) => return Err(self.lose(redis_connection::redis_err(error))),
-                Ok(Err(error)) => return Err(RedisSessionError::Failed(redis_connection::redis_err(error))),
+                Ok(Err(error)) if self.topology_changed(&error) => {
+                    return Err(self.invalidate_scan())
+                }
+                Ok(Err(error)) if is_transport(&error) => {
+                    return Err(self.lose(redis_connection::redis_err(error)))
+                }
+                Ok(Err(error)) => {
+                    return Err(RedisSessionError::Failed(redis_connection::redis_err(
+                        error,
+                    )))
+                }
                 Ok(Ok(kinds)) => kinds,
             }
         };
@@ -632,10 +658,16 @@ impl Connections {
         self.switch_db(&mut lane, db).await?;
         let result = tokio::time::timeout(
             REDIS_COMMAND_TIMEOUT,
-            inspect_on(&mut attempt.wire(&mut lane.connection), &self.connection_id, key.into()),
+            inspect_on(
+                &mut attempt.wire(&mut lane.connection),
+                &self.connection_id,
+                key.into(),
+            ),
         )
         .await;
-        if attempt.redirect.is_some() { return Err(attempt.interrupted()); }
+        if attempt.redirect.is_some() {
+            return Err(attempt.interrupted());
+        }
         match result {
             Err(_) => Err(self.lose(timeout_message())),
             Ok(Ok(inspection)) => Ok(inspection),

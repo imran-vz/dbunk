@@ -406,7 +406,7 @@ impl Backend {
     /// released, under their own deadline.
     pub async fn open_sqlite_session(&self, id: String) -> Result<SqliteSession, String> {
         let authority = self.development()?;
-        let (config, options) = self
+        let (config, options, passphrase) = self
             .development_call(move |state| async move {
                 Ok(async {
                     let rows = crate::storage::read_native_connections(&state.pool).await?;
@@ -422,6 +422,17 @@ impl Backend {
                     let StoredConnection::SQLite(sqlite) = &connection else {
                         return Err("Connection is not a SQLite database".into());
                     };
+                    let passphrase = if sqlite.options.sqlcipher {
+                        let _guard = crate::credentials::mutation_guard(&state.credentials).await;
+                        let mode = crate::app::current_credential_mode(&state).await?;
+                        crate::credentials::read_all_cached(&state.credentials, mode)
+                            .await?
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     Ok((
                         SqliteSessionConfig {
                             connection_id: sqlite.id.clone(),
@@ -431,19 +442,24 @@ impl Backend {
                             audit: Some(state.pool.clone()),
                         },
                         sqlite.options.clone(),
+                        passphrase,
                     ))
                 }
                 .await)
             })
             .await
             .map_err(|_| "Native backend is closing".to_string())??;
-        tokio::time::timeout(
-            OPEN_TIMEOUT,
-            super::development::connections::engine_connections::check_sqlite_file(&config.path),
-        )
-        .await
-        .map_err(|_| "SQLite database file check timed out".to_string())??;
-        SqliteSession::open_with_options(config, &options).await
+        if config.path != ":memory:" {
+            tokio::time::timeout(
+                OPEN_TIMEOUT,
+                super::development::connections::engine_connections::check_sqlite_file(
+                    &config.path,
+                ),
+            )
+            .await
+            .map_err(|_| "SQLite database file check timed out".to_string())??;
+        }
+        SqliteSession::open_file(config, &options, &passphrase).await
     }
 }
 
@@ -453,9 +469,18 @@ impl SqliteSession {
         Self::open_with_options(config, &crate::AdapterOptions::default()).await
     }
 
+    #[cfg(test)]
     async fn open_with_options(
         config: SqliteSessionConfig,
         settings: &crate::AdapterOptions,
+    ) -> Result<Self, String> {
+        Self::open_file(config, settings, "").await
+    }
+
+    async fn open_file(
+        config: SqliteSessionConfig,
+        settings: &crate::AdapterOptions,
+        passphrase: &str,
     ) -> Result<Self, String> {
         let options = SqliteConnectOptions::new()
             .filename(&config.path)
@@ -463,26 +488,16 @@ impl SqliteSession {
             .read_only(config.read_only)
             .foreign_keys(settings.foreign_keys.unwrap_or(false))
             .statement_cache_capacity(32);
-        let options = crate::dispatch::transport::sqlite_options(options, settings)?;
-        let mut connection =
-            tokio::time::timeout(OPEN_TIMEOUT, SqliteConnection::connect_with(&options))
-                .await
-                .map_err(|_| "Opening the SQLite database timed out".to_string())?
-                .map_err(|error| format!("Could not open the SQLite database: {error}"))?;
-        // Reading the schema proves the file is a database; SQLite opens
-        // files lazily.
-        let version = sqlx::query_scalar::<_, String>(
-            "SELECT sqlite_version() FROM (SELECT count(*) FROM sqlite_master)",
+        let mut connection = tokio::time::timeout(
+            OPEN_TIMEOUT,
+            super::sqlite_files::open(options, settings, passphrase, config.read_only),
         )
-        .fetch_one(&mut connection)
-        .await;
-        let version = match version {
-            Ok(version) => version,
-            Err(error) => {
-                let _ = connection.close().await;
-                return Err(format!("SQLite database is unreadable: {error}"));
-            }
-        };
+        .await
+        .map_err(|_| "Opening the SQLite database timed out")??;
+        let version = sqlx::query_scalar::<_, String>("SELECT sqlite_version()")
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|_| "Could not read the SQLite version")?;
         let shared = Arc::new(Shared::default());
         {
             let shared = shared.clone();

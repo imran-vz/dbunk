@@ -19,7 +19,7 @@ pub struct ParsedPostgresUri {
     pub port: u16,
     pub user: String,
     pub database: String,
-    /// Absent and explicitly empty URI passwords leave a typed password alone.
+    /// Absent and explicitly empty URI passwords are represented by None.
     pub password: Option<String>,
     /// None preserves the form's current TLS mode.
     pub tls_mode: Option<DevelopmentTlsMode>,

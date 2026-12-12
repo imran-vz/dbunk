@@ -26,9 +26,7 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         let host = trimmed("host");
         if host.is_empty() {
             errors.push(("host", "Enter a host".into()));
-        } else if engine == Engine::Cassandra
-            || (engine == Engine::Redis && !trimmed("redis-sentinel").is_empty())
-        {
+        } else if engine == Engine::Cassandra || (engine == Engine::Redis && host.contains(',')) {
             if host
                 .split(',')
                 .map(str::trim)
@@ -68,7 +66,7 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         }
     }
     if engine.shows("path") && trimmed("path").is_empty() {
-        errors.push(("path", "Choose an existing database file".into()));
+        errors.push(("path", "Enter a database path or :memory:".into()));
     }
     if engine == Engine::Sqlite {
         let timeout = trimmed("busy-timeout");

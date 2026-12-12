@@ -101,7 +101,37 @@ pub(crate) async fn mutate(
             password,
             copy_from,
         } => {
-            if let Some(source) = copy_from {
+            let previous = all.iter().find(|old| old.id() == connection.id());
+            let changed = previous.is_some_and(|old| !destination_matches(connection, old));
+            let remove = matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos)
+                || matches!(connection, StoredConnection::SQLite(sql) if !sql.options.sqlcipher
+                    && previous.is_some_and(|old| old.adapter_options().is_some_and(|o| o.sqlcipher)));
+            if changed && !remove && password.is_empty() && secrets.contains_key(connection.id()) {
+                return Err("Enter the password again after changing the connection endpoint or transport security settings.".into());
+            }
+            if let StoredConnection::Redis(redis) = connection {
+                let target = sentinel_secret_id(&redis.id);
+                if redis.options.redis_sentinel.is_none() {
+                    secrets.remove(&target);
+                } else if let Some(source) = copy_from {
+                    if let Some(secret) = secrets.get(&sentinel_secret_id(source)).cloned() {
+                        secrets.insert(target, secret);
+                    }
+                } else if !redis.sentinel_password.is_empty() {
+                    secrets.insert(target, redis.sentinel_password.clone());
+                } else if changed && secrets.contains_key(&target) {
+                    return Err("Enter the Sentinel password again after changing the connection destination".into());
+                }
+            }
+            if matches!(connection,StoredConnection::SQLite(c) if c.options.sqlcipher)
+                && password.is_empty()
+                && !secrets.contains_key(copy_from.as_deref().unwrap_or(connection.id()))
+            {
+                return Err("A SQLCipher passphrase is required".into());
+            }
+            if remove {
+                secrets.remove(connection.id());
+            } else if let Some(source) = copy_from {
                 if let Some(secret) = secrets.get(source).cloned() {
                     secrets.insert(connection.id().into(), secret);
                 }
@@ -111,6 +141,7 @@ pub(crate) async fn mutate(
         }
         Change::Delete { id } => {
             secrets.remove(id);
+            secrets.remove(&sentinel_secret_id(id));
         }
         Change::SaveBastion { bastion, patch } => {
             secrets = apply_bastion_secret_patch(secrets, patch);
@@ -228,6 +259,9 @@ pub(crate) async fn mutate(
     Ok(match change {
         Change::Save { mut connection, .. } => {
             connection.set_password(String::new());
+            if let StoredConnection::Redis(c) = &mut connection {
+                c.sentinel_password.clear();
+            }
             Some(connection)
         }
         Change::Delete { .. } | Change::SaveBastion { .. } | Change::DeleteBastion { .. } => None,

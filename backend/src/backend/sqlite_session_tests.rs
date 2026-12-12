@@ -89,6 +89,22 @@ const ENDLESS: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 F
                        SELECT count(*) FROM n";
 
 #[tokio::test]
+async fn memory_databases_are_session_private_and_have_no_disk_filename() {
+    let a = open(":memory:").await;
+    let b = open(":memory:").await;
+    completed(run(&a, "CREATE TABLE scratch(n INTEGER)").await);
+    let (sets, _) = completed(run(&a, "PRAGMA database_list").await);
+    assert_eq!(sets[0].rows[0][2].as_deref(), Some(""));
+    assert_eq!(
+        a.objects(a.ticket()).await.unwrap().databases[0].tables[0].name,
+        "scratch"
+    );
+    assert!(b.objects(b.ticket()).await.unwrap().databases[0]
+        .tables
+        .is_empty());
+}
+
+#[tokio::test]
 async fn objects_list_main_and_attached_databases_by_kind() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(&dir).await;

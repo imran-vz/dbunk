@@ -54,14 +54,25 @@ impl Form {
                         .when_some(note, |row, note| row.child(hint(note))),
                 );
             }
-            Engine::ClickHouse => &[(Toggle::Https, "HTTPS")],
+            Engine::ClickHouse if self.toggles.clickhouse_native => {
+                &[(Toggle::ChNative, "Native TCP"), (Toggle::Https, "TLS")]
+            }
+            Engine::ClickHouse => &[
+                (Toggle::ChNative, "Native TCP"),
+                (Toggle::Https, "HTTPS"),
+                (Toggle::ChSession, "Keep HTTP session"),
+            ],
             Engine::Redis if self.toggles.redis_tls => &[
                 (Toggle::RedisTls, "TLS"),
                 (Toggle::RedisVerify, "Verify server certificate"),
             ],
             Engine::Redis => &[(Toggle::RedisTls, "TLS")],
-            Engine::SqlServer if self.toggles.aad_token => {
-                return Some(hint("Microsoft Entra requires verified TLS."));
+            Engine::SqlServer
+                if self.toggles.aad_token
+                    || self.toggles.kerberos
+                    || self.toggles.azure_redirect =>
+            {
+                return Some(hint("This configuration requires verified TLS."));
             }
             Engine::SqlServer if self.toggles.sql_tls => &[
                 (Toggle::SqlServerTls, "TLS"),
@@ -116,7 +127,12 @@ impl Form {
                 return;
             }
         };
-        let password = self.value("password", cx);
+        let password = if self.shows_field("password") {
+            self.value("password", cx)
+        } else {
+            String::new()
+        };
+        let sentinel = self.value("sentinel-password", cx);
         let Some(state) = self.diagnosis.as_mut() else {
             return;
         };
@@ -125,7 +141,7 @@ impl Form {
         let backend = self.host.backend.clone();
         let work = self.host.runtime.spawn(async move {
             backend
-                .test_development_engine_connection(id, form, password)
+                .test_engine_with_credentials(id, form, password, sentinel)
                 .await
         });
         self.busy = true;

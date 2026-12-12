@@ -2,6 +2,8 @@
 //! during credential, connection and bastion changes. No user statement is retried.
 mod cassandra;
 mod catalog;
+mod edits;
+pub use edits::{CellChange, CellReview};
 mod sql_server;
 mod statement;
 pub use statement::single_editor_statement;
@@ -44,7 +46,16 @@ struct Endpoint {
     server_name: Option<String>,
     read_only: bool,
     aad_token: bool,
+    sql_application_name: Option<String>,
+    sql_startup: String,
+    sql_kerberos: bool,
+    sql_azure_redirect: bool,
     local_dc: Option<String>,
+    cassandra_peers: Option<String>,
+    cassandra_seeds_only: bool,
+    cassandra_rack: Option<String>,
+    cassandra_page_size: Option<u32>,
+    cassandra_keepalive_secs: Option<u32>,
     consistency: Option<String>,
     serial_consistency: Option<String>,
     compression: Option<String>,
@@ -73,7 +84,16 @@ impl Endpoint {
                 .or_else(|| o.tunnel_server_name.clone()),
             read_only: c.read_only,
             aad_token: o.aad_token,
+            sql_application_name: o.sql_application_name.clone(),
+            sql_startup: super::session_settings::sql_server(o)?,
+            sql_kerberos: o.sql_kerberos,
+            sql_azure_redirect: o.sql_azure_redirect,
             local_dc: o.local_dc.clone(),
+            cassandra_peers: o.cassandra_peers.clone(),
+            cassandra_seeds_only: o.cassandra_seeds_only,
+            cassandra_rack: o.cassandra_rack.clone(),
+            cassandra_page_size: o.cassandra_page_size,
+            cassandra_keepalive_secs: o.cassandra_keepalive_secs,
             consistency: o.consistency.clone(),
             serial_consistency: o.serial_consistency.clone(),
             compression: o.compression.clone(),
@@ -89,6 +109,13 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
         {
             return Err(
                 "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
+            );
+        }
+        if (endpoint.sql_kerberos || endpoint.sql_azure_redirect)
+            && connection.ssh_tunnel().is_some_and(|t| t.enabled)
+        {
+            return Err(
+                "Kerberos and Azure redirection require a direct SQL Server connection".into(),
             );
         }
         sql_server::validate(&endpoint)
@@ -417,6 +444,9 @@ impl RemoteSession {
     }
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn read_only(&self) -> bool {
+        self.0.policy.read_only
     }
     pub fn is_closed(&self) -> bool {
         *self.0.closed.borrow()

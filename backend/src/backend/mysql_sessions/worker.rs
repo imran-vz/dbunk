@@ -38,10 +38,31 @@ pub(super) struct Opened {
     pub session: Session,
 }
 
+pub(super) async fn configure(
+    connection: &mut MySqlConnection,
+    settings: &crate::AdapterOptions,
+    read_only: bool,
+) -> Result<(), String> {
+    for sql in crate::backend::session_settings::mysql(settings)? {
+        connection
+            .execute(sql.as_str())
+            .await
+            .map_err(|e| message(&e))?;
+    }
+    if read_only {
+        connection
+            .execute("SET SESSION TRANSACTION READ ONLY")
+            .await
+            .map_err(|e| message(&e))?;
+    }
+    Ok(())
+}
+
 /// Connects and captures the server facts. A read-only record also makes the
 /// server session read-only, in addition to the statement policy.
 pub(super) async fn connect(
     options: &MySqlConnectOptions,
+    settings: &crate::AdapterOptions,
     read_only: bool,
 ) -> Result<Session, MySqlSessionError> {
     let host = options.get_host().to_owned();
@@ -49,12 +70,10 @@ pub(super) async fn connect(
     let mut connection = options.connect().await.map_err(|error| {
         MySqlSessionError::Unavailable(crate::dispatch::friendly_sqlx_error(error, &host, port))
     })?;
+    configure(&mut connection, settings, read_only)
+        .await
+        .map_err(MySqlSessionError::Unavailable)?;
     let setup = async {
-        if read_only {
-            connection
-                .execute("SET SESSION TRANSACTION READ ONLY")
-                .await?;
-        }
         let row = connection
             .fetch_one("SELECT CONNECTION_ID(), VERSION(), DATABASE()")
             .await?;

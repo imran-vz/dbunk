@@ -388,12 +388,12 @@ impl DevelopmentEngineConnection {
                 validate_required(&form.name, "Connection name is required")?;
                 validate_text(&form.name, NAME_LIMIT)?;
                 // A legacy location (relative path or `sqlite:` URI) may be
-                // kept as stored; any new location must be a plain file path.
+                // kept as stored. New locations are absolute paths or private :memory: sessions.
                 let unchanged = matches!(
                     previous,
                     Some(StoredConnection::SQLite(stored)) if stored.database == form.path
                 );
-                if unchanged {
+                if unchanged || form.path == ":memory:" {
                     validate_text(&form.path, PATH_LIMIT)?;
                 } else {
                     validate_sqlite_path(&form.path)?;
@@ -458,6 +458,7 @@ impl DevelopmentEngineConnection {
                     _ => String::new(),
                 };
                 StoredConnection::Redis(crate::RedisStoredConnection {
+                    sentinel_password: String::new(),
                     options: form.options,
                     id,
                     name: form.name.trim().into(),
@@ -500,6 +501,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     )?;
     for text in [
         &o.local_dc,
+        &o.cassandra_rack,
         &o.consistency,
         &o.serial_consistency,
         &o.compression,
@@ -509,28 +511,54 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     {
         validate_required(text, "Driver options cannot be blank")?;
     }
-    if (engine != E::Redis && (o.redis_sentinel.is_some() || o.redis_resp3))
+    if (engine != E::Redis
+        && (o.redis_sentinel.is_some()
+            || o.redis_cluster
+            || o.redis_sentinel_user.is_some()
+            || o.redis_resp3))
         || (engine != E::SQLite
-            && (o.busy_timeout_ms.is_some()
+            && (o.sqlcipher
+                || o.cipher_compatibility.is_some()
+                || !o.sqlite_attachments.is_empty()
+                || o.busy_timeout_ms.is_some()
                 || o.foreign_keys.is_some()
                 || o.sqlite_cache_kib.is_some()
                 || o.sqlite_mmap_bytes.is_some()))
         || (engine != E::ClickHouse
-            && (o.max_threads.is_some()
+            && (o.clickhouse_native
+                || o.clickhouse_session
+                || o.clickhouse_settings.is_some()
+                || o.max_threads.is_some()
                 || o.max_execution_time.is_some()
                 || o.max_memory_usage.is_some()))
         || (engine != E::MySQL
-            && (o.mysql_tls.is_some()
+            && (o.mysql_hosts.is_some()
+                || o.mysql_tls.is_some()
                 || o.mysql_socket.is_some()
                 || o.mysql_charset.is_some()
                 || o.mysql_collation.is_some()
-                || o.mysql_time_zone.is_some()))
+                || o.mysql_time_zone.is_some()
+                || o.mysql_sql_mode.is_some()
+                || o.mysql_lock_wait_secs.is_some()))
+        || (!matches!(engine, E::MySQL | E::SqlServer) && o.transaction_isolation.is_some())
         || (engine != E::Cassandra
             && (o.local_dc.is_some()
+                || o.cassandra_peers.is_some()
+                || o.cassandra_seeds_only
+                || o.cassandra_rack.is_some()
+                || o.cassandra_page_size.is_some()
+                || o.cassandra_keepalive_secs.is_some()
                 || o.consistency.is_some()
                 || o.serial_consistency.is_some()
                 || o.compression.is_some()))
-        || (engine != E::SqlServer && o.aad_token)
+        || (engine != E::SqlServer
+            && (o.aad_token
+                || o.sql_kerberos
+                || o.sql_azure_redirect
+                || o.sql_application_name.is_some()
+                || o.sql_language.is_some()
+                || o.sql_date_format.is_some()
+                || o.sql_lock_timeout_ms.is_some()))
         || (engine == E::SqlServer && (o.client_cert.is_some() || o.client_key.is_some()))
         || (engine == E::SQLite && transport::has_material(o))
         || o.tunnel_server_name.is_some()
@@ -541,19 +569,26 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         if name.trim().is_empty()
             || !matches!(
                 connection,
-                StoredConnection::Redis(crate::RedisStoredConnection {
-                    use_tls: true,
-                    verify_tls_cert: true,
-                    ..
-                }) | StoredConnection::SqlServer(crate::RemoteStoredConnection {
-                    use_tls: true,
-                    verify_tls_cert: true,
-                    ..
-                }) | StoredConnection::Cassandra(crate::RemoteStoredConnection {
-                    use_tls: true,
-                    verify_tls_cert: true,
-                    ..
-                })
+                StoredConnection::MySQL(_)
+                    | StoredConnection::ClickHouse(crate::ClickHouseStoredConnection {
+                        use_https: true,
+                        ..
+                    })
+                    | StoredConnection::Redis(crate::RedisStoredConnection {
+                        use_tls: true,
+                        verify_tls_cert: true,
+                        ..
+                    })
+                    | StoredConnection::SqlServer(crate::RemoteStoredConnection {
+                        use_tls: true,
+                        verify_tls_cert: true,
+                        ..
+                    })
+                    | StoredConnection::Cassandra(crate::RemoteStoredConnection {
+                        use_tls: true,
+                        verify_tls_cert: true,
+                        ..
+                    })
             )
         {
             return Err("Server name requires verified TLS on a supported engine".into());
@@ -561,10 +596,30 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     }
     match connection {
         StoredConnection::PostgreSQL(_) => Ok(()),
-        StoredConnection::MySQL(c) => transport::mysql_mode(c).map(|_| ()),
-        StoredConnection::SQLite(_) => transport::busy_timeout(o).map(|_| ()),
-        StoredConnection::ClickHouse(c) => transport::validate_material(o, c.use_https, true),
+        StoredConnection::MySQL(c) => {
+            transport::mysql_mode(c)?;
+            crate::backend::session_settings::mysql(o).map(|_| ())
+        }
+        StoredConnection::SQLite(c) => {
+            if c.database == ":memory:" && (c.read_only || o.sqlcipher) {
+                return Err(
+                    "An in-memory database needs a writable session without a file passphrase"
+                        .into(),
+                );
+            }
+            crate::backend::sqlite_files::validate(o)
+        }
+        StoredConnection::ClickHouse(c) => {
+            crate::clickhouse::validate_options(c)?;
+            transport::validate_material(o, c.use_https, true)
+        }
         StoredConnection::Redis(c) => {
+            if let Some(user) = &o.redis_sentinel_user {
+                validate_required(user, "Sentinel user cannot be empty")?;
+                if o.redis_sentinel.is_none() {
+                    return Err("Enter the Sentinel service for these credentials".into());
+                }
+            }
             if let Some(service) = o.redis_sentinel.as_deref() {
                 validate_required(service, "Sentinel service name is required")?;
             }
@@ -613,7 +668,7 @@ fn validate_url_path(path: &str) -> Result<(), String> {
 /// The SQLite driver parses its location as a URL: `%` is decoded and `?`
 /// starts options (including `mode=rwc`, which creates files). Refuse those
 /// characters so the probed file is exactly the stored path.
-pub(super) fn validate_sqlite_path(path: &str) -> Result<(), String> {
+pub(in crate::backend) fn validate_sqlite_path(path: &str) -> Result<(), String> {
     validate_text(path, PATH_LIMIT)?;
     if path.trim().is_empty() {
         return Err("SQLite database file path is required".into());

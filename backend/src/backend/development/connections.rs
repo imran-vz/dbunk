@@ -63,6 +63,10 @@ pub struct DevelopmentTlsOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_hosts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
@@ -248,7 +252,7 @@ impl Backend {
     }
 
     /// None creates an app-generated ID. Some edits an existing supported row.
-    /// A blank password preserves its stored credential, including after unlock.
+    /// A blank password preserves its stored credential for the same destination.
     pub async fn save_development_connection(
         &self,
         id: Option<String>,
@@ -259,6 +263,7 @@ impl Backend {
             id,
             DevelopmentEngineConnection::PostgreSQL(form),
             password,
+            String::new(),
             None,
         )
         .await
@@ -281,9 +286,8 @@ impl Backend {
         .await
     }
 
-    /// Plan 031: form submission for any engine the profile permits. A blank
-    /// password keeps the stored secret; a saved record keeps its engine.
-    /// SQLite paths must name an existing readable file and are never created.
+    /// Keep the saved engine. Reuse credentials only for the same destination.
+    /// SQLite accepts an existing file or :memory:. Creation is a separate action.
     pub async fn save_development_engine_connection(
         &self,
         id: Option<String>,
@@ -291,10 +295,22 @@ impl Backend {
         password: String,
         organization: DevelopmentConnectionOrganization,
     ) -> Result<DevelopmentConnection, String> {
+        self.save_engine_with_credentials(id, form, password, String::new(), organization)
+            .await
+    }
+
+    pub async fn save_engine_with_credentials(
+        &self,
+        id: Option<String>,
+        form: DevelopmentEngineConnection,
+        password: String,
+        sentinel_password: String,
+        organization: DevelopmentConnectionOrganization,
+    ) -> Result<DevelopmentConnection, String> {
         validate_text(&organization.folder, 256)?;
         validate_text(&organization.color, 64)?;
         validate_text(&organization.project, 256)?;
-        self.save_native_connection(id, form, password, Some(organization))
+        self.save_native_connection(id, form, password, sentinel_password, Some(organization))
             .await
     }
 
@@ -303,6 +319,7 @@ impl Backend {
         id: Option<String>,
         form: DevelopmentEngineConnection,
         password: String,
+        sentinel_password: String,
         organization: Option<DevelopmentConnectionOrganization>,
     ) -> Result<DevelopmentConnection, String> {
         let authority = self.development()?;
@@ -324,7 +341,7 @@ impl Backend {
                         &stored,
                         Some(StoredConnection::SQLite(stored)) if stored.database == sqlite.path
                     );
-                    if !unchanged {
+                    if !unchanged && sqlite.path != ":memory:" {
                         engine_connections::check_sqlite_file(&sqlite.path).await?;
                     }
                 }
@@ -360,10 +377,19 @@ impl Backend {
                                 .transpose()?;
                             let mut connection =
                                 form.into_stored(connection_id.clone(), previous)?;
-                            if password.is_empty() && previous.is_some_and(|old| {
-                                matches!((old,&connection),(StoredConnection::SqlServer(a),StoredConnection::SqlServer(b)) if a.options.aad_token!=b.options.aad_token)
-                            }) {
-                                return Err("Enter a new credential when switching SQL Server authentication".into());
+                            if let (Some(StoredConnection::SqlServer(old)), StoredConnection::SqlServer(new)) =
+                                (previous, &connection)
+                            {
+                                let changed = old.options.aad_token != new.options.aad_token
+                                    || old.options.sql_kerberos != new.options.sql_kerberos;
+                                if changed && !new.options.sql_kerberos && password.is_empty() {
+                                    return Err("Enter a new credential when switching SQL Server authentication".into());
+                                }
+                            }
+                            if let StoredConnection::Redis(redis) = &mut connection {
+                                if redis.options.redis_sentinel.is_some() {
+                                    redis.sentinel_password = sentinel_password;
+                                }
                             }
                             if let Some(organization) = organization {
                                 *connection.organization_mut() = crate::ConnectionOrganization {
@@ -535,6 +561,17 @@ impl Backend {
         form: DevelopmentEngineConnection,
         password: String,
     ) -> Result<DevelopmentConnectionTest, String> {
+        self.test_engine_with_credentials(id, form, password, String::new())
+            .await
+    }
+
+    pub async fn test_engine_with_credentials(
+        &self,
+        id: Option<String>,
+        form: DevelopmentEngineConnection,
+        password: String,
+        sentinel_password: String,
+    ) -> Result<DevelopmentConnectionTest, String> {
         let authority = self.development()?;
         let tasks = self.0.tasks.child();
         self.development_call(move |state| async move {
@@ -543,7 +580,8 @@ impl Backend {
                 // bounded probe. It cannot outlive a later credential change.
                 let _guard = credentials::mutation_guard(&state.credentials).await;
                 let connection =
-                    prepare_engine_probe(&state, &authority, id, form, password).await?;
+                    prepare_engine_probe(&state, &authority, id, form, password, sentinel_password)
+                        .await?;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
                 // C08.a: the route lives until the probe has joined its drivers.
                 let (_route, connection) =
@@ -594,6 +632,7 @@ impl Backend {
                     let mode = crate::app::current_credential_mode(&state).await?;
                     let secrets = crate::credentials::read_all_cached(&state.credentials, mode).await?;
                     connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
+                    credentials::hydrate_sentinel(&mut connection,&secrets);
                     // A tunnelled connection needs its owned route; direct ones
                     // pass through. The route outlives the gate with the probe.
                     let deadline =
@@ -703,6 +742,7 @@ pub(in crate::backend) async fn prepare_probe(
         id,
         DevelopmentEngineConnection::PostgreSQL(form),
         password,
+        String::new(),
     )
     .await
 }
@@ -713,6 +753,7 @@ async fn prepare_engine_probe(
     id: Option<String>,
     form: DevelopmentEngineConnection,
     password: String,
+    sentinel_password: String,
 ) -> Result<StoredConnection, String> {
     let rows = storage::read_native_connections(&state.pool).await?;
     if rows
@@ -737,10 +778,12 @@ async fn prepare_engine_probe(
         previous,
     )?;
     require_supported(&connection, authority)?;
-    // An unsaved edit must not send the saved password to a new
-    // authentication boundary. Match the Tauri diagnosis contract
-    // before reading credentials or opening a socket.
-    if password.is_empty()
+    // A new authentication boundary must never receive an old credential.
+    // A ticket or plain file does not use the credential it replaces.
+    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos)
+        || matches!(&connection, StoredConnection::SQLite(file) if !file.options.sqlcipher);
+    if !passwordless
+        && password.is_empty()
         && previous.is_some_and(|stored| !credentials::destination_matches(&connection, stored))
     {
         return Err("Enter the password again after changing the connection endpoint or transport security settings.".into());
@@ -751,7 +794,19 @@ async fn prepare_engine_probe(
     let mode = crate::app::current_credential_mode(state).await?;
     // read_all also checks interrupted native credential journals.
     let secrets = credentials::read_all(&state.credentials, mode).await?;
-    connection.set_password(if password.is_empty() {
+    if let StoredConnection::Redis(redis) = &mut connection {
+        if redis.options.redis_sentinel.is_some() {
+            if !sentinel_password.is_empty() {
+                redis.sentinel_password = sentinel_password;
+            } else if previous.is_some_and(|old| credentials::destination_matches(&connection, old))
+            {
+                credentials::hydrate_sentinel(&mut connection, &secrets);
+            }
+        }
+    }
+    connection.set_password(if passwordless {
+        String::new()
+    } else if password.is_empty() {
         id.as_ref()
             .and_then(|id| secrets.get(id))
             .cloned()
@@ -772,9 +827,12 @@ async fn probe(
     if connection.engine() != crate::DatabaseEngine::PostgreSQL {
         return engine_probe(connection, timeout).await;
     }
-    let spec =
+    let mut spec =
         crate::postgres::connect_spec::ResolvedPostgresConnectSpec::from_connection(connection)
             .map_err(|_| "PostgreSQL connection required")?;
+    // The health check is shorter than a normal connection attempt. Share its
+    // actual deadline between hosts so a silent primary cannot starve failover.
+    spec.connect_timeout = Some(spec.connect_timeout.unwrap_or(timeout).min(timeout));
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let result = tokio::time::timeout_at(
@@ -831,37 +889,20 @@ async fn engine_probe(
 ) -> Result<DevelopmentConnectionTest, String> {
     let deadline = tokio::time::Instant::now() + timeout;
     if let StoredConnection::SQLite(sqlite) = connection {
-        tokio::time::timeout_at(
-            deadline,
-            engine_connections::check_sqlite_file(&sqlite.database),
-        )
-        .await
-        .map_err(|_| "SQLite database file check timed out".to_string())??;
+        if sqlite.database != ":memory:" {
+            tokio::time::timeout_at(
+                deadline,
+                engine_connections::check_sqlite_file(&sqlite.database),
+            )
+            .await
+            .map_err(|_| "SQLite database file check timed out".to_string())??;
+        }
     }
     let started = std::time::Instant::now();
     let ping: futures_util::future::BoxFuture<'_, Result<(), String>> = Box::pin(async move {
-        use sqlx::{ConnectOptions, Connection};
         match connection {
-            StoredConnection::MySQL(c) => {
-                let options = crate::backend::mysql_sessions::connect_options(c).await?;
-                let mut client = options.connect().await.map_err(|e| e.to_string())?;
-                client.ping().await.map_err(|e| e.to_string())?;
-                client.close().await.map_err(|e| e.to_string())
-            }
-            StoredConnection::SQLite(c) => {
-                let options = sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(&c.database)
-                    .create_if_missing(false)
-                    .read_only(true)
-                    .foreign_keys(c.options.foreign_keys.unwrap_or(false));
-                let options = crate::dispatch::transport::sqlite_options(options, &c.options)?;
-                let mut client = options.connect().await.map_err(|e| e.to_string())?;
-                sqlx::query("SELECT count(*) FROM sqlite_master")
-                    .execute(&mut client)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                client.close().await.map_err(|e| e.to_string())
-            }
+            StoredConnection::MySQL(c) => crate::backend::mysql_sessions::probe(c, timeout).await,
+            StoredConnection::SQLite(c) => crate::backend::sqlite_files::probe(c).await,
             _ => crate::dispatch::ping_connection(connection)
                 .await
                 .map(|_| ()),
@@ -1070,6 +1111,8 @@ impl DevelopmentPostgresConnection {
                 server_name: tls.server_name,
             },
             driver_options: DevelopmentDriverOptions {
+                alternate_hosts: options.alternate_hosts,
+                channel_binding: options.channel_binding,
                 application_name: options.application_name,
                 time_zone: options.time_zone,
                 lock_timeout_ms: options.lock_timeout_ms,
@@ -1117,7 +1160,7 @@ impl DevelopmentPostgresConnection {
         let organization = previous
             .map(|value| value.organization().clone())
             .unwrap_or_default();
-        Ok(StoredConnection::PostgreSQL(crate::PgStoredConnection {
+        let pg = crate::PgStoredConnection {
             id,
             name: self.name.trim().into(),
             host: self.host,
@@ -1148,6 +1191,9 @@ impl DevelopmentPostgresConnection {
                 server_name: self.tls.server_name,
             }),
             driver_options: Some(crate::PgDriverOptions {
+                tls_name_override: false,
+                alternate_hosts: self.driver_options.alternate_hosts,
+                channel_binding: self.driver_options.channel_binding,
                 application_name: self.driver_options.application_name,
                 time_zone: self.driver_options.time_zone,
                 lock_timeout_ms: self.driver_options.lock_timeout_ms,
@@ -1159,7 +1205,9 @@ impl DevelopmentPostgresConnection {
                 default_role: self.driver_options.default_role,
             }),
             ssh_tunnel,
-        }))
+        };
+        crate::postgres::connect_spec::validate_connection(&pg)?;
+        Ok(StoredConnection::PostgreSQL(pg))
     }
 }
 
@@ -1169,7 +1217,9 @@ pub(super) fn supported_fields(connection: &StoredConnection) -> bool {
     let StoredConnection::PostgreSQL(pg) = connection else {
         return engine_connections::supported_engine_fields(connection);
     };
-    if validate_tunnel_fields(&pg.ssh_tunnel).is_err() {
+    if crate::postgres::connect_spec::validate_connection(pg).is_err()
+        || validate_tunnel_fields(&pg.ssh_tunnel).is_err()
+    {
         return false;
     }
     if [&pg.name, &pg.host, &pg.database, &pg.user]

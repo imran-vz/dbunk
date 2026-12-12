@@ -465,7 +465,7 @@ pub async fn upsert(
     mode: CredentialStorageMode,
     connection: &StoredConnection,
 ) -> Result<(), String> {
-    if matches!(connection, StoredConnection::SQLite(_)) {
+    if matches!(connection, StoredConnection::SQLite(c) if !c.options.sqlcipher) {
         return Ok(());
     }
     let _guard = context.mutation_lock.lock().await;
@@ -491,10 +491,29 @@ pub async fn delete(
     // (backend written, cache not yet updated) must still be
     // reversible by id — the managed-server rollback relies on it.
     let mut all = read_all(context, mode).await?;
-    if all.remove(connection_id).is_none() {
+    let sentinel = all.remove(&sentinel_secret_id(connection_id));
+    if all.remove(connection_id).is_none() && sentinel.is_none() {
         return Ok(());
     }
     write_all(context, mode, &all).await
+}
+
+pub(crate) fn sentinel_secret_id(id: &str) -> String {
+    format!("redis-sentinel:{id}")
+}
+
+pub(crate) fn hydrate_sentinel(
+    connection: &mut StoredConnection,
+    secrets: &std::collections::HashMap<String, String>,
+) {
+    if let StoredConnection::Redis(c) = connection {
+        if c.options.redis_sentinel.is_some() {
+            c.sentinel_password = secrets
+                .get(&sentinel_secret_id(&c.id))
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
 }
 
 pub fn bastion_secret_id(bastion_id: &str, slot: &str) -> String {
@@ -591,13 +610,14 @@ pub async fn hydrate(
     mode: CredentialStorageMode,
     connection: &mut StoredConnection,
 ) -> Result<(), String> {
-    if matches!(connection, StoredConnection::SQLite(_)) {
+    if matches!(connection, StoredConnection::SQLite(c) if !c.options.sqlcipher) {
         connection.set_password(String::new());
         return Ok(());
     }
     let all = read_all_cached(context, mode).await?;
     let id = connection.id().to_string();
     connection.set_password(all.get(&id).cloned().unwrap_or_default());
+    hydrate_sentinel(connection, &all);
     Ok(())
 }
 
@@ -624,9 +644,18 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.client_key != b.client_key
             || a.server_name != b.server_name
             || a.tunnel_server_name != b.tunnel_server_name
+            || a.mysql_hosts != b.mysql_hosts
+            || a.cassandra_peers != b.cassandra_peers
+            || a.cassandra_seeds_only != b.cassandra_seeds_only
+            || a.redis_cluster != b.redis_cluster
+            || a.redis_sentinel_user != b.redis_sentinel_user
+            || a.clickhouse_native != b.clickhouse_native
+            || a.sqlcipher != b.sqlcipher
             || a.mysql_socket != b.mysql_socket
             || a.mysql_tls != b.mysql_tls
             || a.aad_token != b.aad_token
+            || a.sql_kerberos != b.sql_kerberos
+            || a.sql_azure_redirect != b.sql_azure_redirect
             || a.redis_sentinel != b.redis_sentinel
         {
             return false;
@@ -635,8 +664,20 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
 
     match (supplied, stored) {
         (StoredConnection::PostgreSQL(a), StoredConnection::PostgreSQL(b)) => {
-            crate::postgres::tls::ResolvedTls::from_postgres(a)
-                == crate::postgres::tls::ResolvedTls::from_postgres(b)
+            a.driver_options
+                .as_ref()
+                .and_then(|o| o.alternate_hosts.as_ref())
+                == b.driver_options
+                    .as_ref()
+                    .and_then(|o| o.alternate_hosts.as_ref())
+                && a.driver_options
+                    .as_ref()
+                    .and_then(|o| o.channel_binding.as_ref())
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.channel_binding.as_ref())
+                && crate::postgres::tls::ResolvedTls::from_postgres(a)
+                    == crate::postgres::tls::ResolvedTls::from_postgres(b)
         }
         (StoredConnection::MySQL(a), StoredConnection::MySQL(b)) => a.ssl == b.ssl,
         (StoredConnection::ClickHouse(a), StoredConnection::ClickHouse(b)) => {
@@ -649,7 +690,9 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
         (StoredConnection::Redis(a), StoredConnection::Redis(b)) => {
             a.use_tls == b.use_tls && a.verify_tls_cert == b.verify_tls_cert
         }
-        (StoredConnection::SQLite(_), StoredConnection::SQLite(_)) => true,
+        (StoredConnection::SQLite(a), StoredConnection::SQLite(b)) => {
+            !a.options.sqlcipher || a.database == b.database
+        }
         _ => false,
     }
 }
@@ -1036,6 +1079,7 @@ mod tests {
         .expect("seed credential");
 
         let connection = StoredConnection::Redis(crate::RedisStoredConnection {
+            sentinel_password: String::new(),
             options: Default::default(),
             organization: Default::default(),
             id: "conn-1".into(),

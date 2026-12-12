@@ -1,0 +1,530 @@
+"""Check native adapters against new, short-lived loopback containers only.
+
+Build backend's adapter_probe example with isolated-profile first.
+SQL Server requires --accept-sql-server-eula. No existing server or volume is reused.
+"""
+
+import argparse
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = {
+    "postgres": ("postgres:18-alpine", [5432], ["postgres", "postgres-alternate"]),
+    "postgres-tls": ("postgres:18-alpine", [5432], ["postgres-tls"]),
+    "mysql-tls": ("mysql:8.4", [3306], ["mysql-verified"]),
+    "mysql": ("mysql:8.4", [3306], ["mysql", "mysql-tls", "mysql-failover"]),
+    "mariadb": ("mariadb:11.4", [3306], ["mariadb"]),
+    "clickhouse": (
+        "clickhouse/clickhouse-server:25.8",
+        [8123, 9000],
+        ["clickhouse", "clickhouse-tcp"],
+    ),
+    "clickhouse-tls": (
+        "clickhouse/clickhouse-server:25.8",
+        [8443, 9440],
+        ["clickhouse-tls", "clickhouse-tcp-tls"],
+    ),
+    "cassandra-tls": ("cassandra:5.0", [9042], ["cassandra-tls"]),
+    "sentinel": ("redis:7-alpine", [26379], ["sentinel"]),
+    "redis": ("redis:7-alpine", [6379], ["redis"]),
+    "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
+    "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
+    "redis-cluster": ("redis:7-alpine", [6379], ["redis-cluster"]),
+    "cassandra": ("cassandra:5.0", [9042], ["cassandra"]),
+    "sqlserver-tls": (
+        "mcr.microsoft.com/mssql/server:2022-latest",
+        [1433],
+        ["sqlserver-verified"],
+    ),
+    "sqlserver": (
+        "mcr.microsoft.com/mssql/server:2022-latest",
+        [1433],
+        ["sqlserver", "sqlserver-tls"],
+    ),
+}
+
+
+def docker(*args, env=None, check=True, timeout=120):
+    result = subprocess.run(
+        ["docker", *args],
+        check=False,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=timeout,
+    )
+    if check and result.returncode:
+        raise RuntimeError(result.stderr[-1000:])
+    return result.stdout.strip()
+
+
+def cert(directory):
+    """Make a unique local trust anchor with separate server and client identities."""
+
+    def openssl(*args):
+        subprocess.run(
+            ["openssl", *args], cwd=directory, check=True, capture_output=True
+        )
+
+    openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.crt",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=dbunk fixture",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    )
+    for label, cn, usage in [
+        ("tls", "localhost", "serverAuth"),
+        ("client", "dbunk", "clientAuth"),
+    ]:
+        openssl(
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            label + ".key",
+            "-out",
+            label + ".csr",
+            "-subj",
+            "/CN=" + cn,
+        )
+        ext = "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=" + usage + "\n"
+        if label == "tls":
+            ext += "subjectAltName=DNS:localhost\n"
+        (Path(directory) / "ext").write_text(ext)
+        openssl(
+            "x509",
+            "-req",
+            "-in",
+            label + ".csr",
+            "-out",
+            label + ".crt",
+            "-days",
+            "1",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-extfile",
+            "ext",
+        )
+
+
+def run(kind, binary):
+    image, ports, probes = CASES[kind]
+    name = "dbunk-test-" + uuid.uuid4().hex
+    secret = "Test.29a" + secrets.token_hex(16)
+    env = {
+        "DBUNK_ADAPTER_FIXTURE": "disposable-loopback",
+        "DBUNK_FIXTURE_SECRET": secret,
+    }
+    flags = ["--name", name, "--label", "dbunk.adapter-test=" + name]
+    for port in ports:
+        flags += ["-p", f"127.0.0.1::{port}"]
+    variables = {}
+    cmd = []
+    tls = kind.endswith("-tls")
+    if kind.startswith("postgres"):
+        variables = {"POSTGRES_PASSWORD": secret, "POSTGRES_USER": "dbunk"}
+        if tls:
+            flags += ["--entrypoint", "sh"]
+            cmd = [
+                "-ec",
+                "chown postgres /tmp/tls.key; chmod 600 /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key",
+            ]
+    elif kind in ("mysql", "mysql-tls", "mariadb"):
+        variables = {
+            "MYSQL_DATABASE": "dbunk",
+            "MYSQL_USER": "dbunk",
+            "MYSQL_PASSWORD": secret,
+            "MYSQL_ROOT_PASSWORD": secrets.token_hex(18),
+        }
+        if tls:
+            cmd = [
+                "--ssl-ca=/tmp/ca.crt",
+                "--ssl-cert=/tmp/tls.crt",
+                "--ssl-key=/tmp/tls.key",
+            ]
+    elif kind.startswith("clickhouse"):
+        variables = {"CLICKHOUSE_USER": "dbunk", "CLICKHOUSE_PASSWORD": secret}
+        cmd = ["--", "--max_server_memory_usage=1610612736"]
+    elif kind == "sentinel":
+        # Use the same private primary port on both sides of Docker so Sentinel's
+        # advertised address works in the container and on the test host.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            primary = sock.getsockname()[1]
+        env["DBUNK_SENTINEL_SECRET"] = secrets.token_hex(20)
+        variables = {
+            "PRIMARY_PORT": str(primary),
+            "PRIMARY_PASSWORD": secret,
+            "SENTINEL_PASSWORD": env["DBUNK_SENTINEL_SECRET"],
+        }
+        flags += ["-p", f"127.0.0.1:{primary}:{primary}", "--entrypoint", "sh"]
+        cmd = [
+            "-ec",
+            """redis-server --port "$PRIMARY_PORT" --requirepass "$PRIMARY_PASSWORD" --daemonize yes
+cat > /tmp/sentinel.conf <<EOF
+port 26379
+requirepass $SENTINEL_PASSWORD
+sentinel monitor dbunk 127.0.0.1 $PRIMARY_PORT 1
+sentinel auth-pass dbunk $PRIMARY_PASSWORD
+EOF
+exec redis-server /tmp/sentinel.conf --sentinel""",
+        ]
+    elif kind == "redis-multi":
+        # Three processes in one private network namespace. Each advertises
+        # exactly the loopback port Docker publishes, including to other nodes.
+        ports = []
+        while len(ports) < 3:
+            with socket.socket() as sock:
+                port = 20000 + secrets.randbelow(20000)
+                if port in ports or any(abs(p - port) == 10000 for p in ports):
+                    continue
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                ports.append(port)
+                flags += ["-p", f"127.0.0.1:{port}:{port}"]
+        variables = {"REDISCLI_AUTH": secret, "PORTS": " ".join(map(str, ports))}
+        flags += ["--entrypoint", "sh"]
+        cmd = [
+            "-ec",
+            """for p in $PORTS; do
+  mkdir "/tmp/node-$p"
+  redis-server --dir "/tmp/node-$p" --port "$p" --cluster-enabled yes --cluster-announce-ip 127.0.0.1 --requirepass "$REDISCLI_AUTH" --masterauth "$REDISCLI_AUTH" &
+done
+wait""",
+        ]
+    elif kind.startswith("redis"):
+        variables = {"REDISCLI_AUTH": secret}
+        flags += ["--entrypoint", "sh"]
+        settings = ""
+        if tls:
+            settings = "--port 0 --tls-port 6379 --tls-cert-file /tmp/tls.crt --tls-key-file /tmp/tls.key --tls-ca-cert-file /tmp/ca.crt --tls-auth-clients yes"
+        if kind == "redis-cluster":
+            settings = "--cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-config-file /tmp/nodes.conf"
+        cmd = ["-ec", 'exec redis-server --requirepass "$REDISCLI_AUTH" ' + settings]
+    elif kind.startswith("sqlserver"):
+        variables = {
+            "ACCEPT_EULA": "Y",
+            "MSSQL_PID": "Developer",
+            "MSSQL_SA_PASSWORD": secret,
+            "MSSQL_MEMORY_LIMIT_MB": "2048",
+        }
+        flags += ["--platform", "linux/amd64"]
+    elif kind.startswith("cassandra"):
+        variables = {
+            "MAX_HEAP_SIZE": "768M",
+            "HEAP_NEWSIZE": "160M",
+            "CASSANDRA_BROADCAST_RPC_ADDRESS": "127.0.0.1",
+        }
+        env["DBUNK_FIXTURE_SECRET"] = ""
+    for key in variables:
+        flags += ["-e", key]
+    with tempfile.TemporaryDirectory(prefix="dbunk-adapter-") as tmp:
+        container = docker(
+            "create", *flags, image, *cmd, env={**os.environ, **variables}
+        )
+        try:
+            if tls:
+                cert(tmp)
+                if kind == "sqlserver-tls":
+                    cfg = Path(tmp) / "mssql.conf"
+                    cfg.write_text(
+                        "[network]\ntlscert = /tmp/tls.crt\ntlskey = /tmp/tls.key\ntlsprotocols = 1.2\nforceencryption = 1\n"
+                    )
+                    docker("cp", str(cfg), container + ":/var/opt/mssql/mssql.conf")
+                if kind in ("mysql-tls", "sqlserver-tls"):
+                    (Path(tmp) / "tls.key").chmod(0o644)
+                if kind == "clickhouse-tls":
+                    cfg = Path(tmp) / "secure.xml"
+                    cfg.write_text("""<clickhouse>
+  <https_port>8443</https_port><tcp_port_secure>9440</tcp_port_secure>
+  <openSSL><server>
+    <certificateFile>/tmp/tls.crt</certificateFile><privateKeyFile>/tmp/tls.key</privateKeyFile>
+    <verificationMode>none</verificationMode>
+  </server></openSSL>
+</clickhouse>""")
+                    docker(
+                        "cp",
+                        str(cfg),
+                        container + ":/etc/clickhouse-server/config.d/secure.xml",
+                    )
+                    (Path(tmp) / "tls.key").chmod(0o644)
+                if kind == "cassandra-tls":
+                    cfg = Path(tmp) / "cassandra.yaml"
+                    docker("cp", container + ":/etc/cassandra/cassandra.yaml", str(cfg))
+                    text = cfg.read_text()
+                    start = text.index("\nclient_encryption_options:")
+                    end = next(
+                        i
+                        for i in range(start + 1, len(text))
+                        if text[i] == "\n" and text[i + 1 : i + 2].isalpha()
+                    )
+                    cfg.write_text(
+                        text[:start]
+                        + f"""
+client_encryption_options:
+    enabled: true
+    optional: false
+    keystore: /tmp/test.p12
+    keystore_password: {secret}
+    store_type: PKCS12
+    require_client_auth: false
+"""
+                        + text[end:]
+                    )
+                    subprocess.run(
+                        [
+                            "openssl",
+                            "pkcs12",
+                            "-export",
+                            "-inkey",
+                            "tls.key",
+                            "-in",
+                            "tls.crt",
+                            "-out",
+                            "test.p12",
+                            "-passout",
+                            "env:PASS",
+                        ],
+                        env={**os.environ, "PASS": secret},
+                        cwd=tmp,
+                        check=True,
+                        capture_output=True,
+                    )
+                    (Path(tmp) / "test.p12").chmod(0o644)
+                    docker("cp", str(cfg), container + ":/etc/cassandra/cassandra.yaml")
+                    docker(
+                        "cp", str(Path(tmp) / "test.p12"), container + ":/tmp/test.p12"
+                    )
+                for file in ("tls.crt", "tls.key", "ca.crt"):
+                    docker("cp", str(Path(tmp) / file), container + ":/tmp/" + file)
+                env["DBUNK_CA"] = str(Path(tmp) / "ca.crt")
+                if kind == "redis-tls":
+                    env["DBUNK_CLIENT_CERT"] = str(Path(tmp) / "client.crt")
+                    env["DBUNK_CLIENT_KEY"] = str(Path(tmp) / "client.key")
+            docker("start", container)
+            mapped = [
+                docker("port", container, str(p) + "/tcp").removeprefix("127.0.0.1:")
+                for p in ports
+            ]
+            if not all(p.isdecimal() and 0 < int(p) < 65536 for p in mapped):
+                raise RuntimeError("Unexpected loopback mapping")
+            for _ in range(120):
+                if docker("inspect", "-f", "{{.State.Running}}", container) != "true":
+                    raise RuntimeError("Fixture exited during startup")
+                logs = subprocess.run(
+                    ["docker", "logs", "--tail", "100", container],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                log = logs.stdout + logs.stderr
+                if (
+                    kind.startswith("postgres")
+                    and "listening on IPv4 address" in log
+                    and "init process complete" in log
+                ):
+                    break
+                if kind == "sentinel" and "+monitor master dbunk" in log:
+                    break
+                if kind == "redis-multi":
+                    if log.count("Ready to accept connections") >= 3:
+                        break
+                elif kind.startswith("redis") and "Ready to accept connections" in log:
+                    break
+                if (
+                    kind in ("mysql", "mysql-tls", "mariadb")
+                    and "ready for connections" in log
+                    and "port: 3306" in log
+                ):
+                    break
+                if kind.startswith("sqlserver") and "SQL Server is now ready" in log:
+                    break
+                if kind.startswith("cassandra") and "Startup complete" in log:
+                    break
+                if (
+                    kind.startswith("clickhouse")
+                    and docker(
+                        "exec",
+                        container,
+                        "sh",
+                        "-ec",
+                        'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" -q "SELECT 1"',
+                        check=False,
+                        timeout=10,
+                    )
+                    == "1"
+                ):
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError("Fixture startup timed out")
+            if kind.startswith("clickhouse"):
+                docker(
+                    "exec",
+                    container,
+                    "sh",
+                    "-ec",
+                    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" -q "SYSTEM FLUSH LOGS"',
+                )
+            if kind == "redis-multi":
+                nodes = [f"127.0.0.1:{p}" for p in ports]
+                result = docker(
+                    "exec",
+                    container,
+                    "redis-cli",
+                    "--cluster",
+                    "create",
+                    *nodes,
+                    "--cluster-yes",
+                    timeout=30,
+                )
+                if "All 16384 slots covered" not in result:
+                    raise RuntimeError("Incomplete Redis cluster")
+                for _ in range(30):
+                    if all(
+                        "cluster_state:ok"
+                        in docker(
+                            "exec",
+                            container,
+                            "redis-cli",
+                            "-p",
+                            str(p),
+                            "CLUSTER",
+                            "INFO",
+                        )
+                        for p in ports
+                    ):
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise RuntimeError("Redis Cluster did not converge")
+            if kind == "redis-cluster":
+                docker(
+                    "exec",
+                    container,
+                    "redis-cli",
+                    "CONFIG",
+                    "SET",
+                    "cluster-announce-port",
+                    mapped[0],
+                )
+                docker(
+                    "exec",
+                    container,
+                    "redis-cli",
+                    "CLUSTER",
+                    "ADDSLOTSRANGE",
+                    "0",
+                    "16383",
+                )
+                time.sleep(3)
+            for i, probe in enumerate(probes):
+                # The alternate-host check needs a refused connection. Reserve
+                # an unused loopback port without ever listening on it.
+                with socket.socket() as refused:
+                    refused.bind(("127.0.0.1", 0))
+                    env["DBUNK_REFUSED_PORT"] = str(refused.getsockname()[1])
+                    result = subprocess.run(
+                        [binary, probe, mapped[min(i, len(mapped) - 1)]],
+                        check=False,
+                        env={
+                            **{
+                                k: v
+                                for k, v in os.environ.items()
+                                if not k.startswith("DBUNK_")
+                            },
+                            **env,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                    )
+                print(
+                    probe,
+                    "PASS"
+                    if not result.returncode
+                    else "FAIL " + result.stderr[-1200:].replace(secret, "[redacted]"),
+                    flush=True,
+                )
+                if result.returncode:
+                    failures.append(probe)
+                if kind == "redis-multi" and not result.returncode:
+                    sizes = [
+                        int(
+                            docker(
+                                "exec", container, "redis-cli", "-p", str(p), "DBSIZE"
+                            )
+                        )
+                        for p in ports
+                    ]
+                    if sorted(sizes) != [0, 1, 1]:
+                        raise RuntimeError(
+                            "Redis keys did not land on distinct primaries"
+                        )
+                    print("redis-multi distribution PASS", flush=True)
+        finally:
+            docker("rm", "-f", "-v", container)
+
+
+def checked(kind):
+    try:
+        run(kind, args.binary)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(kind, "FAIL", str(error), flush=True)
+        failures.append(kind)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=ROOT / "backend/target/debug/examples/adapter_probe",
+    )
+    parser.add_argument("--accept-sql-server-eula", action="store_true")
+    parser.add_argument("fixtures", nargs="*")
+    args = parser.parse_args()
+    if not args.binary.is_file():
+        parser.error("Build the adapter_probe example first")
+    kinds = args.fixtures or [
+        k for k in CASES if not k.startswith("sqlserver") or args.accept_sql_server_eula
+    ]
+    if (
+        any(k.startswith("sqlserver") for k in kinds)
+        and not args.accept_sql_server_eula
+    ):
+        parser.error("SQL Server requires EULA acceptance")
+    if not set(kinds) <= CASES.keys():
+        parser.error("Unknown fixture")
+    failures = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(checked, kinds))
+    raise SystemExit(int(bool(failures)))

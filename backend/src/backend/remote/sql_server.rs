@@ -90,7 +90,7 @@ fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     // must still use the logical server name.
     config.host(endpoint.server_name.as_deref().unwrap_or(host));
     config.port(endpoint.port);
-    config.application_name("dbunk");
+    config.application_name(endpoint.sql_application_name.as_deref().unwrap_or("dbunk"));
     // ApplicationIntent is a routing hint. The session policy enforces read-only.
     config.readonly(endpoint.read_only);
     if !endpoint.database.is_empty() {
@@ -152,7 +152,13 @@ impl Client {
         tcp.set_nodelay(true).map_err(|error| error.to_string())?;
 
         let client = auth::connect(endpoint, host, config, tcp).await?;
-        Ok(Self(Some(Box::new(client))))
+        let mut session = Self(Some(Box::new(client)));
+        if !endpoint.sql_startup.is_empty() {
+            session
+                .query(&endpoint.sql_startup, super::QUERY_LIMITS)
+                .await?;
+        }
+        Ok(session)
     }
 
     pub(super) fn is_closed(&self) -> bool {

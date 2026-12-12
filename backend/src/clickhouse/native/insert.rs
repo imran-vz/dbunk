@@ -39,7 +39,7 @@ fn literal(rows: &mut &[Token]) -> Option<String> {
     }
 }
 
-fn tuples(mut tokens: &[Token]) -> Option<String> {
+fn tuples(mut tokens: &[Token]) -> Option<(String, usize)> {
     let mut width = None;
     let mut output = String::new();
     loop {
@@ -66,7 +66,7 @@ fn tuples(mut tokens: &[Token]) -> Option<String> {
         output.push(')');
         tokens = tokens.strip_prefix(&[Token::RParen])?;
         if tokens.is_empty() {
-            return Some(output);
+            return Some((output, count));
         }
         tokens = tokens.strip_prefix(&[Token::Comma])?;
     }
@@ -141,7 +141,14 @@ pub(super) fn prepare(sql: &str) -> Result<Cow<'_, str>, Error> {
     if !word(source, "values") || sql.contains('\\') {
         return Err(Error::refused(UNSUPPORTED));
     }
-    let tuples = tuples(values).ok_or_else(|| Error::refused(UNSUPPORTED))?;
+    let (tuples, width) = tuples(values).ok_or_else(|| Error::refused(UNSUPPORTED))?;
+    // values() treats a single-column tuple as a scalar column of type Tuple.
+    // Explicitly unwrap the tuple, including when the first literal is a string.
+    if width == 1 {
+        return Ok(Cow::Owned(format!(
+            "INSERT INTO {target} SELECT tupleElement(arrayJoin([{tuples}]), 1)"
+        )));
+    }
     Ok(Cow::Owned(format!(
         "INSERT INTO {target} SELECT * FROM values({tuples})"
     )))
@@ -156,7 +163,7 @@ mod tests {
             "INSERT INTO `db`.`t`(`id`,`s`) SELECT * FROM values(tuple(1,'it''s;ok'),tuple(-2,NULL))");
         assert_eq!(
             prepare("insert into t values ('x')").unwrap(),
-            "INSERT INTO `t` SELECT * FROM values(tuple('x'))"
+            "INSERT INTO `t` SELECT tupleElement(arrayJoin([tuple('x')]), 1)"
         );
         let select = "INSERT INTO tbl SELECT * FROM incoming";
         assert_eq!(prepare(select).unwrap(), select);

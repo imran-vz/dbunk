@@ -105,7 +105,14 @@ pub(super) async fn connect(ch: &ClickHouseStoredConnection) -> Result<Socket, E
     };
     let tls = if ch.use_https {
         let options = ch.options.clone();
-        let name = host(options.tunnel_server_name.as_deref().unwrap_or(&ch.host)).to_owned();
+        let name = host(
+            options
+                .server_name
+                .as_deref()
+                .or(options.tunnel_server_name.as_deref())
+                .unwrap_or(&ch.host),
+        )
+        .to_owned();
         let server = rustls::pki_types::ServerName::try_from(name.clone())
             .map_err(|_| Error::refused("Invalid ClickHouse TLS name"))?;
         let config = tokio::task::spawn_blocking(move || {

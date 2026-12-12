@@ -1,7 +1,9 @@
 //! One ClickHouse document: a query tab, a table's data, or its structure.
 //! Each document owns at most one request at a time; replacing, cancelling or
 //! closing aborts it. Results are bounded by the backend and shown in the
-//! shared read-only grid. Documents are not persisted across launches.
+//! shared grid. SQL Server and Cassandra base tables allow reviewed cell edits. Documents are not persisted across launches.
+mod edit;
+mod tools;
 use super::{
     document_model::{self, PAGE_ROWS, Paging},
     driver::{Approval, TabularSession},
@@ -65,8 +67,11 @@ impl Mode {
 }
 
 pub enum DocumentEvent {
+    Tool(&'static str, &'static str),
     /// Open the other view (data ↔ structure) of this document's object.
-    Open { structure: bool },
+    Open {
+        structure: bool,
+    },
     /// A statement completed in this many milliseconds.
     Latency(u64),
 }
@@ -104,6 +109,10 @@ pub struct ClickHouseDocument {
     engine: &'static str,
     results: Vec<(String, Rc<dbunk_lib::backend::data::BrowseTableResult>)>,
     result_index: usize,
+    edit: Option<edit::CellEditor>,
+    page_data: Option<Rc<dbunk_lib::backend::data::BrowseTableResult>>,
+    page_epoch: Option<uuid::Uuid>,
+    tools_visible: bool,
     paging: Paging,
     /// Rows the shown page kept; `None` before the first page.
     rows: Option<usize>,
@@ -167,19 +176,48 @@ impl ClickHouseDocument {
             grid.set_inspection_budget(budget);
             grid.set_export_host(host.clone());
         });
-        let grid_events = cx.subscribe(&grid, |this, _, event: &GridEvent, cx| {
-            if let GridEvent::Sort { column, .. } = event
-                && matches!(this.mode, Mode::Data { .. })
-            {
-                if this.engine == "Cassandra" {
-                    this.status = "Sort within a partition using CQL WHERE and ORDER BY".into();
+        let grid_events =
+            cx.subscribe_in(&grid, window, |this, _, event: &GridEvent, window, cx| {
+                if let GridEvent::EditCell {
+                    cell: crate::data_model::CellRef::Page(row),
+                    source,
+                    seed,
+                } = event
+                {
+                    this.edit_cell(*row, *source, seed, window, cx);
+                    return;
+                }
+                if let GridEvent::Status(status) = event {
+                    this.status = status.to_string();
                     cx.notify();
                     return;
                 }
-                this.paging.sort_by(column);
-                this.load(cx);
-            }
-        });
+                if this.run.is_some() || this.edit.is_some() {
+                    return;
+                }
+                if let GridEvent::HeaderMenu { source, .. } = event
+                    && this.engine == "SQL Server"
+                    && let Some(column) = this
+                        .page_data
+                        .as_ref()
+                        .and_then(|page| page.columns.get(*source))
+                {
+                    this.paging.sort_by(&column.name);
+                    this.load(cx);
+                    return;
+                }
+                if let GridEvent::Sort { column, .. } = event
+                    && matches!(this.mode, Mode::Data { .. })
+                {
+                    if this.engine == "Cassandra" {
+                        this.status = "Sort within a partition using CQL WHERE and ORDER BY".into();
+                        cx.notify();
+                        return;
+                    }
+                    this.paging.sort_by(column);
+                    this.load(cx);
+                }
+            });
         let session_events = cx.subscribe(&sessions, |this, _, _: &SessionsChanged, cx| {
             this.session_changed(cx);
         });
@@ -193,6 +231,10 @@ impl ClickHouseDocument {
             engine,
             results: Vec::new(),
             result_index: 0,
+            edit: None,
+            page_data: None,
+            page_epoch: None,
+            tools_visible: false,
             paging: Paging::default(),
             rows: None,
             has_more: false,
@@ -288,6 +330,10 @@ impl ClickHouseDocument {
             (Some(_), None) => true,
             (None, _) => false,
         };
+        if phase != ConnectionPhase::Connected || fresh {
+            self.discard_edit(cx);
+            self.page_epoch = None;
+        }
         if self.mode != Mode::Query
             && phase == ConnectionPhase::Connected
             && fresh
@@ -344,6 +390,10 @@ impl ClickHouseDocument {
 
     /// (Re)loads a data page or the structure. Query documents run on demand.
     fn load(&mut self, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.run.is_some() {
+            return;
+        }
+        self.page_epoch = None;
         let Some((database, name, _)) = self.mode.object() else {
             return;
         };
@@ -368,9 +418,11 @@ impl ClickHouseDocument {
                         .sort
                         .as_ref()
                         .map(|(column, desc)| (column.as_str(), *desc));
-                    reader
+                    let epoch = reader.epoch();
+                    let page = reader
                         .browse(&database, &name, order, paging.offset, PAGE_ROWS + 1, &id)
-                        .await
+                        .await?;
+                    Ok::<_, ClickHouseError>((page, epoch.filter(|e| Some(*e) == reader.epoch())))
                 });
                 let abort = read.abort_handle();
                 let task = cx.spawn(async move |this, cx| {
@@ -381,7 +433,28 @@ impl ClickHouseDocument {
                         }
                         let session = this.run.take().map(|run| run.session);
                         match (result, session) {
-                            (Ok(Ok(rows)), _) => this.show_page(rows, request, cx),
+                            (Ok(Ok((rows, epoch))), Some(session)) => {
+                                this.page_epoch = epoch;
+                                this.show_page(rows, request, cx);
+                                if let TabularSession::Remote(remote) = session {
+                                    this.grid.update(cx, |grid, cx| {
+                                        grid.set_table_editing(
+                                            crate::grid::TableEditing {
+                                                editable: !remote.read_only()
+                                                    && matches!(
+                                                        this.mode,
+                                                        Mode::Data {
+                                                            kind: ObjectKind::Table,
+                                                            ..
+                                                        }
+                                                    ),
+                                                ..Default::default()
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                }
+                            }
                             (Ok(Err(error)), Some(session)) => this.fail(&session, error, cx),
                             _ => this.status = "Stopped".into(),
                         }
@@ -465,8 +538,9 @@ impl ClickHouseDocument {
             has_more,
             String::new(),
         );
-        self.grid
-            .update(cx, |grid, cx| grid.table_page(Rc::new(page), cx));
+        let page = Rc::new(page);
+        self.page_data = Some(page.clone());
+        self.grid.update(cx, |grid, cx| grid.table_page(page, cx));
     }
 
     fn statement(&self, cx: &mut Context<Self>) -> Result<String, String> {
@@ -625,6 +699,9 @@ impl ClickHouseDocument {
     }
 
     fn page(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.edit.is_some() || self.run.is_some() {
+            return;
+        }
         let moved = if next {
             self.paging.next(self.has_more)
         } else {
@@ -639,7 +716,7 @@ impl ClickHouseDocument {
         let running = self.run.is_some();
         let phase = self.connection_phase(cx);
         let connected = phase == ConnectionPhase::Connected;
-        let idle = connected && !running;
+        let idle = connected && !running && self.edit.is_none();
         let mut bar = ui::toolbar();
         match &self.mode {
             Mode::Query => {
@@ -728,6 +805,36 @@ impl ClickHouseDocument {
                         .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
                     );
             }
+        }
+        if matches!(self.mode, Mode::Data { .. }) && self.engine != "ClickHouse" {
+            bar = bar.child(
+                ui::tool_button(
+                    "remote-export",
+                    "Export",
+                    None,
+                    idle && self.grid.read(cx).can_export(),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.grid
+                        .update(cx, |grid, cx| grid.open_export(window, cx));
+                })),
+            );
+        }
+        if connected {
+            bar = bar.child(
+                ui::tool_button(
+                    "server-tools",
+                    "Server tools",
+                    Some("icons/chevron_down.svg"),
+                    idle,
+                    self.tools_visible,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tools_visible = !this.tools_visible;
+                    cx.notify();
+                })),
+            );
         }
         if !connected {
             bar = bar.child(ui::separator()).child(
@@ -892,6 +999,7 @@ impl Render for ClickHouseDocument {
             .bg(style::bg())
             .text_size(px(style::FONT))
             .child(self.toolbar(cx))
+            .when(self.tools_visible, |root| root.child(self.server_tools(cx)))
             .when_some(self.confirmation.as_ref(), |root, confirmation| {
                 let classes = confirmation
                     .statements
@@ -965,6 +1073,7 @@ impl Render for ClickHouseDocument {
                 )))
             })
             .child(body)
+            .children(self.edit_panel(cx))
             .child(
                 ui::status_line()
                     .id("clickhouse-status")

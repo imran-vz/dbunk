@@ -266,6 +266,17 @@ impl ClickHouseWorkspace {
             &view,
             window,
             |this, view, event: &DocumentEvent, window, cx| match event {
+                DocumentEvent::Tool(title, sql) => {
+                    let count = this.tabs.len();
+                    this.open(Mode::Query, window, cx);
+                    if this.tabs.len() > count
+                        && let Some(tab) = this.tabs.last_mut()
+                    {
+                        tab.title = (*title).to_owned();
+                        tab.view
+                            .update(cx, |view, cx| view.open_tool(sql, window, cx));
+                    }
+                }
                 DocumentEvent::Open { structure } => {
                     if let Some((database, name, kind)) = view.read(cx).mode().object() {
                         let mode =

@@ -214,6 +214,14 @@ fn visit(
     )?;
     let d = &p.driver_options;
     row(
+        "Alternate hosts",
+        format_args!("{}", Optional(&d.alternate_hosts)),
+    )?;
+    row(
+        "Channel binding",
+        format_args!("{}", Optional(&d.channel_binding)),
+    )?;
+    row(
         "Application name",
         format_args!("{}", Optional(&d.application_name)),
     )?;

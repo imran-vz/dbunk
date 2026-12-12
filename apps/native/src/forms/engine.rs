@@ -28,8 +28,16 @@ pub(super) enum Toggle {
     SqlServerTls,
     SqlServerVerify,
     EntraToken,
+    Kerberos,
+    AzureRedirect,
+    SeedsOnly,
     CassandraTls,
     CassandraVerify,
+    SqlCipher,
+    CreateFile,
+    RedisCluster,
+    ChNative,
+    ChSession,
     ForeignKeys,
 }
 
@@ -44,8 +52,16 @@ pub(super) struct Toggles {
     pub(super) sql_tls: bool,
     pub(super) sql_verify: bool,
     pub(super) aad_token: bool,
+    pub(super) kerberos: bool,
+    pub(super) azure_redirect: bool,
+    pub(super) seeds_only: bool,
     pub(super) cassandra_tls: bool,
     pub(super) cassandra_verify: bool,
+    pub(super) sqlcipher: bool,
+    pub(super) create_file: bool,
+    pub(super) redis_cluster: bool,
+    pub(super) clickhouse_native: bool,
+    pub(super) clickhouse_session: bool,
     foreign_keys: Option<bool>,
 }
 
@@ -61,8 +77,16 @@ impl Default for Toggles {
             sql_tls: true,
             sql_verify: true,
             aad_token: false,
+            kerberos: false,
+            azure_redirect: false,
+            seeds_only: false,
             cassandra_tls: true,
             cassandra_verify: true,
+            sqlcipher: false,
+            create_file: false,
+            redis_cluster: false,
+            clickhouse_native: false,
+            clickhouse_session: false,
             foreign_keys: None,
         }
     }
@@ -76,8 +100,13 @@ impl Toggles {
                 toggles.mysql_tls = c.options.mysql_tls;
                 toggles.mysql_ssl = c.ssl;
             }
-            DevelopmentEngineConnection::ClickHouse(c) => toggles.https = c.use_https,
+            DevelopmentEngineConnection::ClickHouse(c) => {
+                toggles.https = c.use_https;
+                toggles.clickhouse_native = c.options.clickhouse_native;
+                toggles.clickhouse_session = c.options.clickhouse_session;
+            }
             DevelopmentEngineConnection::Redis(c) => {
+                toggles.redis_cluster = c.options.redis_cluster;
                 toggles.redis_tls = c.use_tls;
                 toggles.redis_resp3 = c.options.redis_resp3;
                 toggles.redis_verify = c.verify_tls_cert;
@@ -86,17 +115,31 @@ impl Toggles {
                 toggles.sql_tls = c.use_tls;
                 toggles.sql_verify = c.verify_tls_cert;
                 toggles.aad_token = c.options.aad_token;
+                toggles.kerberos = c.options.sql_kerberos;
+                toggles.azure_redirect = c.options.sql_azure_redirect;
             }
             DevelopmentEngineConnection::Cassandra(c) => {
                 toggles.cassandra_tls = c.use_tls;
+                toggles.seeds_only = c.options.cassandra_seeds_only;
                 toggles.cassandra_verify = c.verify_tls_cert;
             }
-            DevelopmentEngineConnection::SQLite(c) => toggles.foreign_keys = c.options.foreign_keys,
+            DevelopmentEngineConnection::SQLite(c) => {
+                toggles.foreign_keys = c.options.foreign_keys;
+                toggles.sqlcipher = c.options.sqlcipher;
+            }
             DevelopmentEngineConnection::PostgreSQL(_) => {}
         }
         toggles
     }
 
+    pub(super) fn clickhouse_port(self) -> &'static str {
+        match (self.clickhouse_native, self.https) {
+            (true, true) => "9440",
+            (true, false) => "9000",
+            (false, true) => "8443",
+            (false, false) => "8123",
+        }
+    }
     pub(super) fn mysql_mode(self) -> MySqlTlsMode {
         self.mysql_tls.unwrap_or(if self.mysql_ssl {
             MySqlTlsMode::Preferred
@@ -114,8 +157,16 @@ impl Toggles {
             Toggle::SqlServerTls => self.sql_tls,
             Toggle::SqlServerVerify => self.sql_verify,
             Toggle::EntraToken => self.aad_token,
+            Toggle::Kerberos => self.kerberos,
+            Toggle::AzureRedirect => self.azure_redirect,
+            Toggle::SeedsOnly => self.seeds_only,
             Toggle::CassandraTls => self.cassandra_tls,
             Toggle::CassandraVerify => self.cassandra_verify,
+            Toggle::SqlCipher => self.sqlcipher,
+            Toggle::CreateFile => self.create_file,
+            Toggle::RedisCluster => self.redis_cluster,
+            Toggle::ChNative => self.clickhouse_native,
+            Toggle::ChSession => self.clickhouse_session,
             Toggle::ForeignKeys => self.foreign_keys.unwrap_or(false),
         }
     }
@@ -132,12 +183,38 @@ impl Toggles {
             Toggle::EntraToken => {
                 self.aad_token = value;
                 if value {
+                    self.kerberos = false;
+                }
+                if value {
+                    self.sql_tls = true;
+                    self.sql_verify = true;
+                }
+            }
+            Toggle::Kerberos => {
+                self.kerberos = value;
+                if value {
+                    self.aad_token = false;
+                    self.azure_redirect = false;
+                    self.sql_tls = true;
+                    self.sql_verify = true;
+                }
+            }
+            Toggle::SeedsOnly => self.seeds_only = value,
+            Toggle::AzureRedirect => {
+                self.azure_redirect = value;
+                if value {
+                    self.kerberos = false;
                     self.sql_tls = true;
                     self.sql_verify = true;
                 }
             }
             Toggle::CassandraTls => self.cassandra_tls = value,
             Toggle::CassandraVerify => self.cassandra_verify = value,
+            Toggle::SqlCipher => self.sqlcipher = value,
+            Toggle::CreateFile => self.create_file = value,
+            Toggle::RedisCluster => self.redis_cluster = value,
+            Toggle::ChNative => self.clickhouse_native = value,
+            Toggle::ChSession => self.clickhouse_session = value,
             Toggle::ForeignKeys => self.foreign_keys = Some(value),
         }
     }
@@ -149,7 +226,11 @@ impl Toggles {
             return false;
         }
         match key {
-            "user" => engine != Engine::SqlServer || !self.aad_token,
+            "password" | "cipher-compatibility" if engine == Engine::Sqlite => self.sqlcipher,
+            "redis-sentinel" | "sentinel-user" | "sentinel-password" => !self.redis_cluster,
+            "url-path" => !self.clickhouse_native,
+            "password" if engine == Engine::SqlServer => !self.kerberos,
+            "user" => engine != Engine::SqlServer || (!self.aad_token && !self.kerberos),
             "root-cert" | "server-name" | "client-cert" | "client-key" => {
                 let identity = matches!(key, "client-cert" | "client-key");
                 match engine {
@@ -157,7 +238,8 @@ impl Toggles {
                     Engine::MySql => match self.mysql_mode() {
                         MySqlTlsMode::Disabled | MySqlTlsMode::Preferred => false,
                         MySqlTlsMode::Required => identity,
-                        MySqlTlsMode::VerifyCa | MySqlTlsMode::VerifyIdentity => true,
+                        MySqlTlsMode::VerifyCa => key != "server-name",
+                        MySqlTlsMode::VerifyIdentity => true,
                     },
                     Engine::Redis => self.redis_tls && (identity || self.redis_verify),
                     Engine::ClickHouse => self.https,
@@ -171,7 +253,9 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 9] = [
+pub(super) const POSTGRES_ONLY: [&str; 11] = [
+    "pg-hosts",
+    "channel-binding",
     "application-name",
     "time-zone",
     "lock-timeout",
@@ -231,21 +315,34 @@ impl Engine {
             return self == Self::Postgres;
         }
         match key {
-            "host" | "port" | "user" | "password" => self != Self::Sqlite,
+            "host" | "port" | "user" => self != Self::Sqlite,
+            "password" => true,
+            "cipher-compatibility" | "attachments" => self == Self::Sqlite,
+            "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => self == Self::MySql,
+            "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
+            "sql-app" | "sql-language" | "sql-date-format" | "sql-lock-timeout" => {
+                self == Self::SqlServer
+            }
+            "ch-settings" => self == Self::ClickHouse,
+            "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
             "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" => self == Self::Sqlite,
             "mysql-socket" | "mysql-charset" | "mysql-collation" | "mysql-time-zone" => {
                 self == Self::MySql
             }
             "ch-threads" | "ch-time" | "ch-memory" => self == Self::ClickHouse,
-            "local-dc" | "consistency" | "serial-consistency" | "compression" => {
-                self == Self::Cassandra
-            }
+            "local-dc" | "peers" | "rack" | "cql-page-size" | "cql-keepalive" | "consistency"
+            | "serial-consistency" | "compression" => self == Self::Cassandra,
             "root-cert" => self != Self::Sqlite,
             "client-cert" | "client-key" => !matches!(self, Self::Sqlite | Self::SqlServer),
             "server-name" => matches!(
                 self,
-                Self::Postgres | Self::Redis | Self::SqlServer | Self::Cassandra
+                Self::Postgres
+                    | Self::Redis
+                    | Self::SqlServer
+                    | Self::Cassandra
+                    | Self::MySql
+                    | Self::ClickHouse
             ),
             "url-path" => self == Self::ClickHouse,
             "db-number" | "redis-sentinel" => self == Self::Redis,
@@ -261,7 +358,7 @@ impl Engine {
             Self::Sqlite => ("Local SQLite", "", "", ""),
             Self::ClickHouse => (
                 "Local ClickHouse",
-                if toggles.https { "8443" } else { "8123" },
+                toggles.clickhouse_port(),
                 "default",
                 "default",
             ),
@@ -305,6 +402,16 @@ pub(super) fn initial_values(
         PostgreSQL(_) => return Vec::new(),
         SQLite(c) => {
             values.push(("path", c.path.clone()));
+            if let Some(version) = c.options.cipher_compatibility {
+                values.push(("cipher-compatibility", version.to_string()));
+            }
+            if !c.options.sqlite_attachments.is_empty() {
+                values.push((
+                    "attachments",
+                    serde_json::to_string(&c.options.sqlite_attachments)
+                        .expect("string fields serialize"),
+                ));
+            }
             for (key, number) in [
                 ("sqlite-cache", c.options.sqlite_cache_kib),
                 ("sqlite-mmap", c.options.sqlite_mmap_bytes),
@@ -339,6 +446,16 @@ pub(super) fn initial_values(
         Redis(c) => &c.options,
         SqlServer(c) | Cassandra(c) => &c.options,
     };
+    for (key, n) in [
+        ("mysql-lock-wait", options.mysql_lock_wait_secs),
+        ("sql-lock-timeout", options.sql_lock_timeout_ms),
+        ("cql-page-size", options.cassandra_page_size),
+        ("cql-keepalive", options.cassandra_keepalive_secs),
+    ] {
+        if let Some(n) = n {
+            values.push((key, n.to_string()));
+        }
+    }
     let database_key = if matches!(settings, Redis(_)) {
         "db-number"
     } else {
@@ -361,11 +478,21 @@ pub(super) fn initial_values(
         ("client-key", &options.client_key),
         ("server-name", &options.server_name),
         ("redis-sentinel", &options.redis_sentinel),
+        ("mysql-mode", &options.mysql_sql_mode),
+        ("transaction-isolation", &options.transaction_isolation),
+        ("sql-app", &options.sql_application_name),
+        ("sql-language", &options.sql_language),
+        ("sql-date-format", &options.sql_date_format),
+        ("mysql-hosts", &options.mysql_hosts),
+        ("sentinel-user", &options.redis_sentinel_user),
+        ("ch-settings", &options.clickhouse_settings),
         ("mysql-socket", &options.mysql_socket),
         ("mysql-charset", &options.mysql_charset),
         ("mysql-collation", &options.mysql_collation),
         ("mysql-time-zone", &options.mysql_time_zone),
         ("local-dc", &options.local_dc),
+        ("peers", &options.cassandra_peers),
+        ("rack", &options.cassandra_rack),
         ("consistency", &options.consistency),
         ("serial-consistency", &options.serial_consistency),
         ("compression", &options.compression),
@@ -464,6 +591,31 @@ pub(super) fn input(
             .transpose()
     };
     let options = AdapterOptions {
+        mysql_sql_mode: optional("mysql-mode"),
+        mysql_lock_wait_secs: number("mysql-lock-wait")?,
+        transaction_isolation: optional("transaction-isolation"),
+        sql_application_name: optional("sql-app"),
+        sql_language: optional("sql-language"),
+        sql_date_format: optional("sql-date-format"),
+        sql_lock_timeout_ms: number("sql-lock-timeout")?,
+        mysql_hosts: optional("mysql-hosts"),
+        redis_cluster: engine == Engine::Redis && toggles.redis_cluster,
+        redis_sentinel_user: optional("sentinel-user"),
+        clickhouse_native: engine == Engine::ClickHouse && toggles.clickhouse_native,
+        clickhouse_session: engine == Engine::ClickHouse
+            && !toggles.clickhouse_native
+            && toggles.clickhouse_session,
+        clickhouse_settings: optional("ch-settings"),
+        sqlcipher: engine == Engine::Sqlite && toggles.sqlcipher,
+        cipher_compatibility: optional("cipher-compatibility")
+            .map(|v| v.parse::<u8>().map_err(|_| "Use SQLCipher 1 through 4"))
+            .transpose()?,
+        sqlite_attachments: optional("attachments")
+            .map(|v| {
+                serde_json::from_str(&v).map_err(|_| "Enter a JSON array of schema and path pairs")
+            })
+            .transpose()?
+            .unwrap_or_default(),
         mysql_socket: optional("mysql-socket"),
         mysql_charset: optional("mysql-charset"),
         mysql_collation: optional("mysql-collation"),
@@ -485,10 +637,17 @@ pub(super) fn input(
         redis_sentinel: optional("redis-sentinel"),
         redis_resp3: engine == Engine::Redis && toggles.redis_resp3,
         local_dc: optional("local-dc"),
+        cassandra_peers: optional("peers"),
+        cassandra_rack: optional("rack"),
+        cassandra_page_size: number("cql-page-size")?,
+        cassandra_keepalive_secs: number("cql-keepalive")?,
+        cassandra_seeds_only: engine == Engine::Cassandra && toggles.seeds_only,
         consistency: optional("consistency"),
         serial_consistency: optional("serial-consistency"),
         compression: optional("compression"),
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
+        sql_kerberos: engine == Engine::SqlServer && toggles.kerberos,
+        sql_azure_redirect: engine == Engine::SqlServer && toggles.azure_redirect,
         mysql_tls: if engine == Engine::MySql {
             toggles.mysql_tls
         } else {
@@ -544,7 +703,7 @@ pub(super) fn input(
                 read_only,
                 use_https: toggles.https,
                 options,
-                url_path: value("url-path").trim().into(),
+                url_path: optional("url-path").unwrap_or_default(),
                 ssh_tunnel,
             })
         }
@@ -572,7 +731,7 @@ pub(super) fn input(
                 host: value("host").trim().into(),
                 port: port()?,
                 database: value("database").trim().into(),
-                user: if options.aad_token {
+                user: if options.aad_token || options.sql_kerberos {
                     String::new()
                 } else {
                     value("user")
@@ -636,8 +795,13 @@ mod tests {
             "database",
             "tunnel-jump",
         ] {
-            assert!(!Engine::Sqlite.shows(key), "{key}");
+            assert!(!Toggles::default().shows(Engine::Sqlite, key), "{key}");
         }
+        let mut encrypted = Toggles::default();
+        encrypted.flip(Toggle::SqlCipher);
+        assert!(encrypted.shows(Engine::Sqlite, "password"));
+        assert!(encrypted.shows(Engine::Sqlite, "cipher-compatibility"));
+        assert!(!encrypted.shows(Engine::Sqlite, "host"));
         assert!(Engine::Redis.shows("db-number"));
         assert!(!Engine::Redis.shows("database"));
         assert!(Engine::ClickHouse.shows("url-path"));

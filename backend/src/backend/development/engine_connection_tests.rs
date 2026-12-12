@@ -587,6 +587,22 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
         .unwrap_err()
         .contains("new credential"));
 
+    let mut redirected = saved[0].settings.clone().unwrap();
+    let DevelopmentEngineConnection::MySQL(ref mut target) = redirected else {
+        unreachable!()
+    };
+    target.options.mysql_hosts = Some("alternate.invalid:3306".into());
+    let error = backend
+        .save_development_engine_connection(
+            Some(saved[0].id.clone()),
+            redirected,
+            String::new(),
+            organization.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("Enter the password again"), "{error}");
+
     // Duplicate copies metadata and secret; delete removes both.
     for row in &saved {
         let copy = backend

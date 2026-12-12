@@ -38,11 +38,24 @@ pub(in crate::backend::remote) fn split(sql: &str) -> Result<Vec<&str>, String> 
         }
         if separators.peek() == Some(&(i + 1)) && candidate(line) {
             let separator = line.split_once("--").map_or(line, |(s, _)| s).trim();
-            if !separator.eq_ignore_ascii_case("go") {
-                return Err("Use GO on its own line without a repeat count".into());
+            let mut parts = separator.split_whitespace().skip(1);
+            let repeat = match parts.next() {
+                None => 1,
+                Some(count)
+                    if count.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none() =>
+                {
+                    count.parse::<usize>().unwrap_or_default()
+                }
+                Some(_) => return Err("Use GO with an optional positive repeat count".into()),
+            };
+            if repeat == 0 || repeat > MAX_RESULT_SETS.saturating_sub(batches.len()) {
+                return Err("Use 1 to 64 batches including GO repetitions".into());
             }
-            if !sql[start..offset].trim().is_empty() {
-                batches.push(&sql[start..offset]);
+            let batch = &sql[start..offset];
+            if !batch.trim().is_empty() {
+                batches.extend(std::iter::repeat_n(batch, repeat));
+            } else if repeat > 1 {
+                return Err("GO requires a preceding batch to repeat".into());
             }
             start = end;
         }
@@ -123,7 +136,13 @@ mod tests {
             split(text).unwrap(),
             ["SELECT '🙂\nGO\nx';\r\n", "/*\nGO\n*/ SELECT [a\nGO\nb];\n"]
         );
-        assert!(split("SELECT 1\nGO 4\nSELECT 2").is_err());
+        assert_eq!(
+            split("SELECT 1\nGO 2 -- repeat\nSELECT 2").unwrap(),
+            ["SELECT 1\n", "SELECT 1\n", "SELECT 2"]
+        );
+        for bad in ["0", "-1", "1 2", "65", "9999999999999999999999"] {
+            assert!(split(&format!("SELECT 1\nGO {bad}")).is_err());
+        }
         assert!(split("GO\n").is_err());
     }
 }

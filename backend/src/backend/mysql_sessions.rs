@@ -656,7 +656,7 @@ impl Registry {
 }
 
 /// Connect options from a resolved record (secret set, route applied).
-/// Preserve the server's time zone unless explicitly overridden, and keep its sql_mode.
+/// Preserve server defaults unless the connection explicitly overrides them.
 async fn connect_options(
     connection: &crate::MySqlStoredConnection,
 ) -> Result<MySqlConnectOptions, String> {
@@ -727,8 +727,11 @@ pub(super) struct Prepared {
 
 /// Try another host only before the first successful TCP dial. No MySQL
 /// packet, credential, TLS exchange or command has been sent at this point.
-async fn dial<'a>(hosts: &[(&'a str, u16)]) -> Result<(&'a str, tokio::net::TcpStream), String> {
-    let budget = Duration::from_secs(6) / hosts.len().max(1) as u32;
+async fn dial<'a>(
+    hosts: &[(&'a str, u16)],
+    deadline: Duration,
+) -> Result<(&'a str, tokio::net::TcpStream), String> {
+    let budget = deadline / hosts.len().max(1) as u32;
     for &(host, port) in hosts {
         if let Ok(Ok(stream)) =
             tokio::time::timeout(budget, tokio::net::TcpStream::connect((host, port))).await
@@ -740,6 +743,13 @@ async fn dial<'a>(hosts: &[(&'a str, u16)]) -> Result<(&'a str, tokio::net::TcpS
 }
 
 pub(super) async fn prepare(connection: &crate::MySqlStoredConnection) -> Result<Prepared, String> {
+    prepare_with_budget(connection, Duration::from_secs(6)).await
+}
+
+async fn prepare_with_budget(
+    connection: &crate::MySqlStoredConnection,
+    budget: Duration,
+) -> Result<Prepared, String> {
     let mut options = connect_options(connection).await?;
     let mut resolved = connection.clone();
     let multiple = resolved.options.mysql_hosts.take().is_some();
@@ -753,7 +763,7 @@ pub(super) async fn prepare(connection: &crate::MySqlStoredConnection) -> Result
     let separate_name = name.as_deref().is_some_and(|name| name != connection.host);
     if multiple || (separate_name && connection.options.mysql_socket.is_none()) {
         let hosts = crate::dispatch::transport::mysql_hosts(connection)?;
-        let (host, first) = dial(&hosts).await?;
+        let (host, first) = dial(&hosts, budget).await?;
         let peer = first
             .peer_addr()
             .map_err(|_| "Could not identify the MySQL peer")?;
@@ -781,16 +791,33 @@ pub(super) async fn prepare(connection: &crate::MySqlStoredConnection) -> Result
     })
 }
 
-pub(super) async fn probe(connection: &crate::MySqlStoredConnection) -> Result<(), String> {
+pub(super) async fn probe(
+    connection: &crate::MySqlStoredConnection,
+    timeout: Duration,
+) -> Result<(), String> {
     use sqlx::{ConnectOptions, Connection};
-    let prepared = prepare(connection).await?;
+    let prepared = prepare_with_budget(connection, timeout.min(Duration::from_secs(6))).await?;
     let mut client = prepared
         .options
         .connect()
         .await
         .map_err(|error| error.to_string())?;
+    worker::configure(&mut client, &connection.options, connection.read_only).await?;
     client.ping().await.map_err(|error| error.to_string())?;
-    client.close().await.map_err(|error| error.to_string())
+    // COM_QUIT has no reply. A server that closes before the TLS close
+    // notification can produce EPIPE even after a successful authenticated ping.
+    match client.close().await {
+        Ok(()) => Ok(()),
+        Err(sqlx::Error::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 impl Backend {
@@ -847,7 +874,7 @@ impl Backend {
                     .map_err(MySqlSessionError::Unavailable)?;
                 let opened = tokio::time::timeout_at(
                     deadline,
-                    worker::connect(&prepared.options, mysql.read_only),
+                    worker::connect(&prepared.options, &mysql.options, mysql.read_only),
                 )
                 .await
                 .map_err(|_| unavailable("Connecting to MySQL timed out"))??;

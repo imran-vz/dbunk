@@ -16,7 +16,8 @@ const MAX_SEEDS: usize = 16;
 const MAX_PRIMARIES: usize = 32;
 const MAX_CONNECTING: usize = 4;
 const INVALID: &str = "Invalid Redis Cluster slot map";
-pub(crate) const CHANGED: &str = "Redis Cluster topology could not be verified. Reconnect to discover the current primaries";
+pub(crate) const CHANGED: &str =
+    "Redis Cluster topology could not be verified. Reconnect to discover the current primaries";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Primary {
@@ -147,9 +148,14 @@ impl Routes {
     }
 
     pub(crate) fn same_ownership(&self, snapshot: &Self) -> bool {
-        self.count() == snapshot.count() && self.owners.iter().zip(snapshot.owners.iter()).all(|(&a, &b)| {
-            self.primaries[usize::from(a)].id == snapshot.primaries[usize::from(b)].id
-        })
+        self.count() == snapshot.count()
+            && self
+                .owners
+                .iter()
+                .zip(snapshot.owners.iter())
+                .all(|(&a, &b)| {
+                    self.primaries[usize::from(a)].id == snapshot.primaries[usize::from(b)].id
+                })
     }
 }
 
