@@ -1,5 +1,6 @@
 //! The session worker: owns the connection and its SSH route, runs one
 //! request at a time and closes for good on failure or retirement.
+mod export;
 mod grid;
 
 use std::sync::Arc;
@@ -215,7 +216,10 @@ impl Worker {
             }
             // Install this under the same lock as start(). A cancellation
             // between validation and the first write must not be missed.
-            let grid_stop = if matches!(&request, Request::GridReview(..) | Request::GridApply(_)) {
+            let operation_stop = if matches!(
+                &request,
+                Request::GridReview(..) | Request::GridApply(_) | Request::Export { .. }
+            ) {
                 let (stop, stopped) = watch::channel(false);
                 tracker.stop_apply = Some(stop);
                 Some(stopped)
@@ -236,8 +240,21 @@ impl Worker {
             // (and a cancel, through the tracker) stops it instead: the
             // running statement gets `KILL QUERY` and no further one runs,
             // and retirement takes effect once it reports.
-            let outcome = if let Some(stopped) = grid_stop {
-                self.grid(request, stopped, &mut retired).await
+            let outcome = if let Some(stopped) = operation_stop {
+                if let Request::Export {
+                    database,
+                    table,
+                    sink,
+                } = request
+                {
+                    tokio::select! {
+                        biased;
+                        _ = retired.wait_for(|retired| *retired) => Err(Failure::Fatal("MySQL session retired during export".into())),
+                        result = self.export(&database, &table, sink, stopped, &reply) => result,
+                    }
+                } else {
+                    self.grid(request, stopped, &mut retired).await
+                }
             } else if let Request::SchemaApply(edit) = request {
                 let (stop, stopped) = watch::channel(false);
                 self.tracker.lock().await.stop_apply = Some(stop.clone());
@@ -331,7 +348,10 @@ impl Worker {
                     ))),
                 }
             }
-            Request::SchemaApply(_) | Request::GridApply(_) | Request::GridReview(..) => {
+            Request::SchemaApply(_)
+            | Request::GridApply(_)
+            | Request::GridReview(..)
+            | Request::Export { .. } => {
                 unreachable!("handled by the run loop")
             }
             request => self.bounded_metadata(request).await,
@@ -443,6 +463,7 @@ impl Worker {
                 .map_err(|error| Failure::Request(MySqlSessionError::Database(error)))
             }
             Request::Query { .. }
+            | Request::Export { .. }
             | Request::Structure { .. }
             | Request::SchemaApply(_)
             | Request::GridApply(_)
@@ -1191,7 +1212,7 @@ pub(super) async fn cancel(
             Target::Running => tracker.stop_apply.clone(),
         }
     };
-    // Schema and grid executors own the cancellation of multi-step work.
+    // Schema, grid and export executors own cancellation of multi-step work.
     if let Some(stop) = stop_apply {
         stop.send_replace(true);
         return Ok(MySqlCancel::Interrupted);

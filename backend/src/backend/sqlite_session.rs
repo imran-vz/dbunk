@@ -48,6 +48,7 @@ use crate::safety::policy::{
 use crate::schema_edit::{SchemaBaseline, SchemaDraft, SchemaEditPreview, SessionApply};
 use crate::{quote_double, StoredConnection};
 
+mod export;
 mod grid;
 mod ordering;
 
@@ -237,6 +238,12 @@ pub(crate) struct SqliteSessionConfig {
 
 enum Work {
     Objects(oneshot::Sender<Result<SqliteObjects, SqliteSessionError>>),
+    Export {
+        namespace: String,
+        table: String,
+        sink: super::table_stream::Sink,
+        reply: oneshot::Sender<Result<(), SqliteSessionError>>,
+    },
     Execute {
         sql: String,
         confirmed: bool,
@@ -287,6 +294,7 @@ impl Work {
     fn refuse(self, error: SqliteSessionError) {
         match self {
             Work::Objects(reply) => drop(reply.send(Err(error))),
+            Work::Export { reply, .. } => drop(reply.send(Err(error))),
             Work::Execute { reply, .. } => drop(reply.send(Err(error))),
             Work::Browse { reply, .. } => drop(reply.send(Err(error))),
             Work::Structure { reply, .. } => drop(reply.send(Err(error))),
@@ -501,6 +509,9 @@ impl SqliteSession {
             .filename(&config.path)
             .create_if_missing(false)
             .read_only(config.read_only)
+            // SQLx buffers entire rows between its SQLite thread and this
+            // worker. Do not prefetch 50 large blobs behind a slow export.
+            .row_buffer_size(2)
             .foreign_keys(settings.foreign_keys.unwrap_or(false))
             .statement_cache_capacity(32);
         let mut connection = tokio::time::timeout(
@@ -604,6 +615,31 @@ impl SqliteSession {
 
     pub async fn objects(&self, ticket: u64) -> Result<SqliteObjects, SqliteSessionError> {
         self.request(ticket, Work::Objects).await
+    }
+
+    /// Stream the entire visible relation without changing the reviewed page.
+    pub async fn export_table(
+        &self,
+        ticket: u64,
+        namespace: String,
+        table: String,
+        sink: super::table_stream::Sink,
+    ) -> Result<(), SqliteSessionError> {
+        if [&namespace, &table]
+            .iter()
+            .any(|s| s.is_empty() || s.contains('\0') || s.len() > SQLITE_MAX_SQL_BYTES / 4)
+        {
+            return Err(SqliteSessionError::Failed(
+                "Invalid SQLite export identifier".into(),
+            ));
+        }
+        self.request(ticket, |reply| Work::Export {
+            namespace,
+            table,
+            sink,
+            reply,
+        })
+        .await
     }
 
     /// A review belongs to the last table page browsed on this worker.
@@ -810,6 +846,24 @@ async fn run_worker(
                 let result = outcome(&shared, &cancel, read_objects(&mut connection).await);
                 let _ = reply.send(result);
             }
+            Work::Export {
+                namespace,
+                table,
+                sink,
+                reply,
+            } => {
+                let result = export::run(
+                    &mut connection,
+                    &namespace,
+                    &table,
+                    sink,
+                    &shared,
+                    &cancel,
+                    &reply,
+                )
+                .await;
+                let _ = reply.send(outcome(&shared, &cancel, result));
+            }
             Work::Execute {
                 sql,
                 confirmed,
@@ -999,16 +1053,21 @@ fn cut(text: &str, limit: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-fn blob_preview(bytes: &[u8]) -> (String, bool) {
+fn blob_literal(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let shown = &bytes[..bytes.len().min(SQLITE_BLOB_PREVIEW_BYTES)];
-    let mut text = String::with_capacity(shown.len() * 2 + 24);
+    let mut text = String::with_capacity(bytes.len() * 2 + 3);
     text.push_str("x'");
-    for byte in shown {
+    for byte in bytes {
         text.push(HEX[(byte >> 4) as usize] as char);
         text.push(HEX[(byte & 0x0f) as usize] as char);
     }
     text.push('\'');
+    text
+}
+
+fn blob_preview(bytes: &[u8]) -> (String, bool) {
+    let shown = &bytes[..bytes.len().min(SQLITE_BLOB_PREVIEW_BYTES)];
+    let mut text = blob_literal(shown);
     let truncated = shown.len() < bytes.len();
     if truncated {
         text.push_str(&format!(" … {} bytes", bytes.len()));

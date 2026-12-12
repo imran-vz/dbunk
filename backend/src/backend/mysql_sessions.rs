@@ -250,6 +250,11 @@ enum Request {
         limit: u32,
         sort: Option<(String, bool)>,
     },
+    Export {
+        database: String,
+        table: String,
+        sink: super::table_stream::Sink,
+    },
     Structure {
         database: String,
         table: String,
@@ -281,6 +286,7 @@ enum Reply {
     Databases(Vec<String>, bool),
     Objects(MySqlObjects),
     Result(MySqlResult),
+    Exported,
     Structure(MySqlStructure),
     Definition(String),
     SchemaBaseline(Box<SchemaBaseline>),
@@ -301,8 +307,8 @@ struct Tracker {
     /// Queued ids; `true` once cancelled.
     queued: HashMap<u64, bool>,
     running: Option<u64>,
-    /// Schema apply uses a dedicated connection. Grid transactions need
-    /// cancellation across the whole sequence, even between statements.
+    /// Schema, grid and export requests also need cancellation between
+    /// commands or while waiting for a file writer.
     stop_apply: Option<watch::Sender<bool>>,
 }
 
@@ -446,7 +452,7 @@ impl MySqlSession {
         let _ = tokio::time::timeout(Duration::from_secs(5), self.closed()).await;
     }
 
-    /// A fresh id for a query or browse request, so it can be cancelled.
+    /// A fresh id for a query, browse or export request, so it can be cancelled.
     pub fn request_id(&self) -> MySqlRequestId {
         MySqlRequestId(self.0.next_id.fetch_add(1, Ordering::Relaxed) + 1)
     }
@@ -577,6 +583,38 @@ impl MySqlSession {
         {
             Reply::Result(result) => Ok(result),
             _ => unreachable!("browse reply"),
+        }
+    }
+
+    /// A complete text-protocol read, independent of cached grid pages.
+    pub async fn export_table(
+        &self,
+        ticket: MySqlRequestId,
+        namespace: String,
+        table: String,
+        sink: super::table_stream::Sink,
+    ) -> Result<(), MySqlSessionError> {
+        if [&namespace, &table]
+            .iter()
+            .any(|s| s.is_empty() || s.contains('\0') || s.len() > 1024)
+        {
+            return Err(MySqlSessionError::Database(
+                "Invalid MySQL export identifier".into(),
+            ));
+        }
+        match self
+            .request(
+                ticket.0,
+                Request::Export {
+                    database: namespace,
+                    table,
+                    sink,
+                },
+            )
+            .await?
+        {
+            Reply::Exported => Ok(()),
+            _ => unreachable!("export reply"),
         }
     }
 

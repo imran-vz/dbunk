@@ -42,7 +42,7 @@ fn fingerprint(row: &Cells) -> [u8; 32] {
     digest.finalize().into()
 }
 
-async fn version(db: &mut SqliteConnection, namespace: &str) -> Result<i64, String> {
+pub(super) async fn version(db: &mut SqliteConnection, namespace: &str) -> Result<i64, String> {
     sqlx::query_scalar(&format!(
         "PRAGMA {}.schema_version",
         quote_double(namespace)

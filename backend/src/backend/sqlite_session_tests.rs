@@ -1282,3 +1282,142 @@ async fn stale_sort_names_cannot_turn_into_quoted_constants_after_external_ddl()
     assert_eq!(fresh.set.columns, ["id", "label"]);
     assert_eq!(fresh.set.rows[0][1].as_deref(), Some("Bo"));
 }
+
+#[tokio::test]
+async fn table_stream_ignores_grid_limits_and_preserves_an_existing_review() {
+    use crate::backend::table_stream::channel;
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            r#"CREATE TABLE keep(id INTEGER PRIMARY KEY, v TEXT);
+        INSERT INTO keep VALUES (1,'before');
+        CREATE TABLE "whole""table"(id INTEGER PRIMARY KEY, v TEXT, b BLOB);
+        WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM seq WHERE id < 2050)
+        INSERT INTO "whole""table" SELECT id,
+        CASE id WHEN 1 THEN replace(hex(zeroblob(40000)), '0','é') WHEN 2 THEN '' ELSE NULL END,
+        CASE id WHEN 1 THEN zeroblob(300) WHEN 2 THEN x'' ELSE NULL END FROM seq;
+        CREATE TABLE empty_table(id INTEGER, v TEXT)"#,
+        )
+        .await,
+    );
+    let change = grid_change(
+        &session,
+        "keep",
+        Action::Update {
+            values: vec![(1, Some("after".into()))],
+        },
+    )
+    .await;
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    let (sink, mut input) = channel(Default::default());
+    let (sent, count) = tokio::join!(
+        session.export_table(session.ticket(), "main".into(), "whole\"table".into(), sink),
+        async {
+            let mut count = 0;
+            while let Some(batch) = input.recv().await {
+                assert_eq!(batch.columns, ["id", "v", "b"]);
+                for cells in batch.rows {
+                    count += 1;
+                    match cells[0].as_deref() {
+                        Some("1") => {
+                            assert_eq!(cells[1].as_ref().unwrap(), &"é".repeat(80_000));
+                            assert_eq!(
+                                cells[2].as_ref().unwrap(),
+                                &format!("x'{}'", "00".repeat(300))
+                            );
+                        }
+                        Some("2") => {
+                            assert_eq!(cells[1].as_deref(), Some(""));
+                            assert_eq!(cells[2].as_deref(), Some("x''"));
+                        }
+                        _ => {
+                            assert!(cells[1].is_none() && cells[2].is_none());
+                        }
+                    }
+                }
+            }
+            count
+        }
+    );
+    sent.unwrap();
+    assert_eq!(count, 2050);
+    let (sink, mut input) = channel(Default::default());
+    session
+        .export_table(session.ticket(), "main".into(), "empty_table".into(), sink)
+        .await
+        .unwrap();
+    let header = input.recv().await.unwrap();
+    assert_eq!(header.columns, ["id", "v"]);
+    assert!(header.rows.is_empty());
+    assert!(input.recv().await.is_none());
+    assert_eq!(
+        session
+            .apply_rows(session.ticket(), review)
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+}
+
+#[tokio::test]
+async fn table_stream_cancels_while_backpressured_without_poisoning_the_worker() {
+    use crate::backend::{result_files::Cancellation, table_stream::channel};
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            "CREATE VIEW long_result AS WITH RECURSIVE seq(id) AS (VALUES(1)
+        UNION ALL SELECT id+1 FROM seq WHERE id < 1000000) SELECT id FROM seq",
+        )
+        .await,
+    );
+    for by_ticket in [true, false] {
+        let ticket = session.ticket();
+        let cancel = Cancellation::default();
+        let (sink, mut input) = channel(cancel.clone());
+        let work = session.export_table(ticket, "main".into(), "long_result".into(), sink);
+        let stop = async {
+            assert!(!input.recv().await.unwrap().rows.is_empty());
+            // Keep the receiver alive but stop accepting batches.
+            while input.capacity() > 0 && !input.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            if by_ticket {
+                session.cancel(ticket);
+            } else {
+                cancel.cancel();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(work, stop) })
+            .await
+            .unwrap();
+        assert_eq!(result, Err(SqliteSessionError::Cancelled));
+        let (sets, _) = completed(run(&session, "SELECT 42").await);
+        assert_eq!(sets[0].rows[0][0].as_deref(), Some("42"));
+    }
+}
+
+#[tokio::test]
+async fn table_stream_refuses_invalid_utf8_and_oversize_binary_without_silent_clipping() {
+    use crate::backend::table_stream::channel;
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            "CREATE VIEW invalid_text AS SELECT CAST(x'80' AS TEXT) AS data;
+        CREATE VIEW oversized AS SELECT zeroblob(8388608) AS data",
+        )
+        .await,
+    );
+    for (table, expected) in [("invalid_text", "UTF-8"), ("oversized", "16 MiB")] {
+        let (sink, mut input) = channel(Default::default());
+        let error = session
+            .export_table(session.ticket(), "main".into(), table.into(), sink)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(input.recv().await.is_none());
+    }
+}

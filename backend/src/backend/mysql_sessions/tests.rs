@@ -837,6 +837,27 @@ async fn live_session_tree_documents_cancel_and_failures() {
     assert!(!second.has_more);
 
     let epoch = session.data_epoch();
+    let (sink, mut input) = crate::backend::table_stream::channel(Default::default());
+    session
+        .export_table(
+            session.request_id(),
+            "dbunk_live".into(),
+            "orders".into(),
+            sink,
+        )
+        .await
+        .unwrap();
+    let mut batch = input.recv().await.unwrap();
+    assert!(input.recv().await.is_none());
+    assert_eq!(batch.columns, result.columns);
+    batch.rows.sort_by(|a, b| a[0].cmp(&b[0]));
+    assert_eq!(batch.rows.len(), 2);
+    // Even printable VARBINARY must stay bytes. VARCHAR, BIT, DECIMAL
+    // and SQL NULL retain the values from the text protocol.
+    assert_eq!(batch.rows[0][4].as_deref(), Some("0x6162"));
+    assert_eq!(batch.rows[0][3].as_deref(), Some("first"));
+    assert_eq!(batch.rows[1], result.rows[1]);
+    assert_eq!(session.data_epoch(), epoch);
     for (offset, expected) in [(0, "2"), (1, "1")] {
         let sorted = session
             .browse_sorted(
