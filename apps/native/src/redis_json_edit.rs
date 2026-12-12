@@ -47,13 +47,13 @@ pub(super) fn module_action(kind: RedisModuleEdit) -> &'static str {
         RedisModuleEdit::CountMin => "Increment count",
         RedisModuleEdit::TopK => "Increment ranked item",
         RedisModuleEdit::TDigest => "Add observation",
-        RedisModuleEdit::TimeSeries => "Append sample",
+        RedisModuleEdit::TimeSeries => "Add sample",
     }
 }
 
 enum ModuleInput {
     Item { value: String, amount: Option<u32> },
-    Append { value: String, timestamp: i64 },
+    InsertSample { value: String, timestamp: i64 },
 }
 
 impl Draft {
@@ -72,7 +72,7 @@ impl Draft {
             .map(|(_, f)| f.read(cx).value(cx))
             .transpose()?;
         match kind {
-            RedisModuleEdit::CountMin => {
+            RedisModuleEdit::CountMin | RedisModuleEdit::TopK => {
                 let amount = extra
                     .and_then(|v| v.parse().ok())
                     .ok_or("Enter a positive increment")?;
@@ -85,7 +85,7 @@ impl Draft {
                 let timestamp = extra
                     .and_then(|v| v.parse().ok())
                     .ok_or("Enter a timestamp in milliseconds")?;
-                Ok(ModuleInput::Append { value, timestamp })
+                Ok(ModuleInput::InsertSample { value, timestamp })
             }
             _ => Ok(ModuleInput::Item {
                 value,
@@ -120,7 +120,7 @@ impl RedisWorkspace {
         };
         let input = cx.new(|cx| Field::new(label, limit, false, String::new(), window, cx));
         let extra = match kind {
-            RedisModuleEdit::CountMin => Some(("Increment", "1", 7)),
+            RedisModuleEdit::CountMin | RedisModuleEdit::TopK => Some(("Increment", "1", 7)),
             RedisModuleEdit::TimeSeries => Some(("Timestamp (ms)", "", 16)),
             _ => None,
         }
@@ -273,8 +273,10 @@ impl RedisWorkspace {
                 cx,
                 move |session| async move {
                     match input {
-                        ModuleInput::Append { value, timestamp } => {
-                            session.review_append(&inspection, timestamp, value).await
+                        ModuleInput::InsertSample { value, timestamp } => {
+                            session
+                                .review_insert_sample(&inspection, timestamp, value)
+                                .await
                         }
                         ModuleInput::Item { value, amount } => {
                             session.review_module(&inspection, value, amount).await

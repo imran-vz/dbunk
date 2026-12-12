@@ -942,6 +942,18 @@ async fn main() -> Result<(), String> {
                     assert_eq!(rows.rows[0][1].as_deref(), Some("hello"));
                     assert_eq!(rows.rows[0][2].as_deref(), Some("123"));
                 }
+                let ClickHouseQueryOutcome::Rows(block) = session.query(
+                    r#"SELECT CAST([['a','b'],['c']], 'Dynamic(max_types=0)'), CAST(map('x', [1,2]), 'Dynamic(max_types=0)'), CAST(toDateTime64('2025-02-03 01:02:03.123456', 6, 'UTC'), 'Dynamic(max_types=0)'), CAST('{"items":[{"k":1},{"k":2}]}','JSON(max_dynamic_paths=0)')"#,
+                    true, &id()
+                ).await.map_err(|e|format!("Native dynamic overflow: {}",e.message))? else { return Err("Expected shared Dynamic results".into()); };
+                let row = &block.rows[0];
+                let json = |n: usize| {
+                    serde_json::from_str::<serde_json::Value>(row[n].as_deref().unwrap()).unwrap()
+                };
+                assert_eq!(json(0), serde_json::json!([["a", "b"], ["c"]]));
+                assert_eq!(json(1), serde_json::json!({"x":[1,2]}));
+                assert_eq!(row[2].as_deref(), Some("2025-02-03T01:02:03.123456+00:00"));
+                assert_eq!(json(3), serde_json::json!({"items":[{"k":1},{"k":2}]}));
                 for sql in [
                     "CREATE TEMPORARY TABLE precise (id UInt64, price Decimal(38,9), tags Array(String), item Tuple(Int32,String), matrix Array(Array(Int32)))",
                     r"INSERT INTO precise (id,price,tags,item,matrix) VALUES (1,1234567890123456789012345678.123456789,['it''s','a\nb'],(-7,'x\\y'),[[1,2],[3]]),(2,-0.010000001,[],(8,'ok'),[[],[4]])",
@@ -1815,7 +1827,7 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         ("seen", "bob", None),
         ("cuckoo", "bob", None),
         ("hits", "alice", Some(3)),
-        ("leaders", "alice", None),
+        ("leaders", "alice", Some(3)),
         ("latencies", "4.25", None),
     ] {
         let current = session
@@ -1848,7 +1860,7 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
     );
     assert_eq!(
         command(session, &["TOPK.COUNT", "leaders", "alice"]).await?,
-        RedisValue::Array(vec![RedisValue::Int(2)])
+        RedisValue::Array(vec![RedisValue::Int(4)])
     );
     assert_eq!(
         command(session, &["TDIGEST.MIN", "latencies"]).await?,
@@ -1886,6 +1898,69 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     assert_eq!(series.sample(0), Some((12, "9.125")));
     assert_eq!(command(session, &["PEXPIRETIME", "metrics"]).await?, ttl);
+    for args in [
+        &[
+            "TS.CREATE",
+            "bounded",
+            "RETENTION",
+            "100",
+            "DUPLICATE_POLICY",
+            "LAST",
+            "IGNORE",
+            "5",
+            "0.25",
+        ][..],
+        &["TS.ADD", "bounded", "10", "1"],
+    ] {
+        let reply = command(session, args).await?;
+        assert!(!matches!(reply, RedisValue::Error(_)), "{reply:?}");
+    }
+    let current = session
+        .inspect(0, "bounded".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    for (at, value) in [(13, "1.1"), (111, "2")] {
+        assert!(session
+            .review_append(&current, at, value.into())
+            .await
+            .is_err());
+    }
+    let append = session
+        .review_append(&current, 13, "2".into())
+        .await
+        .map_err(|e| format!("Retention check: {e}"))?;
+    session
+        .apply_module(append)
+        .await
+        .map_err(|e| e.to_string())?;
+    let current = session
+        .inspect(0, "bounded".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let insert = session
+        .review_insert_sample(&current, 11, "1.75".into())
+        .await
+        .map_err(|e| format!("Backfill: {e}"))?;
+    let stale = session
+        .review_insert_sample(&current, 11, "1.85".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    session
+        .apply_module(insert)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(session.apply_module(stale).await.is_err());
+    let current = session
+        .inspect(0, "bounded".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(current.sample(0), Some((13, "2")));
+    assert_eq!(current.sample(1), Some((11, "1.75")));
+    assert_eq!(current.sample(2), Some((10, "1")));
+    assert!(session
+        .review_insert_sample(&current, 11, "9".into())
+        .await
+        .is_err());
     Ok(())
 }
 
