@@ -127,7 +127,7 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         "join_use_nulls" | "join_any_take_last_row" | "any_join_distinct_right_table_keys"
         | "joined_block_split_single_row" | "parallel_non_joined_rows_processing" => boolean,
 
-        // Native JSON requires the string representation on supported servers.
+        // Optional compatibility mode for JSON paths with exotic shared values.
         "output_format_native_write_json_as_string" => boolean,
         "format_csv_delimiter" => matches!(value, "," | ";" | "|" | ":" | "^" | "~"),
         "format_csv_allow_double_quotes" | "format_csv_allow_single_quotes"

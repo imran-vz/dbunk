@@ -328,6 +328,7 @@ pub(super) async fn query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod dynamic;
 
     fn config() -> ClickHouseStoredConnection {
         serde_json::from_value(serde_json::json!({
@@ -608,7 +609,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_json_reads_only_the_explicit_string_encoding_and_keeps_exact_numbers() {
+    async fn native_json_string_encoding_keeps_exact_numbers() {
         let mut reply = vec![1, 0, 0, 2, 1];
         field(&mut reply, "document", "JSON");
         reply.extend(1u64.to_le_bytes());
@@ -625,7 +626,7 @@ mod tests {
             rows.rows[0],
             [Some(document.into()), Some(r#"[{"a":2},{"a":4}]"#.into())]
         );
-        for unsupported in [0u64, 2, 3, 4] {
+        for unsupported in [4u64, u64::MAX] {
             let mut reply = vec![1, 0, 0, 1, 1];
             field(&mut reply, "document", "JSON");
             reply.extend(unsupported.to_le_bytes());

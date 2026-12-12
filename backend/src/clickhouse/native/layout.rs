@@ -10,19 +10,33 @@ use std::collections::HashSet;
 const GEOMETRY: &str =
     "Variant(LineString, MultiLineString, MultiPolygon, Point, Polygon, Ring, MultiPoint)";
 
+pub(super) enum Encoding {
+    Basic,
+    Compact,
+    Flattened,
+}
+
 pub(super) enum Layout {
     Scalar(Type),
     Date32,
     Bool,
     Time(Option<usize>),
     Nothing,
-    Json,
+    Json(Vec<String>),
+    JsonText,
+    Object {
+        fields: Vec<(String, Self)>,
+        typed: usize,
+        shared: bool,
+    },
+    Dynamic,
+    Shared,
     Nullable(Box<Self>),
     LowCardinality(Box<Self>),
     Array(Box<Self>),
     Map(Box<Self>, Box<Self>),
     Tuple(Vec<(Option<String>, Self)>),
-    Variant(Vec<Self>),
+    Variant(Vec<Self>, Encoding),
 }
 
 fn is_interval(name: &str) -> bool {
@@ -88,7 +102,7 @@ fn arguments(raw: &str) -> Result<Vec<&str>, Error> {
     Ok(result)
 }
 
-fn field(raw: &str) -> Result<(Option<String>, &str), Error> {
+pub(super) fn field(raw: &str) -> Result<(Option<String>, &str), Error> {
     if let Some(delim @ ('"' | '\x60')) = raw.chars().next() {
         let mut name = String::new();
         let mut chars = raw[1..].char_indices().peekable();
@@ -178,9 +192,23 @@ impl Layout {
                 Self::Time(Some(scale))
             }
             ("Nothing", None) => Self::Nothing,
-            // The actual encoding is announced in the state prefix. Only
-            // the server's version-1 JSON text representation is accepted.
-            ("JSON", _) => Self::Json,
+            // The per-block prefix determines the physical representation.
+            // Defer typed paths since string encoding needs no nested decoder.
+            ("JSON", args) => Self::Json(
+                args.unwrap_or_default()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+            ("Dynamic", None) => Self::Dynamic,
+            ("Dynamic", Some([arg]))
+                if arg
+                    .strip_prefix("max_types=")
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .is_some_and(|n| n <= 254) =>
+            {
+                Self::Dynamic
+            }
             (name, None) if is_interval(name) => Self::Scalar(Type::Int64),
             ("Point", None) => child("Tuple(Float64, Float64)")?,
             ("Ring" | "LineString" | "MultiPoint", None) => Self::Array(boxed("Point")?),
@@ -227,7 +255,7 @@ impl Layout {
                     }
                     layouts.push(variant);
                 }
-                Self::Variant(layouts)
+                Self::Variant(layouts, Encoding::Basic)
             }
             // A type with no explicit zone uses the timezone announced in
             // Hello (or the per-query session_timezone setting).
@@ -283,31 +311,6 @@ impl Layout {
                 | Type::Ipv6,
             ) => true,
             _ => false,
-        }
-    }
-
-    pub(super) fn prefixes(&self, expected: &mut Vec<u64>) {
-        match self {
-            Self::LowCardinality(_) | Self::Json => expected.push(1),
-            Self::Nullable(inner) | Self::Array(inner) => inner.prefixes(expected),
-            Self::Map(key, value) => {
-                key.prefixes(expected);
-                value.prefixes(expected);
-            }
-            Self::Tuple(fields) => {
-                for (_, field) in fields {
-                    field.prefixes(expected);
-                }
-            }
-            Self::Variant(types) => {
-                // Only BASIC discriminators. Never interpret compact granules
-                // as raw discriminators and lose packet boundaries.
-                expected.push(0);
-                for ty in types {
-                    ty.prefixes(expected);
-                }
-            }
-            _ => {}
         }
     }
 }

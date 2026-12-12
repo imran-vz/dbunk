@@ -1,7 +1,14 @@
 //! Use the server's declared native column layout. Decode the wire values under an
 //! explicit budget: readers which allocate directly from nested offsets or
 //! expand an entire low-cardinality dictionary can exceed the response cap.
-use super::{bytes, layout::Layout, protocol, text, var, Error, Limits, Reader};
+mod object;
+mod prefix;
+mod shared;
+use super::{
+    bytes,
+    layout::{Encoding, Layout},
+    protocol, text, var, Error, Limits, Reader,
+};
 use crate::clickhouse::bounded::{ClickHouseColumn, ClickHouseRows, ClickHouseTruncation};
 use futures_util::future::BoxFuture;
 use klickhouse::Type;
@@ -18,8 +25,28 @@ fn charge(remaining: &mut usize, size: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn render_string(value: Vec<u8>) -> String {
-    String::from_utf8(value).unwrap_or_else(|err| crate::bytes_to_hex(err.as_bytes()))
+fn render_string(value: Vec<u8>, strict: bool) -> Result<String, Error> {
+    match String::from_utf8(value) {
+        Ok(s) => Ok(s),
+        Err(_) if strict => Err(protocol("Invalid UTF-8 in ClickHouse JSON or shared value")),
+        Err(error) => Ok(crate::bytes_to_hex(error.as_bytes())),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Cell,
+    Nested,
+    Document,
+}
+impl Style {
+    fn nested(self) -> Self {
+        if self == Self::Document {
+            self
+        } else {
+            Self::Nested
+        }
+    }
 }
 
 fn decimal(mut digits: String, scale: usize) -> Result<String, Error> {
@@ -62,7 +89,7 @@ fn timestamp(raw: i64, scale: usize, zone: &klickhouse::Tz) -> Result<String, Er
     Ok(text)
 }
 
-async fn scalar(input: &mut Reader<'_>, ty: &Type) -> Result<String, Error> {
+async fn scalar(input: &mut Reader<'_>, ty: &Type, strict: bool) -> Result<String, Error> {
     Ok(match ty {
         Type::Int8 => input.read_i8().await?.to_string(),
         Type::Int16 => input.read_i16_le().await?.to_string(),
@@ -81,9 +108,9 @@ async fn scalar(input: &mut Reader<'_>, ty: &Type) -> Result<String, Error> {
         Type::BFloat16 => f32::from_bits(u32::from(input.read_u16_le().await?) << 16).to_string(),
         Type::String => {
             let size = var(input).await?;
-            render_string(bytes(input, size).await?)
+            render_string(bytes(input, size).await?, strict)?
         }
-        Type::FixedString(size) => render_string(bytes(input, *size as u64).await?),
+        Type::FixedString(size) => render_string(bytes(input, *size as u64).await?, strict)?,
         Type::Decimal32(scale) => decimal(input.read_i32_le().await?.to_string(), *scale)?,
         Type::Decimal64(scale) => decimal(input.read_i64_le().await?.to_string(), *scale)?,
         Type::Decimal128(scale) => decimal(input.read_i128_le().await?.to_string(), *scale)?,
@@ -148,14 +175,19 @@ fn clock(raw: i64, scale: usize) -> String {
     out
 }
 
-async fn leaf(input: &mut Reader<'_>, ty: &Layout) -> Result<String, Error> {
+async fn leaf(input: &mut Reader<'_>, ty: &Layout, strict: bool) -> Result<String, Error> {
     Ok(match ty {
-        Layout::Scalar(ty) => scalar(input, ty).await?,
-        Layout::Json => {
+        Layout::Scalar(ty) => scalar(input, ty, strict).await?,
+        Layout::JsonText => {
             let len = var(input).await?;
             // Keep the original numeric spelling, duplicate keys and order.
-            String::from_utf8(bytes(input, len).await?)
-                .map_err(|_| protocol("Invalid UTF-8 in ClickHouse JSON"))?
+            let document = render_string(bytes(input, len).await?, true)?;
+            if !document.trim_start().starts_with('{')
+                || serde_json::from_str::<&serde_json::value::RawValue>(&document).is_err()
+            {
+                return Err(protocol("Invalid ClickHouse JSON object"));
+            }
+            document
         }
         Layout::Bool => match input.read_u8().await? {
             0 => "false".into(),
@@ -176,7 +208,7 @@ fn column<'a>(
     ty: &'a Layout,
     count: usize,
     remaining: &'a mut usize,
-    nested: bool,
+    style: Style,
 ) -> BoxFuture<'a, Result<Cells, Error>> {
     Box::pin(async move {
         if count == 0 {
@@ -185,7 +217,10 @@ fn column<'a>(
         if let Layout::Nullable(inner) = ty {
             charge(remaining, count)?;
             let nulls = bytes(input, count as u64).await?;
-            let mut cells = column(input, inner, count, remaining, nested).await?;
+            if nulls.iter().any(|&flag| flag > 1) {
+                return Err(protocol("Invalid ClickHouse NULL marker"));
+            }
+            let mut cells = column(input, inner, count, remaining, style).await?;
             for (value, flag) in cells.iter_mut().zip(nulls) {
                 if flag != 0 {
                     *value = None;
@@ -215,8 +250,7 @@ fn column<'a>(
                     }
                     let keys = usize::try_from(input.read_u64_le().await?)
                         .map_err(|_| protocol("Oversized ClickHouse dictionary"))?;
-                    let dictionary =
-                        column(input, dictionary_type, keys, remaining, nested).await?;
+                    let dictionary = column(input, dictionary_type, keys, remaining, style).await?;
                     let indices = input.read_u64_le().await?;
                     if indices == 0 || indices > (count - values.len()) as u64 {
                         return Err(protocol("Invalid ClickHouse dictionary size"));
@@ -258,11 +292,11 @@ fn column<'a>(
                     offsets.push(total..end);
                     total = end;
                 }
-                let items = column(input, inner, total, remaining, true).await?;
+                let items = column(input, inner, total, remaining, style.nested()).await?;
                 let mapped = if let Layout::Map(_, value) = ty {
                     Some((
                         value.quoted(),
-                        column(input, value, total, remaining, true).await?,
+                        column(input, value, total, remaining, style.nested()).await?,
                     ))
                 } else {
                     None
@@ -297,7 +331,14 @@ fn column<'a>(
                 }
                 let named = fields.first().is_some_and(|(name, _)| name.is_some());
                 charge(remaining, count.saturating_mul(2 + fields.len()))?;
-                values.resize_with(count, || Some(if named { "{" } else { "(" }.to_owned()));
+                let (open, close) = if named {
+                    ("{", '}')
+                } else if style == Style::Document {
+                    ("[", ']')
+                } else {
+                    ("(", ')')
+                };
+                values.resize_with(count, || Some(open.to_owned()));
                 for (index, (name, field)) in fields.iter().enumerate() {
                     let key = name
                         .as_deref()
@@ -309,7 +350,7 @@ fn column<'a>(
                     if let Some(key) = &key {
                         charge(remaining, (key.len() + 1).saturating_mul(count))?;
                     }
-                    let cells = column(input, field, count, remaining, true).await?;
+                    let cells = column(input, field, count, remaining, style.nested()).await?;
                     for (out, value) in values.iter_mut().flatten().zip(cells) {
                         if index > 0 {
                             out.push(',');
@@ -322,12 +363,35 @@ fn column<'a>(
                     }
                 }
                 for tuple in values.iter_mut().flatten() {
-                    tuple.push(if named { '}' } else { ')' });
+                    tuple.push(close);
                 }
             }
-            Layout::Variant(types) => {
+            Layout::Object {
+                fields,
+                typed,
+                shared,
+            } => {
+                object::decode(
+                    input,
+                    fields,
+                    *typed,
+                    *shared,
+                    count,
+                    remaining,
+                    &mut values,
+                )
+                .await?;
+            }
+            Layout::Shared => {
+                for _ in 0..count {
+                    values.push(Some(
+                        shared::value(input, remaining, style != Style::Cell).await?,
+                    ));
+                }
+            }
+            Layout::Variant(types, encoding) => {
                 charge(remaining, count)?;
-                let tags = bytes(input, count as u64).await?;
+                let tags = prefix::tags(input, encoding, types.len(), count).await?;
                 let mut sizes = vec![0usize; types.len()];
                 for &tag in &tags {
                     if tag != 255 {
@@ -339,7 +403,7 @@ fn column<'a>(
                 // Each alternative is one dense, independently typed stream.
                 let mut streams = Vec::with_capacity(types.len());
                 for (item, n) in types.iter().zip(sizes) {
-                    streams.push(column(input, item, n, remaining, nested).await?.into_iter());
+                    streams.push(column(input, item, n, remaining, style).await?.into_iter());
                 }
                 for tag in tags {
                     if tag == 255 {
@@ -350,7 +414,7 @@ fn column<'a>(
                     let item = streams[index]
                         .next()
                         .ok_or_else(|| protocol("Incomplete ClickHouse variant data"))?;
-                    if nested && types[index].quoted() {
+                    if style != Style::Cell && types[index].quoted() {
                         let mut quoted = String::new();
                         append(&mut quoted, &item, true, remaining)?;
                         values.push(Some(quoted));
@@ -361,7 +425,7 @@ fn column<'a>(
             }
             _ => {
                 for _ in 0..count {
-                    let text = leaf(input, ty).await?;
+                    let text = leaf(input, ty, style == Style::Document).await?;
                     charge(remaining, text.len())?;
                     values.push(Some(text));
                 }
@@ -441,7 +505,7 @@ pub(super) async fn read(
     for index in 0..width {
         let name = text(input).await?;
         let type_name = text(input).await?;
-        let ty = Layout::parse(&type_name, zone)?;
+        let mut ty = Layout::parse(&type_name, zone)?;
         let spec = ClickHouseColumn { name, type_name };
         if initial {
             charge(
@@ -455,18 +519,8 @@ pub(super) async fn read(
         if count == 0 {
             continue;
         }
-        let mut prefixes = Vec::new();
-        ty.prefixes(&mut prefixes);
-        for expected in prefixes {
-            if input.read_u64_le().await? != expected {
-                return Err(protocol(if matches!(ty, Layout::Json) {
-                    "ClickHouse TCP JSON requires output_format_native_write_json_as_string = 1. Use HTTP for other JSON encodings"
-                } else {
-                    "Unsupported ClickHouse serialization prefix"
-                }));
-            }
-        }
-        let cells = column(input, &ty, count, remaining, false).await?;
+        prefix::read(input, &mut ty, remaining, zone, 0).await?;
+        let cells = column(input, &ty, count, remaining, Style::Cell).await?;
         for (row, value) in rows.rows[start..].iter_mut().zip(cells) {
             row.push(value);
         }
