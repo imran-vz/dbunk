@@ -201,3 +201,87 @@ fn expanded_input_limit_applies_even_to_a_tiny_gzip_member() {
     input.expanded = MAX_FILE;
     assert_eq!(input.record().unwrap_err(), LARGE);
 }
+
+#[test]
+fn converts_large_gzip_to_typed_cql_without_using_grid_rows() {
+    use crate::backend::dataset::Dataset;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.gz");
+    let destination = dir.path().join("out.cql");
+    let grid = Dataset {
+        columns: vec!["id".into(), "name".into()],
+        types: vec!["bigint".into(), "text".into()],
+        truncated: true,
+        ..Default::default()
+    };
+    let mut bytes = String::from("id\tname\n1\t\\N\n2\t\"\\N\"\n");
+    for i in 3..=10001 {
+        bytes.push_str(&format!("{i}\tIt's ok\n"));
+    }
+    fs::write(&source, gzip(bytes.as_bytes())).unwrap();
+    let convert = || {
+        file_insert_script(
+            &source,
+            true,
+            &grid,
+            ScriptTarget {
+                engine: "Cassandra",
+                namespace: "ks",
+                table: "items",
+            },
+            &destination,
+            &Cancellation::default(),
+        )
+    };
+    assert_eq!(convert().unwrap(), 10001);
+    let sql = fs::read_to_string(&destination).unwrap();
+    assert_eq!(sql.lines().count(), 10001);
+    assert!(sql.contains("VALUES (1, NULL);"));
+    assert!(sql.contains("VALUES (2, '\\N');"));
+    assert!(sql.ends_with("VALUES (10001, 'It''s ok');\n"));
+    assert!(convert().is_err());
+    assert_eq!(fs::read_to_string(&destination).unwrap(), sql);
+}
+
+#[test]
+fn script_rejects_mismatched_headers_bad_late_values_and_cancellation_without_partial_output() {
+    use crate::backend::dataset::Dataset;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.csv");
+    let destination = dir.path().join("out.sql");
+    let grid = Dataset {
+        columns: vec!["id".into()],
+        types: vec!["integer".into()],
+        ..Default::default()
+    };
+    let token = Cancellation::default();
+    let convert = || {
+        file_insert_script(
+            &source,
+            false,
+            &grid,
+            ScriptTarget {
+                engine: "SQLite",
+                namespace: "",
+                table: "items",
+            },
+            &destination,
+            &token,
+        )
+    };
+    for input in [
+        "wrong\n1",
+        "id\n1\n2,3",
+        "id\n1\n3); DROP TABLE items;",
+        "id\n1\n\"2",
+        "id\n",
+    ] {
+        fs::write(&source, input).unwrap();
+        assert!(convert().is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    fs::write(&source, "id\n1").unwrap();
+    token.cancel();
+    assert!(convert().is_err());
+    assert!(!destination.exists());
+}

@@ -1,8 +1,10 @@
-//! Offline, bounded comparison of complete CSV/TSV files. Each side is
+//! Offline, bounded conversion and comparison of complete CSV/TSV files. Each side is
 //! externally sorted by exact key, then merged directly into a private new
 //! report. A malformed final record, duplicate key or cancellation publishes
 //! nothing. No database connection or async runtime is needed.
+mod script;
 mod sort;
+pub use script::{file_insert_script, ScriptTarget};
 
 use super::compare::positions;
 use crate::backend::result_files::{publish_temporary, Cancellation};
@@ -20,14 +22,14 @@ use std::{
 
 const CHUNK: usize = 64 * 1024;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
-const LARGE: &str = "Each comparison file must fit 8 GiB before and after decompression";
+const LARGE: &str = "Each input file must fit 8 GiB before and after decompression";
 const FILE: &str = "Choose a readable regular CSV or TSV file, without symlinks";
-const CHANGED: &str = "A comparison input changed while being read. Choose completed exports";
+const CHANGED: &str = "An input file changed while being read. Choose completed exports";
 const HEADER: &str =
     "Each file needs a header with unique, nonempty column names up to 1,024 bytes";
 const OUTPUT: &str =
     "Could not write the complete comparison report. Check permissions and free space";
-const CANCELLED: &str = "File comparison cancelled";
+const CANCELLED: &str = "File operation cancelled";
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct FileComparison {

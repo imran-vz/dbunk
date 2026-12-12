@@ -5,7 +5,7 @@ mod files;
 mod insert;
 
 pub use compare::{compare, Comparison};
-pub use files::{compare_files, FileComparison};
+pub use files::{compare_files, file_insert_script, FileComparison, ScriptTarget};
 pub use insert::insert_script;
 
 use std::collections::HashSet;

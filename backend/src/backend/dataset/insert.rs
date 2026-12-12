@@ -59,44 +59,88 @@ pub fn insert_script(
     if source.rows.is_empty() {
         return Err("Select a result with at least one row".into());
     }
-    let mut header = String::from("INSERT INTO ");
-    if !namespace.is_empty() {
-        header.push_str(&identifier(engine, namespace)?);
-        header.push('.');
-    }
-    header.push_str(&identifier(engine, table)?);
-    header.push_str(" (");
-    let mut kinds = Vec::new();
-    let mut names = HashSet::new();
-    for (i, name) in source.columns.iter().enumerate() {
-        if matches!(engine, Engine::SQLite | Engine::MySQL | Engine::SqlServer)
-            && !names.insert(name.to_lowercase())
-        {
-            return Err("Use distinct column names ignoring case for this destination".into());
-        }
-        if i > 0 {
-            header.push_str(", ");
-        }
-        header.push_str(&identifier(engine, name)?);
-        let ty = source.types.get(i).map_or("", String::as_str);
-        kinds.push(Kind::parse(ty).ok_or_else(|| {
-            format!(
-                "Unsupported type in column {}. Cast it to exact text first",
-                i + 1
-            )
-        })?);
-    }
-    // INSERT SELECT avoids the ClickHouse native VALUES data handshake.
-    let select = engine == Engine::ClickHouse;
-    header.push_str(if select { ") SELECT " } else { ") VALUES (" });
+    let plan = InsertPlan::new(source, engine, namespace, table)?;
     let mut output = Output::default();
     let mut seen = HashSet::new();
     for (i, row) in source.rows.iter().enumerate() {
         if !seen.insert(row) {
             return Err("The result contains duplicate rows. Review the source selection".into());
         }
-        output.write_all(header.as_bytes()).map_err(|_| TOO_LARGE)?;
-        for (j, (kind, cell)) in kinds.iter().zip(row).enumerate() {
+        plan.row(&mut output, i + 1, row)?;
+    }
+    output.finish()
+}
+
+pub(super) struct InsertPlan {
+    engine: Engine,
+    header: String,
+    kinds: Vec<Kind>,
+}
+
+impl InsertPlan {
+    pub(super) fn for_file(
+        layout: &Dataset,
+        destination: &str,
+        namespace: &str,
+        table: &str,
+    ) -> Result<Self, String> {
+        layout.validate()?;
+        Self::new(layout, engine(destination)?, namespace, table)
+    }
+    fn new(source: &Dataset, engine: Engine, namespace: &str, table: &str) -> Result<Self, String> {
+        let mut header = String::from("INSERT INTO ");
+        if !namespace.is_empty() {
+            header.push_str(&identifier(engine, namespace)?);
+            header.push('.');
+        }
+        header.push_str(&identifier(engine, table)?);
+        header.push_str(" (");
+        let mut kinds = Vec::new();
+        let mut names = HashSet::new();
+        for (i, name) in source.columns.iter().enumerate() {
+            if matches!(engine, Engine::SQLite | Engine::MySQL | Engine::SqlServer)
+                && !names.insert(name.to_lowercase())
+            {
+                return Err("Use distinct column names ignoring case for this destination".into());
+            }
+            if i > 0 {
+                header.push_str(", ");
+            }
+            header.push_str(&identifier(engine, name)?);
+            let ty = source.types.get(i).map_or("", String::as_str);
+            kinds.push(Kind::parse(ty).ok_or_else(|| {
+                format!(
+                    "Unsupported type in column {}. Cast it to exact text first",
+                    i + 1
+                )
+            })?);
+        }
+        // INSERT SELECT avoids the ClickHouse native VALUES data handshake.
+        let select = engine == Engine::ClickHouse;
+        header.push_str(if select { ") SELECT " } else { ") VALUES (" });
+        Ok(Self {
+            engine,
+            header,
+            kinds,
+        })
+    }
+    pub(super) fn row(
+        &self,
+        output: &mut Output,
+        number: usize,
+        row: &[Option<String>],
+    ) -> Result<(), String> {
+        let engine = self.engine;
+        let select = engine == Engine::ClickHouse;
+        if self.kinds.len() != row.len() {
+            return Err(format!(
+                "Row {number} has a different width than the header"
+            ));
+        }
+        output
+            .write_all(self.header.as_bytes())
+            .map_err(|_| TOO_LARGE)?;
+        for (j, (kind, cell)) in self.kinds.iter().zip(row).enumerate() {
             if j > 0 {
                 output.write_all(b", ").map_err(|_| TOO_LARGE)?;
             }
@@ -104,7 +148,7 @@ pub fn insert_script(
                 None => "NULL".into(),
                 Some(value) => kind
                     .literal(engine, value)
-                    .map_err(|why| format!("Row {}, column {}. {why}", i + 1, j + 1))?,
+                    .map_err(|why| format!("Row {}, column {}. {why}", number, j + 1))?,
             };
             output
                 .write_all(literal.as_bytes())
@@ -113,8 +157,8 @@ pub fn insert_script(
         output
             .write_all(if select { b";\n" } else { b");\n" })
             .map_err(|_| TOO_LARGE)?;
+        Ok(())
     }
-    output.finish()
 }
 
 enum Kind {
