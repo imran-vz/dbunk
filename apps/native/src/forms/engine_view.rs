@@ -7,6 +7,11 @@ impl Form {
         use render::{chip_row, choices, hint};
         let switches: &[(Toggle, &str)] = match self.engine {
             Engine::Sqlite => return None,
+            Engine::Postgres if self.toggles.pg_ticket => {
+                return Some(hint(
+                    "Kerberos requires Verify full and a direct connection.",
+                ));
+            }
             Engine::Postgres => {
                 let mut row = chip_row();
                 for (label, mode) in [
@@ -75,12 +80,25 @@ impl Form {
                 (Toggle::RedisVerify, "Verify server certificate"),
             ],
             Engine::Redis => &[(Toggle::RedisTls, "TLS")],
+            Engine::SqlServer if self.toggles.sql_strict => {
+                return Some(hint(
+                    "Strict requires TDS 8.0 and a verified server certificate.",
+                ));
+            }
+            Engine::Cassandra if self.toggles.cql_bundle => {
+                return Some(hint(
+                    "The bundle supplies the hosts, client identity and trust root.",
+                ));
+            }
             Engine::SqlServer
                 if self.toggles.aad_token
                     || self.toggles.passwordless_sql()
                     || self.toggles.azure_redirect =>
             {
                 return Some(hint("This configuration requires verified TLS."));
+            }
+            Engine::SqlServer if self.toggles.always_encrypted => {
+                return Some(hint("Always Encrypted requires verified TLS."));
             }
             Engine::SqlServer if self.toggles.sql_tls => &[
                 (Toggle::SqlServerTls, "TLS"),
@@ -140,7 +158,7 @@ impl Form {
         } else {
             String::new()
         };
-        let sentinel = self.value("sentinel-password", cx);
+        let secondary = self.secondary_password(cx);
         let Some(state) = self.diagnosis.as_mut() else {
             return;
         };
@@ -149,7 +167,7 @@ impl Form {
         let backend = self.host.backend.clone();
         let work = self.host.runtime.spawn(async move {
             backend
-                .test_engine_with_credentials(id, form, password, sentinel)
+                .test_engine_with_credentials(id, form, password, secondary)
                 .await
         });
         self.busy = true;

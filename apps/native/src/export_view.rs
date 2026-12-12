@@ -444,7 +444,9 @@ impl ExportView {
         }
         match action {
             Action::Format if self.exchange.mode == Mode::Whole => self.next_stream_format(),
-            Action::PinStructure | Action::StructureDiff(_) => self.read_structure(action, cx),
+            Action::PinStructure | Action::StructureDiff(_) => {
+                self.read_structure(action, window, cx)
+            }
             Action::ClearStructure => {
                 self.host.pinned_structure.lock().unwrap().take();
                 self.status = "Structure pin cleared".into();

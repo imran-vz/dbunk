@@ -25,6 +25,11 @@ pub(super) enum Toggle {
     RedisTls,
     RedisVerify,
     RedisResp3,
+    PgTicket,
+    BalanceMySql,
+    SqlStrict,
+    AlwaysEncrypted,
+    CqlBundle,
     SqlServerTls,
     SqlServerVerify,
     EntraToken,
@@ -46,12 +51,17 @@ pub(super) enum Toggle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Toggles {
+    pub(super) mysql_balance: bool,
     pub(super) mysql_tls: Option<MySqlTlsMode>,
     mysql_ssl: bool,
     pub(super) https: bool,
     pub(super) redis_tls: bool,
     pub(super) redis_verify: bool,
     redis_resp3: bool,
+    pub(super) pg_ticket: bool,
+    pub(super) sql_strict: bool,
+    pub(super) always_encrypted: bool,
+    pub(super) cql_bundle: bool,
     pub(super) sql_tls: bool,
     pub(super) sql_verify: bool,
     pub(super) aad_token: bool,
@@ -74,12 +84,17 @@ pub(super) struct Toggles {
 impl Default for Toggles {
     fn default() -> Self {
         Self {
+            mysql_balance: false,
             mysql_tls: None,
             mysql_ssl: true,
             https: false,
             redis_tls: false,
             redis_verify: true,
             redis_resp3: false,
+            pg_ticket: false,
+            sql_strict: false,
+            always_encrypted: false,
+            cql_bundle: false,
             sql_tls: true,
             sql_verify: true,
             aad_token: false,
@@ -106,6 +121,7 @@ impl Toggles {
         let mut toggles = Self::default();
         match settings {
             DevelopmentEngineConnection::MySQL(c) => {
+                toggles.mysql_balance = c.options.mysql_balance_hosts;
                 toggles.mysql_tls = c.options.mysql_tls;
                 toggles.mysql_ssl = c.ssl;
             }
@@ -121,6 +137,8 @@ impl Toggles {
                 toggles.redis_verify = c.verify_tls_cert;
             }
             DevelopmentEngineConnection::SqlServer(c) => {
+                toggles.sql_strict = c.options.sql_strict;
+                toggles.always_encrypted = c.options.sql_keystore.is_some();
                 toggles.sql_tls = c.use_tls;
                 toggles.sql_verify = c.verify_tls_cert;
                 toggles.aad_token = c.options.aad_token;
@@ -130,6 +148,7 @@ impl Toggles {
                 toggles.azure_redirect = c.options.sql_azure_redirect;
             }
             DevelopmentEngineConnection::Cassandra(c) => {
+                toggles.cql_bundle = c.options.cassandra_bundle.is_some();
                 toggles.cassandra_tls = c.use_tls;
                 toggles.seeds_only = c.options.cassandra_seeds_only;
                 toggles.cassandra_verify = c.verify_tls_cert;
@@ -139,7 +158,9 @@ impl Toggles {
                 toggles.sqlcipher = c.options.sqlcipher;
                 toggles.cipher_raw_key = c.options.cipher_raw_key;
             }
-            DevelopmentEngineConnection::PostgreSQL(_) => {}
+            DevelopmentEngineConnection::PostgreSQL(pg) => {
+                toggles.pg_ticket = pg.driver_options.kerberos_service.is_some()
+            }
         }
         toggles
     }
@@ -166,6 +187,11 @@ impl Toggles {
             Toggle::RedisTls => self.redis_tls,
             Toggle::RedisVerify => self.redis_verify,
             Toggle::RedisResp3 => self.redis_resp3,
+            Toggle::BalanceMySql => self.mysql_balance,
+            Toggle::PgTicket => self.pg_ticket,
+            Toggle::AlwaysEncrypted => self.always_encrypted,
+            Toggle::SqlStrict => self.sql_strict,
+            Toggle::CqlBundle => self.cql_bundle,
             Toggle::SqlServerTls => self.sql_tls,
             Toggle::SqlServerVerify => self.sql_verify,
             Toggle::EntraToken => self.aad_token,
@@ -193,6 +219,35 @@ impl Toggles {
             Toggle::RedisTls => self.redis_tls = value,
             Toggle::RedisVerify => self.redis_verify = value,
             Toggle::RedisResp3 => self.redis_resp3 = value,
+            Toggle::BalanceMySql => self.mysql_balance = value,
+            Toggle::PgTicket => self.pg_ticket = value,
+            Toggle::AlwaysEncrypted => {
+                self.always_encrypted = value;
+                if value {
+                    self.sql_tls = true;
+                    self.sql_verify = true;
+                    self.aad_token = false;
+                    self.kerberos = false;
+                    self.azure_cli = false;
+                    self.managed_identity = false;
+                    self.azure_redirect = false;
+                }
+            }
+            Toggle::SqlStrict => {
+                self.sql_strict = value;
+                if value {
+                    self.sql_tls = true;
+                    self.sql_verify = true;
+                }
+            }
+            Toggle::CqlBundle => {
+                self.cql_bundle = value;
+                if value {
+                    self.cassandra_tls = true;
+                    self.cassandra_verify = true;
+                    self.seeds_only = false;
+                }
+            }
             Toggle::SqlServerTls => self.sql_tls = value,
             Toggle::SqlServerVerify => self.sql_verify = value,
             Toggle::EntraToken | Toggle::AzureCli | Toggle::ManagedIdentity | Toggle::Kerberos => {
@@ -245,6 +300,24 @@ impl Toggles {
             return false;
         }
         match key {
+            "sql-keystore" | "sql-key-alias" | "sql-key-password" => self.always_encrypted,
+            "pg-kerberos" => self.pg_ticket,
+            "cql-bundle" => self.cql_bundle,
+            "host" | "port" | "local-dc" | "peers" | "rack"
+                if engine == Engine::Cassandra && self.cql_bundle =>
+            {
+                false
+            }
+            "root-cert" | "server-name" | "client-cert" | "client-key"
+                if engine == Engine::Cassandra && self.cql_bundle =>
+            {
+                false
+            }
+            "password" | "pg-hosts" | "client-cert" | "client-key" | "server-name"
+                if engine == Engine::Postgres && self.pg_ticket =>
+            {
+                false
+            }
             "cipher-iter" => self.sqlcipher && !self.cipher_raw_key,
             "password" | "cipher-compatibility" | "cipher-page" | "cipher-kdf" | "cipher-hmac"
                 if engine == Engine::Sqlite =>
@@ -282,7 +355,8 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 13] = [
+pub(super) const POSTGRES_ONLY: [&str; 14] = [
+    "pg-kerberos",
     "pg-hosts",
     "channel-binding",
     "pg-target",
@@ -354,11 +428,12 @@ impl Engine {
             | "cipher-kdf"
             | "cipher-hmac"
             | "attachments" => self == Self::Sqlite,
-            "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => self == Self::MySql,
-            "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
-            "sql-app" | "sql-language" | "sql-date-format" | "sql-lock-timeout" => {
-                self == Self::SqlServer
+            "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => {
+                self == Self::MySql
             }
+            "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
+            "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-app" | "sql-language"
+            | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
             "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
@@ -367,8 +442,8 @@ impl Engine {
                 self == Self::MySql
             }
             "ch-threads" | "ch-time" | "ch-memory" => self == Self::ClickHouse,
-            "local-dc" | "peers" | "rack" | "cql-page-size" | "cql-keepalive" | "consistency"
-            | "serial-consistency" | "compression" => self == Self::Cassandra,
+            "cql-bundle" | "local-dc" | "peers" | "rack" | "cql-page-size" | "cql-keepalive"
+            | "consistency" | "serial-consistency" | "compression" => self == Self::Cassandra,
             "root-cert" => self != Self::Sqlite,
             "client-cert" | "client-key" => !matches!(self, Self::Sqlite | Self::SqlServer),
             "server-name" => matches!(
@@ -526,16 +601,20 @@ pub(super) fn initial_values(
         ("redis-sentinel", &options.redis_sentinel),
         ("mysql-mode", &options.mysql_sql_mode),
         ("transaction-isolation", &options.transaction_isolation),
+        ("sql-keystore", &options.sql_keystore),
+        ("sql-key-alias", &options.sql_key_alias),
         ("sql-app", &options.sql_application_name),
         ("sql-language", &options.sql_language),
         ("sql-date-format", &options.sql_date_format),
         ("mysql-hosts", &options.mysql_hosts),
+        ("mysql-target", &options.mysql_target),
         ("sentinel-user", &options.redis_sentinel_user),
         ("ch-settings", &options.clickhouse_settings),
         ("mysql-socket", &options.mysql_socket),
         ("mysql-charset", &options.mysql_charset),
         ("mysql-collation", &options.mysql_collation),
         ("mysql-time-zone", &options.mysql_time_zone),
+        ("cql-bundle", &options.cassandra_bundle),
         ("local-dc", &options.local_dc),
         ("peers", &options.cassandra_peers),
         ("rack", &options.cassandra_rack),
@@ -604,6 +683,21 @@ pub(super) fn input(
     if engine == Engine::SqlServer && toggles.managed_identity && ssh_tunnel.is_some() {
         return Err("Turn off SSH to use an Azure VM managed identity".into());
     }
+    if engine == Engine::SqlServer && toggles.always_encrypted {
+        if ssh_tunnel.is_some() {
+            return Err("Always Encrypted requires a direct connection".into());
+        }
+        if value("sql-keystore").trim().is_empty() || value("sql-key-alias").trim().is_empty() {
+            return Err("Select a keystore and enter one trusted key alias".into());
+        }
+    }
+    let bundle = engine == Engine::Cassandra && toggles.cql_bundle;
+    if bundle && ssh_tunnel.is_some() {
+        return Err("Turn off SSH to use a Cassandra bundle".into());
+    }
+    if bundle && value("cql-bundle").trim().is_empty() {
+        return Err("Choose a secure connect bundle".into());
+    }
     let port = || {
         if engine == Engine::Redis && value("host").trim().starts_with('/') {
             return Ok(6379);
@@ -652,6 +746,8 @@ pub(super) fn input(
         sql_date_format: optional("sql-date-format"),
         sql_lock_timeout_ms: number("sql-lock-timeout")?,
         mysql_hosts: optional("mysql-hosts"),
+        mysql_target: optional("mysql-target"),
+        mysql_balance_hosts: engine == Engine::MySql && toggles.mysql_balance,
         redis_cluster: engine == Engine::Redis && toggles.redis_cluster,
         redis_sentinel_user: optional("sentinel-user"),
         clickhouse_native: engine == Engine::ClickHouse && toggles.clickhouse_native,
@@ -699,6 +795,7 @@ pub(super) fn input(
         redis_sentinel: optional("redis-sentinel"),
         redis_resp3: engine == Engine::Redis && toggles.redis_resp3,
         local_dc: optional("local-dc"),
+        cassandra_bundle: optional("cql-bundle"),
         cassandra_peers: optional("peers"),
         cassandra_rack: optional("rack"),
         cassandra_page_size: number("cql-page-size")?,
@@ -708,6 +805,9 @@ pub(super) fn input(
         serial_consistency: optional("serial-consistency"),
         compression: optional("compression"),
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
+        sql_keystore: optional("sql-keystore"),
+        sql_key_alias: optional("sql-key-alias"),
+        sql_strict: engine == Engine::SqlServer && toggles.sql_strict,
         sql_kerberos: engine == Engine::SqlServer && toggles.kerberos,
         sql_azure_cli: engine == Engine::SqlServer && toggles.azure_cli,
         sql_managed_identity: engine == Engine::SqlServer && toggles.managed_identity,
@@ -792,8 +892,13 @@ pub(super) fn input(
             let sql = engine == Engine::SqlServer;
             let remote = DevelopmentRemoteConnection {
                 name: value("name"),
-                host: value("host").trim().into(),
-                port: port()?,
+                // Bundle discovery supplies all addresses. Never use a prior host as fallback.
+                host: if bundle {
+                    "bundle.invalid".into()
+                } else {
+                    value("host").trim().into()
+                },
+                port: if bundle { 9042 } else { port()? },
                 database: value("database").trim().into(),
                 user: if options.sql_managed_identity {
                     value("user").trim().to_owned()
@@ -1115,6 +1220,46 @@ mod tests {
         assert!(!toggles.shows(Engine::MySql, "root-cert"));
         toggles.mysql_tls = Some(MySqlTlsMode::Disabled);
         assert!(!toggles.shows(Engine::MySql, "client-key"));
+    }
+
+    #[test]
+    fn ticket_and_bundle_modes_do_not_reuse_hidden_password_or_transport_fields() {
+        let mut toggles = Toggles::default();
+        toggles.flip(Toggle::PgTicket);
+        assert!(!toggles.shows(Engine::Postgres, "password"));
+        assert!(toggles.shows(Engine::Postgres, "pg-kerberos"));
+        assert!(toggles.shows(Engine::MySql, "password"));
+        toggles.flip(Toggle::CassandraTls);
+        toggles.flip(Toggle::SeedsOnly);
+        toggles.flip(Toggle::CqlBundle);
+        let fields = [
+            ("name", "db"),
+            ("host", "previous.invalid"),
+            ("port", "bad"),
+            ("user", "token"),
+            ("cql-bundle", "/tmp/demo.zip"),
+            ("local-dc", "old"),
+            ("client-key", "/tmp/old"),
+            ("peers", "bad"),
+        ];
+        let built = input(Engine::Cassandra, values(&fields), policy(), toggles, None).unwrap();
+        assert!(Toggles::from_settings(&built).cql_bundle);
+        let DevelopmentEngineConnection::Cassandra(c) = built else {
+            unreachable!()
+        };
+        assert!(c.verify_tls_cert && c.use_tls && !c.options.cassandra_seeds_only);
+        assert_eq!(c.host, "bundle.invalid");
+        assert!(
+            c.options.local_dc.is_none()
+                && c.options.client_key.is_none()
+                && c.options.cassandra_peers.is_none()
+        );
+        assert_eq!(c.options.cassandra_bundle.as_deref(), Some("/tmp/demo.zip"));
+        assert!(input(Engine::Cassandra, values(&[]), policy(), toggles, None).is_err());
+        toggles.flip(Toggle::SqlServerVerify);
+        toggles.flip(Toggle::SqlServerTls);
+        toggles.flip(Toggle::SqlStrict);
+        assert!(toggles.sql_tls && toggles.sql_verify && toggles.sql_strict);
     }
 
     #[test]

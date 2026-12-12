@@ -39,6 +39,7 @@ pub(super) struct Exchange {
     pub(super) artifact: Option<Arc<Artifact>>,
     engine: usize,
     pub(super) keys: Entity<Field>,
+    pub(super) tables: Entity<Field>,
     namespace: Entity<Field>,
     table: Entity<Field>,
 }
@@ -111,6 +112,7 @@ impl Exchange {
             artifact: None,
             engine: 0,
             keys: field("Comparison key columns", String::new()),
+            tables: field("Table names in the current namespace", String::new()),
             namespace: field("Destination schema or keyspace", namespace),
             table: field("Destination table", table),
         }
@@ -130,7 +132,8 @@ impl Exchange {
 
     pub(super) fn fields(&self) -> Vec<&Entity<Field>> {
         match self.mode {
-            Mode::File | Mode::Whole | Mode::Structure => vec![],
+            Mode::File | Mode::Whole => vec![],
+            Mode::Structure => vec![&self.tables],
             Mode::Compare => vec![&self.keys],
             Mode::Insert => vec![&self.namespace, &self.table],
         }
@@ -363,7 +366,9 @@ impl ExportView {
                 .unwrap_or_default();
             body = body
                 .child(format!("Source · {pin}"))
-                .child(format!("Destination · {target}"))
+                .child(format!("Current table · {target}"))
+                .child(field("Table names",&x.tables))
+                .child("List tables from this namespace, separated by commas. Blank uses the current table or matches a multi-table pin by name.")
                 .child("Review suggested additions and handle other changes manually.");
         } else if x.mode == Mode::Compare {
             // A different tab may have replaced the pin since this report ran.

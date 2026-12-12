@@ -293,6 +293,7 @@ impl Form {
         form.environment = data.environment;
         form.safe = data.safe_mode;
         form.tls = data.tls.mode;
+        form.toggles.pg_ticket = data.driver_options.kerberos_service.is_some();
         form.read_only = data.read_only;
         let mut engine_values = Vec::new();
         if let Some(settings) = &settings {
@@ -327,6 +328,14 @@ impl Form {
                 data.driver_options.channel_binding.unwrap_or_default(),
             ),
             ("pg-service", "Service name", String::new()),
+            (
+                "pg-kerberos",
+                "Kerberos service",
+                data.driver_options
+                    .kerberos_service
+                    .unwrap_or_else(|| "postgres".into()),
+            ),
+            ("cql-bundle", "Secure connect bundle (.zip)", String::new()),
             ("peers", "Peer mapping (IP=IP:port)", String::new()),
             ("rack", "Local rack", String::new()),
             ("cql-page-size", "Page size (1 to 5000)", String::new()),
@@ -352,11 +361,23 @@ impl Form {
                 "Transaction isolation",
                 String::new(),
             ),
+            (
+                "sql-keystore",
+                "Java keystore (.jks, .p12 or .pfx)",
+                String::new(),
+            ),
+            ("sql-key-alias", "Trusted key alias", String::new()),
+            ("sql-key-password", "Keystore password", String::new()),
             ("sql-app", "Application name", String::new()),
             ("sql-language", "Language", String::new()),
             ("sql-date-format", "Date order (e.g. ymd)", String::new()),
             ("sql-lock-timeout", "Lock timeout (ms)", String::new()),
             ("mysql-hosts", "Alternate hosts", String::new()),
+            (
+                "mysql-target",
+                "Target (any, read-write, read-only)",
+                String::new(),
+            ),
             ("ch-settings", "Settings (name=value)", String::new()),
             ("sentinel-user", "Sentinel user", String::new()),
             ("sentinel-password", "Sentinel password", String::new()),
@@ -518,7 +539,7 @@ impl Form {
                 key,
                 label,
                 value,
-                matches!(key, "password" | "sentinel-password"),
+                matches!(key, "password" | "sentinel-password" | "sql-key-password"),
                 window,
                 cx,
             );
@@ -612,8 +633,22 @@ impl Form {
             .map(|field| field.editor.read(cx).text(cx))
             .unwrap_or_default()
     }
+    fn secondary_password(&self, cx: &App) -> String {
+        match self.engine {
+            engine::Engine::SqlServer if self.toggles.always_encrypted => {
+                self.value("sql-key-password", cx)
+            }
+            engine::Engine::Redis if self.shows_field("sentinel-password") => {
+                self.value("sentinel-password", cx)
+            }
+            _ => String::new(),
+        }
+    }
     fn connection_input(&self, cx: &App) -> Result<DevelopmentPostgresConnection, String> {
         let optional = |key| {
+            if self.toggles.pg_ticket && !self.toggles.shows(self.engine, key) {
+                return None;
+            }
             let value = self.value(key, cx);
             if value.trim().is_empty() {
                 None
@@ -657,6 +692,11 @@ impl Form {
                 statement_timeout_ms: numeric("statement-timeout")?,
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
+                kerberos_service: if self.toggles.pg_ticket {
+                    Some(optional("pg-kerberos").ok_or("Enter the Kerberos service name")?)
+                } else {
+                    None
+                },
                 target_session_attrs: optional("pg-target"),
                 load_balance_hosts: optional("pg-balance"),
                 application_name: optional("application-name"),
@@ -723,11 +763,18 @@ impl Form {
                     .update(cx, |editor, cx| editor.set_text(value, window, cx));
             }
         }
+        self.toggles.pg_ticket = false;
+        self.toggles.cql_bundle = false;
+        self.toggles.always_encrypted = false;
         self.engine = to;
         // Never send an imported credential or client identity to another
         // engine. Fresh editors also keep secrets out of the new undo stack.
         for key in [
             "password",
+            "cql-bundle",
+            "sql-keystore",
+            "sql-key-alias",
+            "sql-key-password",
             "sentinel-password",
             "root-cert",
             "client-cert",
@@ -760,6 +807,11 @@ impl Form {
                     "Key (64 hex digits, plus optional 32 for salt)"
                 }
                 "password" if self.engine == engine::Engine::Sqlite => "SQLCipher passphrase",
+                "password"
+                    if self.engine == engine::Engine::Cassandra && self.toggles.cql_bundle =>
+                {
+                    "Database token"
+                }
                 "password" if token => "Microsoft Entra access token",
                 "password" => "Database password",
                 _ => continue,
@@ -797,6 +849,15 @@ impl Form {
         match &self.kind {
             Kind::Connection { .. } => {
                 let mut errors = validation::connection(self.engine, |key| self.value(key, cx));
+                if self.engine == engine::Engine::Cassandra && self.toggles.cql_bundle {
+                    errors.retain(|(key, _)| !matches!(*key, "host" | "port"));
+                    if self.value("cql-bundle", cx).trim().is_empty() {
+                        errors.push(("cql-bundle", "Choose a secure connect bundle".into()));
+                    }
+                    if self.value("user", cx).trim().is_empty() {
+                        errors.push(("user", "Enter the database user".into()));
+                    }
+                }
                 if self.engine == engine::Engine::SqlServer {
                     if self.toggles.managed_identity {
                         errors.extend(validation::managed_identity(|key| self.value(key, cx)));
@@ -991,6 +1052,21 @@ impl Form {
                 let old = self.toggles.clickhouse_port();
                 let was_managed = self.toggles.managed_identity;
                 self.toggles.flip(toggle);
+                if toggle == engine::Toggle::PgTicket && self.toggles.pg_ticket {
+                    self.tls = DevelopmentTlsMode::VerifyFull;
+                }
+                if toggle == engine::Toggle::AlwaysEncrypted {
+                    self.replace_field("sql-key-password", String::new(), window, cx);
+                }
+                if toggle == engine::Toggle::CqlBundle {
+                    if self.toggles.cql_bundle {
+                        self.replace_field("user", "token".into(), window, cx);
+                    } else {
+                        self.replace_field("user", String::new(), window, cx);
+                        self.replace_field("host", String::new(), window, cx);
+                    }
+                }
+
                 if was_managed != self.toggles.managed_identity {
                     self.replace_field("user", String::new(), window, cx);
                 }
@@ -1004,7 +1080,10 @@ impl Form {
                 }
                 if matches!(
                     toggle,
-                    engine::Toggle::EntraToken
+                    engine::Toggle::PgTicket
+                        | engine::Toggle::AlwaysEncrypted
+                        | engine::Toggle::CqlBundle
+                        | engine::Toggle::EntraToken
                         | engine::Toggle::AzureCli
                         | engine::Toggle::ManagedIdentity
                         | engine::Toggle::Kerberos
@@ -1113,7 +1192,7 @@ impl Form {
                 let create = id.is_none()
                     && self.engine == engine::Engine::Sqlite
                     && self.toggles.create_file;
-                let sentinel = self.value("sentinel-password", cx);
+                let secondary = self.secondary_password(cx);
                 let password = if self.shows_field("password") {
                     password
                 } else {
@@ -1135,7 +1214,7 @@ impl Form {
                         return (None, Err(error));
                     }
                     match backend
-                        .save_engine_with_credentials(id, form, password, sentinel, organization)
+                        .save_engine_with_credentials(id, form, password, secondary, organization)
                         .await
                     {
                         Ok(connection) => {

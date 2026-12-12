@@ -367,6 +367,15 @@ impl MySqlLane {
                 &view,
                 window,
                 |this, _, event: &DocEvent, window, cx| match event {
+                    DocEvent::Tool(title, sql, db) => {
+                        let before = this.documents.len();
+                        this.open(DocKind::Query, db.clone(), window, cx);
+                        if let Some(tab) = this.documents.get_mut(before) {
+                            tab.title = (*title).to_owned();
+                            tab.view
+                                .update(cx, |view, cx| view.open_tool(sql, window, cx));
+                        }
+                    }
                     DocEvent::Latency(ms) => cx.emit(MySqlEvent::Latency(*ms)),
                     DocEvent::Structure(object) => {
                         this.open(DocKind::Structure(object.clone()), None, window, cx)

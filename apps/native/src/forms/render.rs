@@ -496,6 +496,26 @@ impl Form {
                 endpoint = endpoint.child(path.col_span_full());
             }
         }
+        if engine == Engine::Cassandra {
+            endpoint = endpoint.child(div().col_span_full().child(self.button(
+                "Use secure connect bundle",
+                FormAction::EngineToggle(engine::Toggle::CqlBundle),
+                self.toggles.cql_bundle,
+                cx,
+            )));
+            if self.toggles.cql_bundle {
+                let pick = self.button(
+                    "Choose secure connect bundle",
+                    FormAction::Pick("cql-bundle"),
+                    false,
+                    cx,
+                );
+                if let Some(bundle) = self.text_field_with("cql-bundle", errors, false, Some(pick))
+                {
+                    endpoint = endpoint.child(bundle.col_span_full());
+                }
+            }
+        }
         if let Some(host) = field(self, "host") {
             endpoint = endpoint.child(host.col_span(3));
         }
@@ -507,7 +527,15 @@ impl Form {
                 endpoint = endpoint.child(input.col_span(2));
             }
         }
-        if engine == Engine::SqlServer {
+        if engine == Engine::Postgres {
+            endpoint = endpoint.child(div().col_span(2).child(self.button(
+                "Kerberos ticket",
+                FormAction::EngineToggle(engine::Toggle::PgTicket),
+                self.toggles.pg_ticket,
+                cx,
+            )));
+        }
+        if engine == Engine::SqlServer && !self.toggles.always_encrypted {
             endpoint = endpoint.child(div().col_span(2).child(self.button(
                 "Microsoft Entra token",
                 FormAction::EngineToggle(engine::Toggle::EntraToken),
@@ -521,7 +549,17 @@ impl Form {
                 (engine::Toggle::ManagedIdentity, "Managed identity"),
                 (engine::Toggle::Kerberos, "Kerberos ticket"),
                 (engine::Toggle::AzureRedirect, "Azure redirection"),
+                (engine::Toggle::SqlStrict, "Strict encryption (TDS 8.0)"),
+                (engine::Toggle::AlwaysEncrypted, "Always Encrypted"),
             ] {
+                if self.toggles.always_encrypted
+                    && !matches!(
+                        toggle,
+                        engine::Toggle::SqlStrict | engine::Toggle::AlwaysEncrypted
+                    )
+                {
+                    continue;
+                }
                 endpoint = endpoint.child(div().col_span(2).child(self.button(
                     label,
                     FormAction::EngineToggle(toggle),
@@ -541,6 +579,22 @@ impl Form {
                         input.col_span(2)
                     },
                 );
+            }
+        }
+        if engine == Engine::SqlServer && self.toggles.always_encrypted {
+            let pick = self.button(
+                "Choose keystore",
+                FormAction::Pick("sql-keystore"),
+                false,
+                cx,
+            );
+            if let Some(store) = self.text_field_with("sql-keystore", errors, false, Some(pick)) {
+                endpoint = endpoint.child(store.col_span_full());
+            }
+            for key in ["sql-key-alias", "sql-key-password"] {
+                if let Some(f) = field(self, key) {
+                    endpoint = endpoint.child(f.col_span(2));
+                }
             }
         }
         let mut section = ui::section("Connection").child(endpoint);
@@ -574,6 +628,8 @@ impl Form {
                 } else {
                     "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
                 }));
+        } else if engine == Engine::Postgres && self.toggles.pg_ticket {
+            section=section.child(hint("Uses your current macOS ticket. Enter the server’s full DNS name and your PostgreSQL user."));
         } else if engine == Engine::Redis && self.value("host", cx).trim().starts_with('/') {
             section = section.child(hint(
                 "Local socket. Port is ignored. Disable TLS, SSH, Cluster and Sentinel.",
@@ -586,6 +642,8 @@ impl Form {
             section = section.child(hint(
                 "SSH requires one host, a separate port and Contact points only.",
             ));
+        } else if engine == Engine::SqlServer && self.toggles.always_encrypted {
+            section=section.child(hint("Uses Microsoft JDBC with a local JDK 17 or newer. Decrypted results can appear in the grid and exports."));
         } else if engine == Engine::SqlServer && self.toggles.managed_identity {
             section = section.child(hint(
                 "Uses this Azure VM’s identity to connect directly to Azure SQL. Leave the client ID blank for the system identity.",
@@ -650,6 +708,7 @@ impl Form {
             Engine::MySql => &[
                 "mysql-socket",
                 "mysql-hosts",
+                "mysql-target",
                 "mysql-charset",
                 "mysql-collation",
                 "mysql-time-zone",
@@ -689,7 +748,17 @@ impl Form {
                     cx,
                 ));
             }
-            if engine == Engine::Cassandra {
+            if engine == Engine::MySql {
+                driver = driver
+                    .child(self.button(
+                        "Randomize host order",
+                        FormAction::EngineToggle(engine::Toggle::BalanceMySql),
+                        self.toggles.mysql_balance,
+                        cx,
+                    ))
+                    .child(hint("Target selects a server. Read-only controls writes."));
+            }
+            if engine == Engine::Cassandra && !self.toggles.cql_bundle {
                 driver = driver.child(self.button(
                     "Contact points only",
                     FormAction::EngineToggle(engine::Toggle::SeedsOnly),

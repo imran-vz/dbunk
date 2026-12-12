@@ -123,6 +123,7 @@ impl Form {
             Some(parsed.tls.mode),
             parsed.tls_defaulted,
         )?;
+        self.toggles.pg_ticket = false;
         self.read_only |= parsed.read_only;
         self.replace_field("pg-service", service, window, cx);
         let options = parsed.driver_options;
@@ -219,7 +220,7 @@ impl Form {
                         };
                         if !value.is_empty()
                             || !self.value(key, cx).is_empty()
-                            || matches!(key, "password" | "sentinel-password")
+                            || matches!(key, "password" | "sentinel-password" | "sql-key-password")
                         {
                             self.replace_field(key, value, window, cx);
                         }
@@ -271,6 +272,7 @@ impl Form {
                 return;
             }
         };
+        self.toggles.pg_ticket = false;
         // The complete parse succeeds before any field changes. Fresh buffers
         // prevent repeated imports from retaining earlier passwords in undo.
         for (key, value) in [
@@ -336,7 +338,7 @@ impl Form {
             .editor
             .focus_handle(cx)
             .is_focused(window);
-        let secret = matches!(key, "password" | "sentinel-password");
+        let secret = matches!(key, "password" | "sentinel-password" | "sql-key-password");
         let editor = self.field_editor(value, secret, window, cx);
         let field = &mut self.fields[index];
         if focused {

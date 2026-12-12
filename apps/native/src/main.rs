@@ -81,6 +81,7 @@ mod reduce_motion;
 mod result_export;
 mod results;
 mod server_details_model;
+mod server_tools;
 mod sql;
 mod sql_completion;
 mod sql_find;

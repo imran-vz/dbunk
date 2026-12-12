@@ -63,6 +63,7 @@ impl DocKind {
 }
 
 pub enum DocEvent {
+    Tool(&'static str, &'static str, Option<String>),
     Latency(u64),
     Structure(ObjectRef),
     Data(ObjectRef),
@@ -88,6 +89,7 @@ struct Query {
 }
 
 pub struct MySqlDocument {
+    tools_visible: bool,
     host: Arc<Host>,
     kind: DocKind,
     session: Option<MySqlSession>,
@@ -180,6 +182,7 @@ impl MySqlDocument {
             _ => Binding::default(),
         };
         let mut document = Self {
+            tools_visible: false,
             changes,
             order: None,
             _headers: headers,
@@ -305,6 +308,15 @@ impl MySqlDocument {
         match &self.query {
             Some(query) => window.focus(&query.editor.focus_handle(cx), cx),
             None => window.focus(&self.focus, cx),
+        }
+    }
+
+    pub fn open_tool(&mut self, sql: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(query) = &self.query {
+            query
+                .editor
+                .update(cx, |editor, cx| editor.set_text(sql, window, cx));
+            self.run(false, true, cx);
         }
     }
 
@@ -759,6 +771,17 @@ impl MySqlDocument {
                         running && self.cancel.is_none(),
                         cx,
                         |this, _, cx| this.stop(cx),
+                    ))
+                    .child(self.button(
+                        "mysql-tools",
+                        "Server tools",
+                        None,
+                        connected && !running,
+                        cx,
+                        |this, _, cx| {
+                            this.tools_visible = !this.tools_visible;
+                            cx.notify();
+                        },
                     ))
                     .child(ui::separator());
                 let database = self
@@ -1363,6 +1386,24 @@ impl Render for MySqlDocument {
             .on_action(cx.listener(|this, _: &RunScript, _, cx| this.run(false, true, cx)))
             .on_action(cx.listener(|this, _: &StopQuery, _, cx| this.stop(cx)))
             .child(toolbar)
+            .when(
+                self.tools_visible && self.session.is_some() && self.running.is_none(),
+                |root| {
+                    root.child(crate::server_tools::menu(
+                        "MySQL",
+                        cx,
+                        |this, title, sql, cx| {
+                            this.tools_visible = false;
+                            cx.emit(DocEvent::Tool(
+                                title,
+                                sql,
+                                this.query.as_ref().and_then(|q| q.database.clone()),
+                            ));
+                            cx.notify();
+                        },
+                    ))
+                },
+            )
             .children(picker)
             .children(confirmation)
             .when_some(self.error.clone(), |root, error| {

@@ -413,6 +413,17 @@ impl SqliteWorkspace {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe_in(view, window, |this, _, event, window, cx| match event {
+            SqliteDocEvent::Tool(sql) => {
+                let before = this.tabs.len();
+                this.new_query(window, cx);
+                if let Some(Tab {
+                    view: TabView::Query(view),
+                    ..
+                }) = this.tabs.get(before)
+                {
+                    view.update(cx, |view, cx| view.open_tool(sql, window, cx));
+                }
+            }
             SqliteDocEvent::Latency(ms) => cx.emit(SqliteEvent::Latency(*ms)),
             SqliteDocEvent::ObjectsChanged => this.tree.update(cx, |tree, cx| tree.load(cx)),
             SqliteDocEvent::OpenData { schema, name } => {

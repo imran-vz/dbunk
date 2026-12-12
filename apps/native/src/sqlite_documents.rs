@@ -28,6 +28,7 @@ use std::{cell::Cell, rc::Rc};
 const RETAINED_CEILING: usize = 128 * 1024 * 1024;
 
 pub enum SqliteDocEvent {
+    Tool(&'static str),
     /// Tab status changed.
     Changed,
     Latency(u64),
@@ -166,6 +167,7 @@ fn table_switch<V: EventEmitter<SqliteDocEvent>>(
 }
 
 pub struct SqliteQueryView {
+    tools_visible: bool,
     context: SqliteContext,
     editor: Entity<Editor>,
     accessible: Entity<AccessibleEditor>,
@@ -210,6 +212,7 @@ impl SqliteQueryView {
             confirmation: None,
             error: None,
             summary: "Ready".into(),
+            tools_visible: false,
             retention: Retention::default(),
             attempt: 0,
             _editor_events: editor_events,
@@ -234,6 +237,12 @@ impl SqliteQueryView {
 
     /// The whole buffer for a script; otherwise the selection, or the
     /// statement under the cursor when nothing is selected.
+    pub fn open_tool(&mut self, sql: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(sql, window, cx));
+        self.run(false, true, cx);
+    }
+
     fn sql_to_run(&self, script: bool, cx: &mut Context<Self>) -> Result<String, &'static str> {
         self.editor.update(cx, |editor, cx| {
             let text = editor.text(cx);
@@ -459,6 +468,22 @@ impl Render for SqliteQueryView {
                                 button.on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                             }),
                     )
+                    .child(
+                        ui::tool_button(
+                            "sqlite-tools",
+                            "Server tools",
+                            None,
+                            connected && !running,
+                            self.tools_visible,
+                        )
+                        .tab_index(0)
+                        .when(connected && !running, |button| {
+                            button.on_click(cx.listener(|this, _, _, cx| {
+                                this.tools_visible = !this.tools_visible;
+                                cx.notify();
+                            }))
+                        }),
+                    )
                     .when(read_only, |bar| bar.child(ui::badge("read-only")))
                     .child(ui::grow())
                     .child(
@@ -470,6 +495,17 @@ impl Render for SqliteQueryView {
                             .child(self.summary.clone()),
                     ),
             )
+            .when(self.tools_visible && connected && !running, |root| {
+                root.child(crate::server_tools::menu(
+                    "SQLite",
+                    cx,
+                    |this, _, sql, cx| {
+                        this.tools_visible = false;
+                        cx.emit(SqliteDocEvent::Tool(sql));
+                        cx.notify();
+                    },
+                ))
+            })
             .child(
                 div()
                     .h(gpui::relative(0.4))
