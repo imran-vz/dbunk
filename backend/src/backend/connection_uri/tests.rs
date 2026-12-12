@@ -410,3 +410,212 @@ fn query_only_identity_and_system_roots_are_unambiguous() {
         assert!(parse_postgres_uri(uri).is_err());
     }
 }
+
+fn imported(text: &str) -> ParsedPostgresService {
+    let PostgresImport::Settings(settings) = parse_postgres_connection(text).unwrap() else {
+        panic!("expected inline PostgreSQL settings");
+    };
+    *settings
+}
+
+#[test]
+fn libpq_escapes_are_not_percent_or_form_decoded() {
+    let settings = imported(
+        r#"host = 'primary, backup, ::1' port=6000,,5434
+        user=the\ user dbname='a/b+#%2F' password='  p\'a\\ss=foo+#%1  '
+        application_name=dbunk\ viewer target_session_attrs=prefer-standby
+        channel_binding=require sslmode=verify-full sslrootcert='/tls/my ca.pem'
+        sslcert=/tls/client.pem sslkey=/tls/client.key connect_timeout=5 keepalives_idle=17"#,
+    );
+    assert_eq!(settings.host, "primary");
+    assert_eq!(settings.port, 6000);
+    assert_eq!(settings.user, "the user");
+    assert_eq!(settings.database, "a/b+#%2F");
+    assert_eq!(settings.password.as_deref(), Some(r#"  p'a\ss=foo+#%1  "#));
+    assert_eq!(settings.tls.mode, DevelopmentTlsMode::VerifyFull);
+    assert_eq!(
+        settings.tls.root_cert_path.as_deref(),
+        Some("/tls/my ca.pem")
+    );
+    assert_eq!(
+        settings.tls.client_key_path.as_deref(),
+        Some("/tls/client.key")
+    );
+    let opts = settings.driver_options;
+    assert_eq!(
+        opts.alternate_hosts.as_deref(),
+        Some("backup:5432,[::1]:5434")
+    );
+    assert_eq!(opts.application_name.as_deref(), Some("dbunk viewer"));
+    assert_eq!(opts.channel_binding.as_deref(), Some("require"));
+    assert_eq!(opts.target_session_attrs.as_deref(), Some("prefer-standby"));
+    assert_eq!(opts.connect_timeout_ms, Some(5000));
+    assert_eq!(opts.keepalive_seconds, Some(17));
+    assert_eq!(imported("host=h password=''").password, None);
+    assert_eq!(
+        imported(r"host=h password=foo\ ").password.as_deref(),
+        Some("foo ")
+    );
+    let ip =
+        imported("host=db.example hostaddr=192.0.2.30 sslmode=require sslrootcert=/pinned.pem");
+    assert_eq!(ip.host, "192.0.2.30");
+    assert_eq!(ip.tls.server_name.as_deref(), Some("db.example"));
+    assert_eq!(ip.tls.mode, DevelopmentTlsMode::VerifyCa);
+}
+
+#[cfg(unix)]
+#[test]
+fn libpq_socket_import_requires_a_single_local_endpoint_without_tls() {
+    let socket = imported("host='/tmp/pg socket' port=5433 user=local");
+    assert_eq!(socket.host, "/tmp/pg socket");
+    assert_eq!(socket.port, 5433);
+    assert_eq!(socket.tls.mode, DevelopmentTlsMode::Disable);
+    for extra in [
+        "sslmode=require",
+        "hostaddr=192.0.2.3",
+        "channel_binding=require",
+    ] {
+        assert!(parse_postgres_connection(&format!("host=/tmp {extra}")).is_err());
+    }
+}
+
+#[test]
+fn postgres_jdbc_import_preserves_tls_and_decodes_url_form_values_exactly() {
+    assert_eq!(
+        parse_postgres_uri("postgresql://h/db?ssl=true")
+            .unwrap()
+            .tls_mode,
+        Some(DevelopmentTlsMode::Require)
+    );
+    let parsed = imported("jdbc:postgresql://a:6001,[::1]/a+b%2Bc?user=u%40x&password=p+%2B%25%3D%26&ssl=true&ApplicationName=Data+Viewer&connectTimeout=7&loadBalanceHosts=true&targetServerType=preferSecondary&currentSchema=public%2Csales&channelBinding=require&readOnly=true");
+    assert_eq!(parsed.host, "a");
+    assert_eq!(parsed.port, 6001);
+    assert_eq!(parsed.database, "a b+c");
+    assert_eq!(parsed.user, "u@x");
+    assert_eq!(parsed.password.as_deref(), Some("p +%=&"));
+    assert!(parsed.read_only);
+    assert_eq!(parsed.tls.mode, DevelopmentTlsMode::VerifyFull);
+    let driver = parsed.driver_options;
+    assert_eq!(driver.application_name.as_deref(), Some("Data Viewer"));
+    assert_eq!(driver.default_search_path.unwrap(), ["public", "sales"]);
+    assert_eq!(driver.channel_binding.as_deref(), Some("require"));
+    assert_eq!(driver.alternate_hosts.as_deref(), Some("[::1]:5432"));
+    assert_eq!(driver.load_balance_hosts.as_deref(), Some("random"));
+    assert_eq!(
+        driver.target_session_attrs.as_deref(),
+        Some("prefer-standby")
+    );
+    assert_eq!(driver.connect_timeout_ms, Some(7000));
+    for option in ["ssl", "ssl=", "ssl=TRUE", "sslmode=verify-full&ssl=true"] {
+        let local = imported(&format!("jdbc:postgresql:db?{option}"));
+        assert_eq!(local.host, "localhost");
+        assert_eq!(local.tls.mode, DevelopmentTlsMode::VerifyFull);
+    }
+    assert_eq!(
+        imported("jdbc:postgresql://h/db?ssl=false").tls.mode,
+        DevelopmentTlsMode::Prefer
+    );
+    assert_eq!(
+        imported("jdbc:postgresql:db?PGHOST=db&PGPORT=5433&sslmode=disable")
+            .tls
+            .mode,
+        DevelopmentTlsMode::Disable
+    );
+}
+
+#[test]
+fn pasted_service_references_are_pending_until_explicitly_resolved() {
+    let file =
+        "[orders]\nhost=db.example\ndbname=old\nsslmode=verify-full\npassword=SERVICE_SECRET";
+    for input in [
+        "service=orders dbname=archive application_name='Reports' password=PASTED_SECRET",
+        "jdbc:postgresql:archive?service=orders&ApplicationName=Reports&password=PASTED_SECRET",
+    ] {
+        let parsed = parse_postgres_connection(input).unwrap();
+        assert!(!format!("{parsed:?}").contains("SECRET"));
+        let PostgresImport::Service(request) = parsed else {
+            panic!("service must be pending")
+        };
+        assert_eq!(request.name(), "orders");
+        let resolved = request.resolve(file).unwrap();
+        assert_eq!(resolved.host, "db.example");
+        assert_eq!(resolved.database, "archive");
+        assert_eq!(resolved.password.as_deref(), Some("PASTED_SECRET"));
+        assert_eq!(
+            resolved.driver_options.application_name.as_deref(),
+            Some("Reports")
+        );
+        assert_eq!(resolved.tls.mode, DevelopmentTlsMode::VerifyFull);
+        assert!(request.resolve("[other]\nhost=db").is_err());
+    }
+    for changed in [
+        "host=other",
+        "hostaddr=192.0.2.2",
+        "sslmode=disable",
+        "sslrootcert=/untrusted.pem",
+    ] {
+        let PostgresImport::Service(request) =
+            parse_postgres_connection(&format!("service=orders {changed}")).unwrap()
+        else {
+            panic!()
+        };
+        assert!(request.resolve(file).is_err());
+    }
+}
+
+#[test]
+fn paste_rejects_ambiguous_or_unsafe_settings_without_exposing_values_or_keys() {
+    for input in [
+        "host=db user=one user=two",
+        "host=db password=SECRET password=two",
+        "host=db password='SECRET",
+        "host=db password='SECRET'next=x",
+        "host=db password=SECRET\\",
+        "host=db sslmode=require requiressl=0",
+        "host=db sslmode=disable sslcert=/SECRET sslkey=/other",
+        "host=db sslkey=/SECRET",
+        "host=db sslmode=require sslrootcert=relative",
+        "host=db servicefile=/SECRET",
+        "host=db passfile=/SECRET",
+        "host=db SECRET=x",
+        "host=db sslpassword=SECRET",
+        "host=db options='-c role=SECRET'",
+        "host=db gssencmode=require",
+        "host=db ssl_min_protocol_version=TLSv1.3",
+        "postgresql://h/db?ssl=true&sslmode=disable",
+        "postgresql://h/db?sslfactory=SECRET",
+        "jdbc:postgresql://db/app?ssl=true&sslmode=require",
+        "jdbc:postgresql://db/app?sslmode=disable&ssl=true",
+        "jdbc:postgresql://db/app?sslmode=prefer&ssl",
+        "jdbc:postgresql://db/app?ssl=unrecognized",
+        "jdbc:postgresql://db/app?ssl=true&sslfactory=SECRET",
+        "jdbc:postgresql://db/app?sslhostnameverifier=SECRET",
+        "jdbc:postgresql://db/app?socketFactory=SECRET",
+        "jdbc:postgresql://db/app?user=u&user=SECRET",
+        "jdbc:postgresql://db/app?password=SECRET%00",
+        "jdbc:postgresql://db/app?password=SECRET%ZZ",
+        "jdbc:postgresql://user:SECRET@db/app",
+        "jdbc:postgresql://db/app?readOnly=true&readOnly=false",
+        "jdbc:postgresql://db/app?currentSchema=ok%2C%22oops%22",
+    ] {
+        let error = parse_postgres_connection(input).unwrap_err();
+        assert!(!error.contains("SECRET"));
+    }
+    for input in [
+        "host=db host=db user=SECRET password=SECRET",
+        "jdbc:postgresql://db/app?password=SECRET",
+    ] {
+        assert!(!format!("{:?}", parse_postgres_connection(input).unwrap()).contains("SECRET"));
+    }
+    assert!(parse_postgres_connection(&format!(
+        "host=db password={}",
+        "a".repeat(MAX_PASSWORD_BYTES + 1)
+    ))
+    .is_err());
+    assert!(parse_postgres_connection(&"host=db ".repeat(MAX_QUERY_PAIRS + 1)).is_err());
+    assert!(parse_postgres_connection(&"a".repeat(MAX_URI_BYTES + 1)).is_err());
+    assert!(matches!(
+        parse_postgres_connection("postgresql://user:pass@db/dev"),
+        Ok(PostgresImport::Uri(_))
+    ));
+}

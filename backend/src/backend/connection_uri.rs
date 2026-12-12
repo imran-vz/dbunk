@@ -1,7 +1,9 @@
 //! Bounded PostgreSQL prefill and secret-free URI export. Only the explicit
-//! service file reader performs I/O. Neither import opens a network connection.
+//! service file reader performs I/O. Imports never open a network connection.
 
+mod import;
 mod service;
+pub use import::{parse_postgres_connection, PostgresImport, ServiceRequest};
 pub use service::{parse_postgres_service, read_postgres_service, ParsedPostgresService};
 
 use super::{DevelopmentPostgresConnection, DevelopmentTlsMode};
@@ -195,7 +197,14 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         if name.len() > MAX_QUERY_KEY_BYTES {
             return Err(UriError::QueryKeyTooLong);
         }
-        if name == "sslmode" {
+        // libpq's URI compatibility alias means require. A genuine JDBC
+        // URL has different semantics and is handled by the JDBC reader.
+        if name == "sslmode" || (name == "ssl" && value == "true") {
+            let value = if name == "ssl" {
+                std::borrow::Cow::Borrowed("require")
+            } else {
+                value
+            };
             if first_sslmode
                 .as_ref()
                 .is_some_and(|previous| previous != &value)

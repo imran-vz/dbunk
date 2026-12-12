@@ -1,5 +1,6 @@
 //! URI import is an atomic form prefill, never a connection operation.
 use super::*;
+use dbunk_lib::backend::connection_uri::{ParsedPostgresService, PostgresImport, ServiceRequest};
 use gpui::EntityInputHandler;
 
 impl Form {
@@ -25,6 +26,22 @@ impl Form {
             cx.notify();
             return;
         }
+        match ServiceRequest::new(service) {
+            Ok(request) => self.pick_service(request, window, cx),
+            Err(error) => {
+                self.fail(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn pick_service(
+        &mut self,
+        service: ServiceRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = service.name().to_owned();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -43,11 +60,7 @@ impl Form {
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => runtime
-                    .spawn_blocking(move || {
-                        dbunk_lib::backend::connection_uri::read_postgres_service(
-                            &paths[0], &service,
-                        )
-                    })
+                    .spawn_blocking(move || service.read(&paths[0]))
                     .await
                     .unwrap_or_else(|_| Err("Could not import the service".into()))
                     .map(Some),
@@ -63,52 +76,7 @@ impl Form {
                 }
                 match result {
                     Ok(Some(parsed)) => {
-                        let options = parsed.driver_options;
-                        this.tls = parsed.tls.mode;
-                        for (key, text) in [
-                            ("host", parsed.host),
-                            ("port", parsed.port.to_string()),
-                            ("user", parsed.user),
-                            ("database", parsed.database),
-                            ("password", parsed.password.unwrap_or_default()),
-                            ("root-cert", parsed.tls.root_cert_path.unwrap_or_default()),
-                            (
-                                "client-cert",
-                                parsed.tls.client_cert_path.unwrap_or_default(),
-                            ),
-                            ("client-key", parsed.tls.client_key_path.unwrap_or_default()),
-                            ("server-name", parsed.tls.server_name.unwrap_or_default()),
-                            ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
-                            (
-                                "channel-binding",
-                                options.channel_binding.unwrap_or_default(),
-                            ),
-                            (
-                                "application-name",
-                                options.application_name.unwrap_or_default(),
-                            ),
-                            ("time-zone", options.time_zone.unwrap_or_default()),
-                            ("lock-timeout", number(options.lock_timeout_ms)),
-                            ("statement-timeout", number(options.statement_timeout_ms)),
-                            (
-                                "idle-timeout",
-                                number(options.idle_in_transaction_timeout_ms),
-                            ),
-                            ("connect-timeout", number(options.connect_timeout_ms)),
-                            ("keepalive", number(options.keepalive_seconds)),
-                            (
-                                "search-path",
-                                options.default_search_path.unwrap_or_default().join(", "),
-                            ),
-                            ("role", options.default_role.unwrap_or_default()),
-                            (
-                                "pg-target",
-                                options.target_session_attrs.unwrap_or_default(),
-                            ),
-                            ("pg-balance", options.load_balance_hosts.unwrap_or_default()),
-                        ] {
-                            this.replace_field(key, text, window, cx);
-                        }
+                        this.apply_postgres(parsed, name, window, cx);
                         this.note("Service imported. Review the settings before connecting");
                     }
                     Ok(None) => {}
@@ -117,6 +85,63 @@ impl Form {
                 cx.notify();
             });
         }));
+    }
+
+    fn apply_postgres(
+        &mut self,
+        parsed: ParsedPostgresService,
+        service: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_only |= parsed.read_only;
+        self.replace_field("pg-service", service, window, cx);
+        let options = parsed.driver_options;
+        self.tls = parsed.tls.mode;
+        for (key, text) in [
+            ("host", parsed.host),
+            ("port", parsed.port.to_string()),
+            ("user", parsed.user),
+            ("database", parsed.database),
+            ("password", parsed.password.unwrap_or_default()),
+            ("root-cert", parsed.tls.root_cert_path.unwrap_or_default()),
+            (
+                "client-cert",
+                parsed.tls.client_cert_path.unwrap_or_default(),
+            ),
+            ("client-key", parsed.tls.client_key_path.unwrap_or_default()),
+            ("server-name", parsed.tls.server_name.unwrap_or_default()),
+            ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
+            (
+                "channel-binding",
+                options.channel_binding.unwrap_or_default(),
+            ),
+            (
+                "application-name",
+                options.application_name.unwrap_or_default(),
+            ),
+            ("time-zone", options.time_zone.unwrap_or_default()),
+            ("lock-timeout", number(options.lock_timeout_ms)),
+            ("statement-timeout", number(options.statement_timeout_ms)),
+            (
+                "idle-timeout",
+                number(options.idle_in_transaction_timeout_ms),
+            ),
+            ("connect-timeout", number(options.connect_timeout_ms)),
+            ("keepalive", number(options.keepalive_seconds)),
+            (
+                "search-path",
+                options.default_search_path.unwrap_or_default().join(", "),
+            ),
+            ("role", options.default_role.unwrap_or_default()),
+            (
+                "pg-target",
+                options.target_session_attrs.unwrap_or_default(),
+            ),
+            ("pg-balance", options.load_balance_hosts.unwrap_or_default()),
+        ] {
+            self.replace_field(key, text, window, cx);
+        }
     }
 
     pub(super) fn import_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,7 +207,17 @@ impl Form {
             return;
         }
         let parsed = match crate::connection_uri::read(cx) {
-            Ok(parsed) => parsed,
+            Ok(PostgresImport::Uri(parsed)) => *parsed,
+            Ok(PostgresImport::Settings(parsed)) => {
+                self.apply_postgres(*parsed, String::new(), window, cx);
+                self.note("Connection imported. Review the settings before connecting");
+                cx.notify();
+                return;
+            }
+            Ok(PostgresImport::Service(service)) => {
+                self.pick_service(service, window, cx);
+                return;
+            }
             Err(error) => {
                 self.fail(error);
                 cx.notify();
@@ -193,6 +228,7 @@ impl Form {
         // prevent repeated imports from retaining earlier passwords in undo.
         for (key, value) in [
             ("host", parsed.host),
+            ("pg-service", String::new()),
             ("pg-target", parsed.target_session_attrs.unwrap_or_default()),
             ("pg-balance", parsed.load_balance_hosts.unwrap_or_default()),
             ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
@@ -230,14 +266,12 @@ impl Form {
         if let Some(mode) = parsed.tls_mode {
             self.tls = mode;
         }
-        self.note(if parsed.ignored_params.is_empty() {
-            "URI imported. Review fields before Test or Save".into()
+        if parsed.ignored_params.is_empty() {
+            self.note("URI imported. Review fields before Test or Save");
         } else {
-            format!(
-                "URI imported. Set ignored options manually: {}",
-                parsed.ignored_params.join(", ")
-            )
-        });
+            // A malformed query can put credentials in a parameter name.
+            self.note("Some URI settings were not imported. Review the connection before saving");
+        }
         cx.notify();
     }
 

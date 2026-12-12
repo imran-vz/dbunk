@@ -20,6 +20,8 @@ pub struct ParsedPostgresService {
     pub password: Option<String>,
     pub tls: DevelopmentTlsOptions,
     pub driver_options: DevelopmentDriverOptions,
+    /// A JDBC read-only request can strengthen the native policy.
+    pub read_only: bool,
 }
 
 impl fmt::Debug for ParsedPostgresService {
@@ -32,15 +34,21 @@ impl fmt::Debug for ParsedPostgresService {
 /// Synchronous, for the host's blocking executor. Reject symlinks on Unix,
 /// devices and oversized files using the same opened-file guard as native TLS.
 pub fn read_postgres_service(path: &Path, service: &str) -> Result<ParsedPostgresService, String> {
+    parse_postgres_service(&read_text(path)?, service)
+}
+
+pub(super) fn read_text(path: &Path) -> Result<String, String> {
     let bytes = crate::postgres::tls::native::read_regular(path)
         .map_err(|_| "Choose a readable regular service file of at most 1 MiB")?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "Service file must be UTF-8")?;
-    parse_postgres_service(text, service)
+    String::from_utf8(bytes).map_err(|_| "Service file must be UTF-8".into())
 }
 
 /// INI section names are case sensitive. Values are literal text after the
 /// first '='. In particular '#' only starts a comment at the start of a line.
-fn section<'a>(text: &'a str, service: &str) -> Result<HashMap<&'a str, &'a str>, String> {
+pub(super) fn section<'a>(
+    text: &'a str,
+    service: &str,
+) -> Result<HashMap<&'a str, &'a str>, String> {
     if text.len() > MAX_FILE_BYTES {
         return Err("Service file exceeds 1 MiB".into());
     }
@@ -90,45 +98,7 @@ fn section<'a>(text: &'a str, service: &str) -> Result<HashMap<&'a str, &'a str>
         if value.chars().any(char::is_control) {
             return Err(format!("Control character on service file line {number}"));
         }
-        match (key, value) {
-            (
-                "host"
-                | "hostaddr"
-                | "port"
-                | "dbname"
-                | "user"
-                | "password"
-                | "sslmode"
-                | "sslrootcert"
-                | "sslcert"
-                | "sslkey"
-                | "target_session_attrs"
-                | "load_balance_hosts"
-                | "channel_binding"
-                | "application_name"
-                | "fallback_application_name"
-                | "connect_timeout"
-                | "keepalives_idle",
-                _,
-            ) => {}
-            // These settings already match the native driver.
-            ("sslnegotiation", "postgres")
-            | ("sslsni", "1")
-            | ("gssencmode", "disable")
-            | ("sslcompression", "0")
-            | ("ssl_min_protocol_version", "TLSv1.2")
-            | ("sslcertmode", "allow") => {}
-            ("client_encoding", name)
-                if name.eq_ignore_ascii_case("UTF8") || name.eq_ignore_ascii_case("UTF-8") => {}
-            ("passfile" | "service" | "servicefile" | "options" | "sslpassword", _) => {
-                return Err(format!("External credentials, nested services and startup options are unsupported (line {number})"));
-            }
-            _ => {
-                return Err(format!(
-                    "Unsupported PostgreSQL service setting on line {number}"
-                ))
-            }
-        }
+        check_option(key, value).map_err(|reason| format!("{reason} (line {number})"))?;
         if values.insert(key, value).is_some() {
             return Err(format!("Duplicate service setting on line {number}"));
         }
@@ -139,10 +109,66 @@ fn section<'a>(text: &'a str, service: &str) -> Result<HashMap<&'a str, &'a str>
     Ok(values)
 }
 
+// Never echo a pasted option name or value. Unknown keys may contain secrets.
+pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
+    match (key, value) {
+        (
+            "host"
+            | "hostaddr"
+            | "port"
+            | "dbname"
+            | "user"
+            | "password"
+            | "sslmode"
+            | "sslrootcert"
+            | "sslcert"
+            | "sslkey"
+            | "target_session_attrs"
+            | "load_balance_hosts"
+            | "channel_binding"
+            | "application_name"
+            | "fallback_application_name"
+            | "connect_timeout"
+            | "keepalives_idle",
+            _,
+        ) => Ok(()),
+        // These settings already match the native driver.
+        ("sslnegotiation", "postgres")
+        | ("sslsni", "1")
+        | ("gssencmode", "disable")
+        | ("sslcompression", "0")
+        | ("ssl_min_protocol_version", "TLSv1.2")
+        | ("sslcertmode", "allow") => Ok(()),
+        ("client_encoding", name)
+            if name.eq_ignore_ascii_case("UTF8") || name.eq_ignore_ascii_case("UTF-8") =>
+        {
+            Ok(())
+        }
+        ("passfile" | "service" | "servicefile" | "options" | "sslpassword", _) => {
+            Err("External credentials, nested services and raw startup options are unsupported")
+        }
+        _ if [
+            "ssl",
+            "gss",
+            "require_auth",
+            "kerberos",
+            "krb",
+            "oauth",
+            "socket",
+        ]
+        .into_iter()
+        .any(|prefix| key.starts_with(prefix)) =>
+        {
+            Err("Unsupported PostgreSQL TLS, authentication or socket option")
+        }
+        _ => Err("Unsupported PostgreSQL connection option. Check the pasted settings"),
+    }
+}
+
 fn certificate_path(value: Option<&str>) -> Result<Option<String>, String> {
     value
         .map(|path| {
-            if path.len() > 4096 || !Path::new(path).is_absolute() {
+            if path.len() > 4096 || path.trim() != path || !Path::new(path).is_absolute() {
                 return Err("Use absolute TLS file paths of up to 4096 bytes".into());
             }
             Ok(path.to_owned())
@@ -154,7 +180,7 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
     use DevelopmentTlsMode::*;
     let root = values.get("sslrootcert").copied();
     let mut mode = match values.get("sslmode") {
-        Some(name) => parse_tls(name).ok_or("Unsupported PostgreSQL sslmode in service file")?,
+        Some(name) => parse_tls(name).ok_or("Unsupported PostgreSQL sslmode")?,
         None if root == Some("system") => VerifyFull,
         None => Prefer,
     };
@@ -177,7 +203,7 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
     let client_cert_path = certificate_path(values.get("sslcert").copied())?;
     let client_key_path = certificate_path(values.get("sslkey").copied())?;
     if client_cert_path.is_some() != client_key_path.is_some() {
-        return Err("Specify both sslcert and sslkey in the selected service".into());
+        return Err("Specify both sslcert and sslkey".into());
     }
     if mode == Disable && client_cert_path.is_some() {
         return Err("Client certificates require TLS".into());
@@ -205,9 +231,12 @@ pub fn parse_postgres_service(
     contents: &str,
     service: &str,
 ) -> Result<ParsedPostgresService, String> {
-    let values = section(contents, service)?;
+    parse_options(&section(contents, service)?)
+}
+
+pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgresService, String> {
     let get = |key: &str| values.get(key).copied();
-    let mut tls = transport(&values)?;
+    let mut tls = transport(values)?;
     let hosts = get("host");
     let addresses = get("hostaddr");
     if let (Some(host), Some(addr)) = (hosts, addresses) {
@@ -221,7 +250,7 @@ pub fn parse_postgres_service(
     }
     let endpoints = addresses
         .or(hosts)
-        .ok_or("Specify a host or hostaddr in the selected service")?;
+        .ok_or("Specify a PostgreSQL host or hostaddr")?;
     if addresses.is_some()
         && endpoints
             .split(',')
@@ -268,17 +297,17 @@ pub fn parse_postgres_service(
     let user = get("user").unwrap_or_default();
     let database = get("dbname").unwrap_or_default();
     if user.len() > MAX_FIELD_BYTES || database.len() > MAX_FIELD_BYTES {
-        return Err("Service user and database must each fit 256 bytes".into());
+        return Err("PostgreSQL user and database must each fit 256 bytes".into());
     }
     let password = get("password").filter(|v| !v.is_empty());
     if password.is_some_and(|s| s.len() > MAX_PASSWORD_BYTES) {
-        return Err("Service password exceeds 4096 bytes".into());
+        return Err("PostgreSQL password exceeds 4096 bytes".into());
     }
     let connect_timeout_ms = get("connect_timeout")
         .map(|value| {
             seconds(value)?
                 .checked_mul(1000)
-                .ok_or_else(|| "Service timeout is too large".to_string())
+                .ok_or_else(|| "PostgreSQL timeout is too large".to_string())
         })
         .transpose()?;
     Ok(ParsedPostgresService {
@@ -288,6 +317,7 @@ pub fn parse_postgres_service(
         database: database.into(),
         password: password.map(str::to_owned),
         tls,
+        read_only: false,
         driver_options: DevelopmentDriverOptions {
             alternate_hosts,
             target_session_attrs: target_session_attrs.map(str::to_owned),
