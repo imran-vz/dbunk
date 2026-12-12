@@ -4,9 +4,11 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-The six tabular engines support reviewed edits and whole-table export. Export compares table structures and suggests eligible nullable column additions. File tools compare CSV or TSV exports by key and convert them to INSERT scripts without retaining every row. Redis supports standalone sockets, Cluster routing, Sentinel primary checks and reviewed RedisJSON edits.
+The six tabular engines support reviewed edits and whole-table export. Export compares up to 64 tables per side and suggests eligible nullable column additions. File tools compare CSV or TSV exports by key and convert them to INSERT scripts without retaining every row. Redis supports standalone sockets, Cluster routing, Sentinel primary checks and reviewed RedisJSON edits.
 
-Remaining work includes automated multi-batch imports across engines, multi-object schema synchronization, additional module editors and deeper administration tools. PostgreSQL GSSAPI, TDS 8 strict encryption, Always Encrypted and Cassandra cloud bundles remain open. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) cover local servers. Azure CLI, VM managed identity, enterprise Kerberos and managed deployments still need environment-specific verification.
+Connection options now include PostgreSQL Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with a local Java keystore and Cassandra secure connect bundles. Five engines have read-only tools for inspecting server state and metadata.
+
+Remaining work includes automatic multi-batch imports, schema synchronization beyond additive column previews, additional Redis module editors, vault and enclave providers for Always Encrypted, and wider native type support. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) cover local servers. Azure CLI, VM managed identity, enterprise Kerberos and managed deployments still need environment-specific verification.
 
 ## Historical PostgreSQL baseline
 

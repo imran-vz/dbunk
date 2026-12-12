@@ -52,9 +52,15 @@ This is a narrower fallback than [libpq Allow](https://www.postgresql.org/docs/c
 
 Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH.
 
+**Kerberos ticket** uses the active macOS ticket for mutual GSSAPI authentication on the dedicated driver. Enter the PostgreSQL user, the full DNS name and the service name (usually `postgres`). The connection requires Verify full, a single direct host and a matching service principal. Leave the password, client certificate and hostname override empty. You can supply a trusted root. Switching to ticket authentication removes the saved password. Use another profile for SQLx pool operations and backup or restore. Required SCRAM channel binding and GSS transport encryption are separate features and cannot be combined with this mode.
+
 ## MySQL and MariaDB
 
 Choose TCP or an absolute Unix socket path. Enter alternate TCP hosts as `db-b.example:3307,db-c.example`. A socket and an SSH route cannot be combined. With **Verify identity**, use the DNS name on the certificate even if the TCP route is a local forward. **Preferred** permits plaintext when TLS is unavailable.
+
+Use **Randomize host order** to distribute new connections across candidates. **Target** accepts `any`, `read-only` or `read-write`. For example, `mysql://db1.example,db2.example:3307/orders?load_balance_hosts=random&target_session_attrs=read-only` chooses a server whose global read-only setting is on. Role selection is checked at login. It does not continuously track role changes or enforce permissions.
+
+Authentication or TLS failure stops the search. User statements are never replayed. For routing, use direct TCP without a Unix socket or SSH. Seed jobs and older pooled operations reject routing options they cannot enforce.
 
 Use a matching UTF-8 character set and collation. Session settings include a time zone such as `+05:30`, a comma-separated SQL mode such as `STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION`, transaction isolation and the InnoDB lock wait in seconds. Some SQL modes restrict visual schema editing. Seed jobs apply their own strict session settings.
 
@@ -96,19 +102,41 @@ Open a RedisJSON key to inspect up to 256 KiB. Review a replacement of up to 64 
 
 Enter a host and TCP port, or enter `host\instance` and clear Port for discovery. SSH requires a fixed TCP port. Choose SQL credentials, a supplied Microsoft Entra token or the current macOS Kerberos ticket. Kerberos needs a fully qualified service name. Kerberos and Azure redirects both require verified TLS and a direct connection.
 
+**Strict encryption (TDS 8.0)** starts verified TLS before the SQL Server handshake. It accepts `Encrypt=Strict` in an imported profile. Use a server that supports [TDS 8.0](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tds-8-and-tls-1-3). A custom CA file can contain a PEM bundle or one DER root. Custom roots replace system trust. Strict mode refuses an unverified certificate or an older protocol.
+
 **Azure CLI** uses the active local [Azure CLI account](https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-get-access-token) to obtain a token on each new connection. Use a direct public `*.database.windows.net` logical server on port 1433 with system trust and verified TLS. Leave the login and password empty. A pasted token must be replaced manually when it expires.
 
 **Managed identity** requests a token from [Azure VM metadata](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token) on the machine running the app. Leave the client ID empty for the system identity or supply a user-assigned client UUID. This requires the same public Azure SQL endpoint and trust settings as Azure CLI. A laptop connected to an Azure VM over SSH cannot borrow its identity.
 
 Set application name, language, date order, transaction isolation and lock timeout in milliseconds as needed. A lock timeout of zero fails immediately on contention. Select the full script to run multiple batches. A line containing `GO 2` repeats the preceding batch twice. The limit is 64 batches including repetitions.
 
+### Always Encrypted
+
+Use **Always Encrypted** to access encrypted columns with the [Microsoft JDBC driver](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver). This option starts a separate Java process per session and needs a local JDK 17 or newer. The app includes the driver. Use a direct SQL login, a fixed TCP port and verified TLS. Choose a local JKS or PKCS#12 keystore, its password and one trusted RSA key alias. The private key and store must use the same password. Replacing the keystore requires fresh credentials.
+
+For an encrypted filter or write, use one statement with positional `?` markers. For example, `SELECT id FROM customers WHERE customer_ref = ?` can filter a deterministically encrypted reference. Choose **Encrypted parameters** and enter a JSON array in marker order.
+
+```json
+[{"sqlType":"nvarchar","value":"sample"}]
+```
+
+Each value must be a string or an explicit JSON null. Types include `int`, `bigint`, `bit`, `nvarchar`, ASCII `varchar`, `uniqueidentifier` and `varbinary` (hex with a `0x` prefix). For integer and bit parameters, use a non-null value. The input accepts up to 256 parameters and 1 MiB. Each parameter requires encryption. A plaintext destination fails the statement.
+
+Parameter values are visible during review and clear after the run. Keep them out of SQL text and query history. Results and exports can include decrypted data. The grid does not edit encrypted columns. Vault providers, Windows certificate stores and secure enclave workflows are unavailable.
+
 ## Cassandra
 
 List contact points as `cql-a.example,cql-b.example:9042`. Set the keyspace, local datacenter, optional rack, consistency and serial consistency. Page size ranges from 1 to 5000 rows. TCP keepalive uses seconds. Choose LZ4, Snappy or no compression.
 
-Use **Contact points only** to restrict routing, or map private addresses to reachable endpoints. For example, `10.0.0.2=127.0.0.1:19042,10.0.0.3=127.0.0.1:29042` maps two peers. Include the seed's advertised IP if it differs from its reachable address. Verified TLS requires a shared certificate name when the IP changes. In verified mode the driver checks certificate identity but does not send DNS SNI. For SSH, use one contact point, turn on **Contact points only** and clear peer mappings.
+Use **Contact points only** to restrict routing, or map private addresses to reachable endpoints. For example, `10.0.0.2=127.0.0.1:19042,10.0.0.3=127.0.0.1:29042` maps two peers. Include the seed's advertised IP if it differs from its reachable address. Verified TLS requires a shared certificate name when the IP changes. Verified TLS sends DNS SNI for named contact points and the configured cluster name. Discovered IP addresses without an override need a matching IP certificate. For SSH, use one contact point, turn on **Contact points only** and clear peer mappings.
+
+For [Astra](https://docs.datastax.com/en/astra-db-serverless/databases/secure-connect-bundle.html), choose **Use secure connect bundle**. Select the original ZIP (up to 1 MiB). Use `token` as the username for an application token. The bundle provides the client identity and trust root. Discovery supplies the datacenter, proxy and node IDs. The app checks the file digest before using a saved token, so replacing the bundle requires saving again with fresh credentials. Use direct access without SSH, peer mappings or separate certificate files. Reconnect to refresh the proxy addresses.
 
 For supported list and set columns, enter a JSON array. For maps, enter a JSON object. The editor also accepts the displayed CQL form. It checks the original collection before replacing the whole value. This can reset individual element TTLs. Empty or nested collections, duplicate map keys and collection primary keys require a separate CQL statement.
+
+## Server tools
+
+In a MySQL, SQLite, ClickHouse, Cassandra or SQL Server query tab, choose **Server tools**. Each command opens an inspectable query in another tab and follows the connection policy. Available results depend on server version, enabled features and catalog permissions.
 
 ## Reviewing changes
 
@@ -148,6 +176,10 @@ File inputs accept UTF-8, plain or gzip, up to 8 GiB each before and after decom
 
 ### Comparing table structures
 
-In **Export**, choose **Structure** and **Pin structure** on the source table. Open the destination table and choose **Compare structure**. The report lists available metadata and omissions. Cross-engine comparisons focus on columns and available primary keys. **Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. Review other changes manually. The preview never runs SQL. Each snapshot can hold 4 MiB of metadata and the combined output can reach 8 MiB.
+In **Export**, choose **Structure**. Leave **Table names** blank to pin the current table, or enter up to 64 names from this namespace. Separate names with commas or enter a JSON array for names containing commas. Choose **Pin structure**.
+
+Open the destination table and choose **Compare structure**. A single pin compares with the current table, even when the names differ. With several pinned tables, a blank destination list reads the same names from the current namespace. You can also supply a different list. A failed catalog read stops the comparison. Tables in only one list need manual review.
+
+**Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. The preview never runs SQL. Each table can hold 4 MiB of metadata, with up to 16 MiB on each side. The report and script together can use 8 MiB. Cross-engine comparisons focus on columns and available primary keys. Catalog reads may reflect different points in time.
 
 [Coverage and limitations](adapter-coverage.html) · [Local driver checks](LOCAL_CHECKS.md#disposable-adapter-checks)

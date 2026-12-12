@@ -22,6 +22,10 @@ kept until the native equivalents are documented.
   PostgreSQL Allow tries plaintext first. Only an initial access rejection
   can trigger one encrypted retry on the selected address. SQLx operations
   refuse this mode.
+  GSSAPI authentication uses a macOS Kerberos ticket over Verify full.
+  SQL Server strict mode requires verified TLS before PRELOGIN. Always
+  Encrypted is a separate JDBC session with a pinned local keystore. Its
+  bound values are ephemeral and participate in the review digest.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
   ClickHouse supports HTTP and native TCP, both with optional verified TLS.
   Redis, SQL Server and Cassandra have explicit TLS and verification switches.
@@ -113,7 +117,7 @@ kept until the native equivalents are documented.
   retained grid. Compare matches exact, non-null keys. A destination can
   stage the pin as an editable insert, subject to its own write policy.
   The pin does not retain a connection handle. Treat the values as sensitive.
-- **Pinned structure** holds a bounded snapshot of one table's catalog
+- **Pinned structure** holds bounded snapshots of up to 64 tables' catalog
   metadata. The comparison reports unavailable categories. A migration
   preview can suggest adding nullable columns in the same dialect. It
   cannot execute DDL.
