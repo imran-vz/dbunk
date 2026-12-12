@@ -591,6 +591,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.sql_strict
                 || o.sql_vault_key.is_some()
                 || o.sql_vault_tenant.is_some()
+                || o.sql_vault_identity.is_some()
                 || o.sql_enclave_hgs.is_some()
                 || o.sql_keystore.is_some()
                 || o.sql_key_alias.is_some()

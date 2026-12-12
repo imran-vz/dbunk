@@ -332,7 +332,7 @@ impl Toggles {
         }
         match key {
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
-            | "sql-vault-tenant" | "sql-enclave-hgs" => self.always_encrypted,
+            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" => self.always_encrypted,
             "pg-kerberos" => self.pg_ticket,
             "pg-negotiation" | "channel-binding" | "root-cert"
                 if engine == Engine::Postgres && self.pg_gss_encryption =>
@@ -491,7 +491,7 @@ impl Engine {
             }
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
-            | "sql-vault-tenant" | "sql-enclave-hgs" | "sql-app" | "sql-language"
+            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" | "sql-app" | "sql-language"
             | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
             "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
@@ -690,6 +690,7 @@ pub(super) fn initial_values(
         ("transaction-isolation", &options.transaction_isolation),
         ("sql-vault-key", &options.sql_vault_key),
         ("sql-vault-tenant", &options.sql_vault_tenant),
+        ("sql-vault-identity", &options.sql_vault_identity),
         ("sql-enclave-hgs", &options.sql_enclave_hgs),
         ("sql-keystore", &options.sql_keystore),
         ("sql-key-alias", &options.sql_key_alias),
@@ -778,7 +779,8 @@ pub(super) fn input(
             return Err("Always Encrypted requires a direct connection".into());
         }
         let vault = !value("sql-vault-key").trim().is_empty()
-            || !value("sql-vault-tenant").trim().is_empty();
+            || !value("sql-vault-tenant").trim().is_empty()
+            || !value("sql-vault-identity").trim().is_empty();
         if vault {
             if !value("sql-keystore").trim().is_empty()
                 || !value("sql-key-alias").trim().is_empty()
@@ -943,6 +945,7 @@ pub(super) fn input(
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
         sql_vault_key: optional("sql-vault-key"),
         sql_vault_tenant: optional("sql-vault-tenant"),
+        sql_vault_identity: optional("sql-vault-identity"),
         sql_enclave_hgs: optional("sql-enclave-hgs"),
         sql_keystore: optional("sql-keystore"),
         sql_key_alias: optional("sql-key-alias"),
@@ -1376,6 +1379,7 @@ mod tests {
             ("user", "reader"),
             ("sql-vault-key", key),
             ("sql-vault-tenant", "86afdbe9-8ae1-43c7-a8da-d473791f7806"),
+            ("sql-vault-identity", "system"),
             ("sql-enclave-hgs", hgs),
         ];
         let mut toggles = Toggles::default();
@@ -1383,6 +1387,7 @@ mod tests {
         let saved = input(Engine::SqlServer, values(&fields), policy(), toggles, None).unwrap();
         assert!(Toggles::from_settings(&saved).always_encrypted);
         let restored = initial_values(&saved);
+        assert!(restored.contains(&("sql-vault-identity", "system".to_owned())));
         assert!(restored.contains(&("sql-vault-key", key.to_owned())));
         assert!(restored.contains(&("sql-enclave-hgs", hgs.to_owned())));
         let mut conflict = fields.to_vec();
@@ -1406,6 +1411,7 @@ mod tests {
         assert!(
             off.options.sql_vault_key.is_none()
                 && off.options.sql_vault_tenant.is_none()
+                && off.options.sql_vault_identity.is_none()
                 && off.options.sql_enclave_hgs.is_none()
         );
     }

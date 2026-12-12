@@ -691,6 +691,7 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.sql_strict != b.sql_strict
             || a.sql_vault_key != b.sql_vault_key
             || a.sql_vault_tenant != b.sql_vault_tenant
+            || a.sql_vault_identity != b.sql_vault_identity
             || a.sql_enclave_hgs != b.sql_enclave_hgs
             || a.sql_keystore != b.sql_keystore
             || a.sql_keystore_sha256 != b.sql_keystore_sha256

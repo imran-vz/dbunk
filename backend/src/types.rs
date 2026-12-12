@@ -647,6 +647,7 @@ pub struct AdapterOptions {
     pub sql_strict: bool,
     pub sql_vault_key: Option<String>,
     pub sql_vault_tenant: Option<String>,
+    pub sql_vault_identity: Option<String>,
     pub sql_enclave_hgs: Option<String>,
     pub sql_keystore: Option<String>,
     pub sql_keystore_sha256: Option<String>,

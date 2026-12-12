@@ -602,6 +602,7 @@ impl Form {
                 "sql-key-password",
                 "sql-vault-key",
                 "sql-vault-tenant",
+                "sql-vault-identity",
                 "sql-enclave-hgs",
             ] {
                 if let Some(f) = field(self, key) {
@@ -677,7 +678,7 @@ impl Form {
                 "SSH requires one host, a separate port and Contact points only.",
             ));
         } else if engine == Engine::SqlServer && self.toggles.always_encrypted {
-            section=section.child(hint("Choose a local keystore or Azure Key Vault via Azure CLI. Requires JDK 17+. Decrypted values appear in results and exports."));
+            section=section.child(hint("Choose a local keystore or Azure Key Vault with Azure CLI (default) or an Azure VM identity. Requires JDK 17+. Decrypted values appear in results and exports."));
         } else if engine == Engine::SqlServer && self.toggles.managed_identity {
             section = section.child(hint(
                 "Uses this Azure VM’s identity to connect directly to Azure SQL. Leave the client ID blank for the system identity.",

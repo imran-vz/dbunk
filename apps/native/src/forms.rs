@@ -413,6 +413,7 @@ impl Form {
                 String::new(),
             ),
             ("sql-vault-tenant", "Azure tenant ID", String::new()),
+            ("sql-vault-identity", "Vault VM identity (system or client ID)", String::new()),
             (
                 "sql-enclave-hgs",
                 "Enclave attestation URL (HGS)",
@@ -865,6 +866,7 @@ impl Form {
             "sql-key-alias",
             "sql-vault-key",
             "sql-vault-tenant",
+            "sql-vault-identity",
             "sql-enclave-hgs",
             "sql-key-password",
             "attachment-keys",
