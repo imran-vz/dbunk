@@ -50,7 +50,7 @@ impl Style {
 }
 
 fn decimal(mut digits: String, scale: usize) -> Result<String, Error> {
-    if scale > 76 {
+    if scale > 153 {
         return Err(protocol("Invalid ClickHouse decimal scale"));
     }
     if scale > 0 {
@@ -138,14 +138,18 @@ async fn scalar(input: &mut Reader<'_>, ty: &Type, strict: bool) -> Result<Strin
             options
                 .iter()
                 .find(|(_, id)| *id == n)
-                .map_or_else(|| n.to_string(), |(value, _)| value.clone())
+                .map(|(value, _)| value.clone())
+                .or_else(|| (!strict).then(|| n.to_string()))
+                .ok_or_else(|| protocol("Unknown ClickHouse enum value"))?
         }
         Type::Enum16(options) => {
             let n = input.read_i16_le().await?;
             options
                 .iter()
                 .find(|(_, id)| *id == n)
-                .map_or_else(|| n.to_string(), |(value, _)| value.clone())
+                .map(|(value, _)| value.clone())
+                .or_else(|| (!strict).then(|| n.to_string()))
+                .ok_or_else(|| protocol("Unknown ClickHouse enum value"))?
         }
         _ => {
             return Err(protocol(
@@ -178,6 +182,13 @@ fn clock(raw: i64, scale: usize) -> String {
 async fn leaf(input: &mut Reader<'_>, ty: &Layout, strict: bool) -> Result<String, Error> {
     Ok(match ty {
         Layout::Scalar(ty) => scalar(input, ty, strict).await?,
+        Layout::UInt512 => BigUint::from_bytes_le(&bytes(input, 64).await?).to_string(),
+        Layout::Int512 => BigInt::from_signed_bytes_le(&bytes(input, 64).await?).to_string(),
+        Layout::Decimal512(scale) => decimal(
+            BigInt::from_signed_bytes_le(&bytes(input, 64).await?).to_string(),
+            *scale,
+        )?,
+
         Layout::JsonText => {
             let len = var(input).await?;
             // Keep the original numeric spelling, duplicate keys and order.
@@ -209,6 +220,7 @@ fn column<'a>(
     count: usize,
     remaining: &'a mut usize,
     style: Style,
+    zone: Option<klickhouse::Tz>,
 ) -> BoxFuture<'a, Result<Cells, Error>> {
     Box::pin(async move {
         if count == 0 {
@@ -220,7 +232,7 @@ fn column<'a>(
             if nulls.iter().any(|&flag| flag > 1) {
                 return Err(protocol("Invalid ClickHouse NULL marker"));
             }
-            let mut cells = column(input, inner, count, remaining, style).await?;
+            let mut cells = column(input, inner, count, remaining, style, zone).await?;
             for (value, flag) in cells.iter_mut().zip(nulls) {
                 if flag != 0 {
                     *value = None;
@@ -232,6 +244,14 @@ fn column<'a>(
             remaining,
             count.saturating_mul(std::mem::size_of::<Option<String>>()),
         )?;
+        if let Layout::Object {
+            fields,
+            typed,
+            shared,
+        } = ty
+        {
+            return object::decode(input, fields, *typed, *shared, count, remaining, zone).await;
+        }
         let mut values = Vec::with_capacity(count);
         match ty {
             Layout::Nothing => {
@@ -250,7 +270,8 @@ fn column<'a>(
                     }
                     let keys = usize::try_from(input.read_u64_le().await?)
                         .map_err(|_| protocol("Oversized ClickHouse dictionary"))?;
-                    let dictionary = column(input, dictionary_type, keys, remaining, style).await?;
+                    let dictionary =
+                        column(input, dictionary_type, keys, remaining, style, zone).await?;
                     let indices = input.read_u64_le().await?;
                     if indices == 0 || indices > (count - values.len()) as u64 {
                         return Err(protocol("Invalid ClickHouse dictionary size"));
@@ -292,11 +313,11 @@ fn column<'a>(
                     offsets.push(total..end);
                     total = end;
                 }
-                let items = column(input, inner, total, remaining, style.nested()).await?;
+                let items = column(input, inner, total, remaining, style.nested(), zone).await?;
                 let mapped = if let Layout::Map(_, value) = ty {
                     Some((
                         value.quoted(),
-                        column(input, value, total, remaining, style.nested()).await?,
+                        column(input, value, total, remaining, style.nested(), zone).await?,
                     ))
                 } else {
                     None
@@ -350,7 +371,8 @@ fn column<'a>(
                     if let Some(key) = &key {
                         charge(remaining, (key.len() + 1).saturating_mul(count))?;
                     }
-                    let cells = column(input, field, count, remaining, style.nested()).await?;
+                    let cells =
+                        column(input, field, count, remaining, style.nested(), zone).await?;
                     for (out, value) in values.iter_mut().flatten().zip(cells) {
                         if index > 0 {
                             out.push(',');
@@ -366,27 +388,9 @@ fn column<'a>(
                     tuple.push(close);
                 }
             }
-            Layout::Object {
-                fields,
-                typed,
-                shared,
-            } => {
-                object::decode(
-                    input,
-                    fields,
-                    *typed,
-                    *shared,
-                    count,
-                    remaining,
-                    &mut values,
-                )
-                .await?;
-            }
             Layout::Shared => {
                 for _ in 0..count {
-                    values.push(Some(
-                        shared::value(input, remaining, style != Style::Cell).await?,
-                    ));
+                    values.push(Some(shared::value(input, remaining, style, zone).await?));
                 }
             }
             Layout::Variant(types, encoding) => {
@@ -403,7 +407,11 @@ fn column<'a>(
                 // Each alternative is one dense, independently typed stream.
                 let mut streams = Vec::with_capacity(types.len());
                 for (item, n) in types.iter().zip(sizes) {
-                    streams.push(column(input, item, n, remaining, style).await?.into_iter());
+                    streams.push(
+                        column(input, item, n, remaining, style, zone)
+                            .await?
+                            .into_iter(),
+                    );
                 }
                 for tag in tags {
                     if tag == 255 {
@@ -520,7 +528,7 @@ pub(super) async fn read(
             continue;
         }
         prefix::read(input, &mut ty, remaining, zone, 0).await?;
-        let cells = column(input, &ty, count, remaining, Style::Cell).await?;
+        let cells = column(input, &ty, count, remaining, Style::Cell, zone).await?;
         for (row, value) in rows.rows[start..].iter_mut().zip(cells) {
             row.push(value);
         }

@@ -5,9 +5,9 @@ use std::{mem::size_of, sync::Arc};
 use tokio::io::AsyncReadExt;
 
 type Path = Arc<[String]>;
-type Entry = (Path, String);
+pub(super) type Entry = (Path, String);
 
-fn path(name: &str, remaining: &mut usize) -> Result<Path, Error> {
+pub(super) fn path(name: &str, remaining: &mut usize) -> Result<Path, Error> {
     let parts = name.split('.').count();
     if parts > 32 {
         return Err(protocol("Excessive ClickHouse JSON path depth"));
@@ -24,7 +24,7 @@ fn path(name: &str, remaining: &mut usize) -> Result<Path, Error> {
         .map(Into::into)
 }
 
-fn render(entries: &mut [Entry], remaining: &mut usize) -> Result<String, Error> {
+pub(super) fn render(entries: &mut [Entry], remaining: &mut usize) -> Result<String, Error> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     charge(remaining, 2)?;
     let mut out = String::from("{");
@@ -76,6 +76,7 @@ async fn overflow(
     input: &mut Reader<'_>,
     rows: &mut [Vec<Entry>],
     remaining: &mut usize,
+    zone: Option<klickhouse::Tz>,
 ) -> Result<(), Error> {
     // The shared stream is Array(Tuple(path String, value String)). All
     // offsets precede all paths, followed by type-prefixed binary values.
@@ -101,7 +102,10 @@ async fn overflow(
     let mut paths = paths.into_iter();
     for (row, len) in rows.iter_mut().zip(offsets) {
         for key in paths.by_ref().take(len) {
-            row.push((key, shared::value(input, remaining, true).await?));
+            row.push((
+                key,
+                shared::value(input, remaining, super::Style::Document, zone).await?,
+            ));
         }
     }
     Ok(())
@@ -114,13 +118,13 @@ pub(super) async fn decode(
     shared: bool,
     count: usize,
     remaining: &mut usize,
-    values: &mut Cells,
-) -> Result<(), Error> {
+    zone: Option<klickhouse::Tz>,
+) -> Result<Cells, Error> {
     charge(remaining, count * size_of::<Vec<Entry>>())?;
     let mut rows = vec![Vec::new(); count];
     for (index, (name, ty)) in fields.iter().enumerate() {
         let key = path(name, remaining)?;
-        let items = column(input, ty, count, remaining, super::Style::Document).await?;
+        let items = column(input, ty, count, remaining, super::Style::Document, zone).await?;
         for (row, cell) in rows.iter_mut().zip(items) {
             // A NULL discriminator means that dynamic path is absent.
             // A declared Nullable path still has a value in every row.
@@ -138,10 +142,11 @@ pub(super) async fn decode(
         }
     }
     if shared {
-        overflow(input, &mut rows, remaining).await?;
+        overflow(input, &mut rows, remaining, zone).await?;
     }
+    let mut values = Vec::with_capacity(count);
     for mut row in rows {
         values.push(Some(render(&mut row, remaining)?));
     }
-    Ok(())
+    Ok(values)
 }

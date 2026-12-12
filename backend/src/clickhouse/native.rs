@@ -329,6 +329,7 @@ pub(super) async fn query(
 mod tests {
     use super::*;
     mod dynamic;
+    mod overflow;
 
     fn config() -> ClickHouseStoredConnection {
         serde_json::from_value(serde_json::json!({

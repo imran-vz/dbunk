@@ -18,6 +18,9 @@ pub(super) enum Encoding {
 
 pub(super) enum Layout {
     Scalar(Type),
+    UInt512,
+    Int512,
+    Decimal512(usize),
     Date32,
     Bool,
     Time(Option<usize>),
@@ -164,6 +167,16 @@ impl Layout {
         let child = |s: &str| Self::decode(s, zone, depth + 1);
         let boxed = |s: &str| child(s).map(Box::new);
         let ty = match (name, args.as_deref()) {
+            ("UInt512", None) => Self::UInt512,
+            ("Int512", None) => Self::Int512,
+            ("Decimal512", Some([scale])) => {
+                let scale = scale
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|s| *s <= 153)
+                    .ok_or_else(invalid)?;
+                Self::Decimal512(scale)
+            }
             ("Date32", None) => Self::Date32,
             ("Enum8", Some(entries)) => Self::Scalar(Type::Enum8(super::labels::parse(entries)?)),
             ("Enum16", Some(entries)) => Self::Scalar(Type::Enum16(super::labels::parse(entries)?)),
@@ -178,6 +191,7 @@ impl Layout {
                     10..=18 => Type::Decimal64(scale),
                     19..=38 => Type::Decimal128(scale),
                     39..=76 => Type::Decimal256(scale),
+                    77..=153 => return Ok(Self::Decimal512(scale)),
                     _ => return Err(invalid()),
                 })
             }
