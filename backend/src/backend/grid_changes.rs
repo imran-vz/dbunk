@@ -5,7 +5,7 @@ mod session;
 mod stream;
 pub use session::{Approved, Driver};
 use std::collections::HashSet;
-pub use stream::{FileImport, ImportPage};
+pub use stream::{FileImport, ImportPage, TablePin};
 use uuid::Uuid;
 
 pub(crate) const IMPORT_ROWS: usize = 10_000;

@@ -1,12 +1,14 @@
 //! A review of the entire selected file. Read it once, validate every batch
 //! using the actual database driver, and retain only an authenticated,
 //! encrypted temporary spool. Never reopen a user path during apply.
+mod pin;
 use super::{Action, Approved, Change, Driver, Outcome};
 use crate::backend::{dataset, delimited, result_files::Cancellation};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
+pub use pin::TablePin;
 use rand::{rngs::OsRng, RngCore};
 use std::{
     fs::File,
@@ -124,6 +126,11 @@ fn check(cancel: &Cancellation) -> Result<(), String> {
     }
 }
 
+enum Source<'a> {
+    File(&'a Path, bool),
+    Pin(&'a TablePin),
+}
+
 impl FileImport {
     /// Called on an owned blocking file worker, never on the UI or async executor.
     pub fn review(
@@ -132,6 +139,42 @@ impl FileImport {
         table: String,
         path: &Path,
         tab: bool,
+        selection: &str,
+        cancel: &Cancellation,
+    ) -> Result<Self, String> {
+        Self::stage(
+            driver,
+            namespace,
+            table,
+            Source::File(path, tab),
+            selection,
+            cancel,
+        )
+    }
+
+    pub fn review_pin(
+        driver: Driver,
+        namespace: String,
+        table: String,
+        pin: &TablePin,
+        selection: &str,
+        cancel: &Cancellation,
+    ) -> Result<Self, String> {
+        Self::stage(
+            driver,
+            namespace,
+            table,
+            Source::Pin(pin),
+            selection,
+            cancel,
+        )
+    }
+
+    fn stage(
+        driver: Driver,
+        namespace: String,
+        table: String,
+        source: Source<'_>,
         selection: &str,
         cancel: &Cancellation,
     ) -> Result<Self, String> {
@@ -170,7 +213,7 @@ impl FileImport {
             Ok(())
         };
         let range = delimited::record_range(selection, 50_000_000)?;
-        dataset::visit_import(path, tab, range, cancel, |columns, number, row| {
+        let visit = |columns: &[String], number: u64, row: Vec<Option<String>>| {
             if destination.columns.is_empty() {
                 destination.columns = columns.to_vec();
             }
@@ -192,7 +235,11 @@ impl FileImport {
             bytes += size;
             rows.push(row);
             Ok(())
-        })?;
+        };
+        match source {
+            Source::File(path, tab) => dataset::visit_import(path, tab, range, cancel, visit),
+            Source::Pin(pin) => pin.visit(range, cancel, visit),
+        }?;
         if !rows.is_empty() {
             stage(&destination, first, rows)?;
         }

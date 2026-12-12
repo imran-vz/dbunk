@@ -40,6 +40,7 @@ enum Action {
     Header,
     Pick,
     Inspect,
+    InspectPin,
     LoadInspection,
     Review,
     Begin,
@@ -60,7 +61,7 @@ enum Action {
     ReleaseInspection,
     Delimiter(&'static str),
 }
-const ACTIONS: [(Action, &str); 30] = [
+const ACTIONS: [(Action, &str); 31] = [
     (Action::Import, "Import CSV"),
     (Action::Export, "Export CSV"),
     (Action::Header, "Header row"),
@@ -91,6 +92,7 @@ const ACTIONS: [(Action, &str); 30] = [
     (Action::Xlsx, "Import XLSX"),
     (Action::LoadWorkbook, "Load workbook sheets"),
     (Action::SelectSheet, "Inspect selected sheet"),
+    (Action::InspectPin, "Inspect pinned table"),
 ];
 pub struct CsvTransferView {
     host: Arc<Host>,
@@ -632,16 +634,23 @@ impl CsvTransferView {
                     })
             }
             Action::ReleaseInspection => !store.busy() && self.inspection.is_some(),
+            Action::InspectPin => {
+                self.enabled(Action::Inspect, cx)
+                    && self
+                        .setup
+                        .as_ref()
+                        .is_some_and(|s| !s.xlsx() && s.direction() == CsvDirection::Import)
+                    && self.host.pinned_table.lock().unwrap().is_some()
+            }
             Action::Inspect => {
                 self.setup_enabled(cx) && store.observation_current() && self.fields.len() == 6
             }
             Action::Review => {
                 self.setup_enabled(cx)
                     && self.inspection_data(cx).is_some()
-                    && self
-                        .setup
-                        .as_ref()
-                        .is_some_and(|setup| setup.path().is_some())
+                    && self.setup.as_ref().is_some_and(|setup| {
+                        setup.direction() == CsvDirection::Import || setup.path().is_some()
+                    })
             }
             Action::Begin => {
                 !store.busy() && store.review().is_some() && self.current_review(cx).is_some()
@@ -728,7 +737,9 @@ impl CsvTransferView {
                 };
                 Ok(())
             }
-            Action::Inspect => self.inspect(window, cx),
+            Action::Inspect | Action::InspectPin => {
+                self.inspect(matches!(action, Action::InspectPin), window, cx)
+            }
             Action::LoadInspection => {
                 if let Some((id, _)) = &self.inspection {
                     let id = *id;
@@ -812,10 +823,33 @@ impl CsvTransferView {
         self.freeze_fields(cx);
         cx.notify();
     }
-    fn inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+    fn inspect(
+        &mut self,
+        pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
         self.sync_fields(window, cx)?;
         let setup = self.setup.as_ref().unwrap();
-        let intent = setup.inspection_intent()?;
+        let intent = if pinned {
+            let pin = self
+                .host
+                .pinned_table
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("Pin a whole table in Export first")?;
+            let target = setup.target().cloned().ok_or("Choose a schema and table")?;
+            CsvInspectionIntent::pinned(
+                pin.snapshot.clone(),
+                format!("Pinned {}", pin.label),
+                target,
+                setup.options().clone(),
+            )
+            .map_err(|_| "Invalid pinned table or conversion settings")?
+        } else {
+            setup.inspection_intent()?
+        };
         let connection = setup.connection().to_owned();
         let token = setup.token();
         let owner = self.owner.as_ref().ok_or("CSV setup owner unavailable")?;

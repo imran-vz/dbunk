@@ -19,13 +19,14 @@ pub(super) struct Whole {
     pub(super) namespace: String,
     pub(super) table: String,
     pub(super) format: usize,
+    pub(super) compression: ExportCompression,
 }
 
 impl Whole {
     pub(super) fn parquet(&self) -> bool {
         matches!(FORMATS[self.format].0, StreamFormat::Parquet)
     }
-    async fn read(self, sink: table_stream::Sink) -> Result<(), String> {
+    pub(super) async fn read(self, sink: table_stream::Sink) -> Result<(), String> {
         let Self {
             session,
             namespace,
@@ -57,6 +58,9 @@ impl ExportView {
     pub(super) fn next_stream_format(&mut self) {
         if let Some(whole) = &mut self.whole {
             whole.format = (whole.format + 1) % FORMATS.len();
+            if whole.parquet() && whole.compression == ExportCompression::Gzip {
+                whole.compression = ExportCompression::None;
+            }
         }
     }
     pub(super) fn whole_body(&self, cx: &Context<Self>) -> gpui::Div {
@@ -64,7 +68,7 @@ impl ExportView {
             return div();
         };
         let (_, ext) = FORMATS[whole.format];
-        let compression = self.compression_name();
+        let compression = whole.compression.label(whole.parquet());
         let notes = if ext == "parquet" {
             "Parquet · Nullable UTF-8 text columns with Snappy compression."
         } else if ext == "xml" {
@@ -119,8 +123,8 @@ impl ExportView {
             return;
         };
         let (format, ext) = FORMATS[whole.format];
-        let gzip = self.gzip && !whole.parquet();
-        let name = format!("table.{ext}{}", if gzip { ".gz" } else { "" });
+        let compression = whole.compression;
+        let name = format!("table.{ext}{}", compression.suffix());
         let picker = cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some(&name));
         let token = files::Cancellation::default();
         self.busy = true;
@@ -139,9 +143,14 @@ impl ExportView {
                     match host
                         .files
                         .start(&host.runtime, token.clone(), move |cancel| {
-                            table_stream::export(&runtime, &path, format, gzip, cancel, |sink| {
-                                whole.read(sink)
-                            })
+                            table_stream::export_with_compression(
+                                &runtime,
+                                &path,
+                                format,
+                                compression,
+                                cancel,
+                                |sink| whole.read(sink),
+                            )
                         }) {
                         Ok(job) => job
                             .finish()

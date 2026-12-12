@@ -388,7 +388,18 @@ impl ExportView {
             body = body
                 .child(format!("Pinned source · {source}"))
                 .child(field("Row keys", &x.keys))
-                .child("Separate keys with commas. Leave blank to compare columns.");
+                .child("Separate keys with commas. Leave blank to compare grid columns.");
+            if self.can_read_structure() {
+                let label = self
+                    .host
+                    .pinned_table
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|p| format!("{} · {} rows", p.label, p.snapshot.rows()))
+                    .unwrap_or_else(|| "None".into());
+                body=body.child(format!("Pinned whole table · {label}")).child("Whole-table actions read all rows, ignoring page and selection. Pin missing rows replaces the encrypted pin with source-only keys. It skips existing keys and writes nothing.");
+            }
         } else {
             body = body
                 .child(self.button(
@@ -474,6 +485,22 @@ impl ExportView {
                     cx,
                 ));
         }
+        if x.mode == Mode::Compare
+            && self.can_read_structure()
+            && x.artifact.is_none()
+            && !self.busy
+        {
+            bar = bar
+                .child(self.button(24, "Pin whole table".into(), Action::PinTable, cx))
+                .child(self.button(
+                    25,
+                    "Compare whole tables…".into(),
+                    Action::CompareTables,
+                    cx,
+                ))
+                .child(self.button(27, "Pin missing rows".into(), Action::MissingRows, cx))
+                .child(self.button(26, "Clear table pin".into(), Action::ClearTable, cx));
+        }
         if x.mode == Mode::Insert && x.artifact.is_none() && !self.busy {
             bar = bar
                 .child(self.button(22, "File to script…".into(), Action::ScriptFile(false), cx))
@@ -481,7 +508,7 @@ impl ExportView {
         }
         if matches!(x.mode, Mode::Compare | Mode::Insert) && x.artifact.is_none() {
             body = body.child(div().child(
-                "CSV, TSV, JSON, JSON Lines, XML, Parquet or single-sheet XLSX. Use the TSV action for tab-separated text.",
+                "CSV, TSV, JSON, JSON Lines, XML, Parquet, split ZIP or single-sheet XLSX. Use the TSV action for tab-separated text.",
             ));
         }
         body.child(bar)

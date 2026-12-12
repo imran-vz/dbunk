@@ -2,6 +2,7 @@
 //! externally sorted by exact key, then merged directly into a private new
 //! report. A malformed final record, duplicate key or cancellation publishes
 //! nothing. No database connection or async runtime is needed.
+mod archive;
 mod script;
 mod sort;
 mod structured;
@@ -81,7 +82,7 @@ fn extension(path: &Path) -> String {
 pub(in crate::backend) fn structured_file(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "xml" | "json" | "jsonl" | "ndjson" | "parquet"
+        "xml" | "json" | "jsonl" | "ndjson" | "parquet" | "zip"
     )
 }
 
@@ -189,7 +190,13 @@ impl Source {
         } else {
             (stream, options)
         };
-        let records = if structured_file(&self.path) {
+        let records = if ext == "zip" {
+            Records::Structured(Box::new(archive::Parts::open(
+                &self.file,
+                self.original.len(),
+                cancel,
+            )?))
+        } else if structured_file(&self.path) {
             Records::Structured(structured::open(
                 &ext,
                 &self.file,
@@ -197,14 +204,7 @@ impl Source {
                 signature == [0x1f, 0x8b],
             )?)
         } else {
-            Records::Delimited(Box::new(Delimited {
-                stream,
-                parser: Parser::new(options).map_err(|e| e.to_string())?,
-                chunk: vec![0; CHUNK],
-                offset: 0,
-                end: 0,
-                finished: false,
-            }))
+            Records::delimited(stream, options)?
         };
         Ok(Input {
             records,
@@ -245,6 +245,19 @@ struct Input<'a> {
 enum Records<'a> {
     Delimited(Box<Delimited<'a>>),
     Structured(Box<dyn structured::Rows + 'a>),
+}
+
+impl<'a> Records<'a> {
+    fn delimited(stream: Box<dyn Read + 'a>, options: &CsvOptions) -> Result<Self, String> {
+        Ok(Records::Delimited(Box::new(Delimited {
+            stream,
+            parser: Parser::new(options).map_err(|e| e.to_string())?,
+            chunk: vec![0; CHUNK],
+            offset: 0,
+            end: 0,
+            finished: false,
+        })))
+    }
 }
 
 struct Delimited<'a> {
@@ -560,8 +573,35 @@ pub fn compare_files(
     let mut b = right.input(&options, cancel)?;
     let columns = a.header()?;
     let other = b.header()?;
+    let (order, after_order) = orders(&columns, &other, keys)?;
+    let before = a
+        .sorted(&order, keys.len(), &options)
+        .map_err(|e| format!("First file. {e}"))?;
+    let after = b
+        .sorted(&after_order, keys.len(), &options)
+        .map_err(|e| format!("Second file. {e}"))?;
+    publish_comparison(
+        before,
+        after,
+        &order,
+        &columns,
+        keys,
+        &destination,
+        cancel,
+        || {
+            left.verify()?;
+            right.verify()
+        },
+    )
+}
+
+fn orders(
+    columns: &[String],
+    other: &[String],
+    keys: &[String],
+) -> Result<(Vec<usize>, Vec<usize>), String> {
     if columns.len() != other.len() {
-        return Err("Both files must have the same named columns".into());
+        return Err("Both inputs must have the same named columns".into());
     }
     if keys.is_empty()
         || keys.len() > columns.len()
@@ -570,30 +610,133 @@ pub fn compare_files(
     {
         return Err("Choose one or more distinct comparison key columns".into());
     }
-    let mut order = positions(&columns, keys)?;
+    let mut order = positions(columns, keys)?;
     let key_indices = order.iter().copied().collect::<HashSet<_>>();
     order.extend((0..columns.len()).filter(|i| !key_indices.contains(i)));
-    let remap = positions(&other, &columns)?;
+    let remap = positions(other, columns)?;
     let after_order = order.iter().map(|&i| remap[i]).collect::<Vec<_>>();
-    let before = a
-        .sorted(&order, keys.len(), &options)
-        .map_err(|e| format!("First file. {e}"))?;
-    let after = b
-        .sorted(&after_order, keys.len(), &options)
-        .map_err(|e| format!("Second file. {e}"))?;
+    Ok((order, after_order))
+}
+
+use crate::backend::grid_changes::TablePin;
+
+/// Compare two complete reads, including rows outside either displayed page.
+pub fn compare_tables(
+    before: &TablePin,
+    after: &TablePin,
+    keys: &[String],
+    destination: &Path,
+    cancel: &Cancellation,
+) -> Result<FileComparison, String> {
+    check(cancel)?;
+    let destination = selected_path(destination)?;
+    if destination.try_exists().map_err(|_| OUTPUT)? {
+        return Err("Choose a new comparison report file".into());
+    }
+    let columns = before.columns();
+    let (order, first, second) = sorted_tables(before, after, keys, cancel)?;
+    publish_comparison(
+        first,
+        second,
+        &order,
+        columns,
+        keys,
+        &destination,
+        cancel,
+        || Ok(()),
+    )
+}
+
+fn sorted_tables(
+    before: &TablePin,
+    after: &TablePin,
+    keys: &[String],
+    cancel: &Cancellation,
+) -> Result<(Vec<usize>, Run, Run), String> {
+    let columns = before.columns();
+    let (order, after_order) = orders(columns, after.columns(), keys)?;
+    let sort = |table: &TablePin, indices: &[usize]| {
+        let options = CsvOptions::default();
+        let mut sorter = Sorter::default();
+        table.visit(None, cancel, |_, n, row| {
+            let cells = row
+                .into_iter()
+                .map(|value| CsvCell {
+                    quoted: value.is_some(),
+                    value: value.unwrap_or_else(|| options.null_token.clone()),
+                })
+                .collect();
+            let record = Record::new(cells, indices, keys.len(), &options)
+                .map_err(|e| format!("Row {n}. {e}"))?;
+            sorter.push(record, cancel)
+        })?;
+        sorter.finish(cancel)
+    };
+    let first = sort(before, &order).map_err(|e| format!("Pinned table. {e}"))?;
+    let second = sort(after, &after_order).map_err(|e| format!("Current table. {e}"))?;
+    Ok((order, first, second))
+}
+
+/// Keep only exact keys present on the source and absent at the destination.
+/// Existing keys are skipped even when the payload changed. No SQL is sent.
+pub fn missing_rows(
+    runtime: &tokio::runtime::Handle,
+    source: &TablePin,
+    destination: &TablePin,
+    keys: &[String],
+    cancel: &Cancellation,
+) -> Result<TablePin, String> {
+    check(cancel)?;
+    let (order, mut left, mut right) = sorted_tables(source, destination, keys, cancel)?;
+    TablePin::capture(runtime, cancel, |sink| async move {
+        let mut writer = sink.start(source.columns().to_owned())?;
+        let mut a = left.next()?;
+        let mut b = right.next()?;
+        while let Some(ordering) = sort::compare(a.as_ref(), b.as_ref()) {
+            check(cancel)?;
+            if ordering == Ordering::Less {
+                let record = a.as_ref().ok_or(OUTPUT)?;
+                let cells = record
+                    .cells(&order)?
+                    .into_iter()
+                    .map(|cell| cell.map(str::to_owned))
+                    .collect();
+                writer.push(cells).await?;
+            }
+            if ordering != Ordering::Greater {
+                a = left.next()?;
+            }
+            if ordering != Ordering::Less {
+                b = right.next()?;
+            }
+        }
+        writer.finish().await
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_comparison(
+    before: Run,
+    after: Run,
+    order: &[usize],
+    columns: &[String],
+    keys: &[String],
+    destination: &Path,
+    cancel: &Cancellation,
+    verify: impl FnOnce() -> Result<(), String>,
+) -> Result<FileComparison, String> {
     check(cancel)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".dbunk-comparison-")
         .tempfile_in(destination.parent().ok_or(OUTPUT)?)
         .map_err(|_| OUTPUT)?;
     let mut writer = BufWriter::with_capacity(CHUNK, &mut temporary);
-    let counts = report(before, after, &order, &columns, keys, &mut writer, cancel)?;
+    let counts = report(before, after, order, columns, keys, &mut writer, cancel)?;
     writer.flush().map_err(|_| OUTPUT)?;
     drop(writer);
     temporary.as_file().sync_all().map_err(|_| OUTPUT)?;
-    left.verify()?;
-    right.verify()?;
-    publish_temporary(temporary, &destination, cancel).map_err(|e| e.to_string())?;
+    verify()?;
+    publish_temporary(temporary, destination, cancel).map_err(|e| e.to_string())?;
     Ok(counts)
 }
 

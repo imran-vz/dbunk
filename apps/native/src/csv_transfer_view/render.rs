@@ -469,12 +469,17 @@ impl Render for CsvTransferView {
         self.rebuild_fields(window, cx);
         self.sync_inspection(cx);
         self.freeze_fields(cx);
-        let filename = self
+        let selected_path = self
             .setup
             .as_ref()
             .and_then(Setup::path)
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned());
+        let filename = self
+            .inspection_data(cx)
+            .filter(|data| data.direction == CsvDirection::Import)
+            .and_then(|data| data.file_name.clone())
+            .or(selected_path);
         let store = self.store.read(cx);
         let message = store.message().map(str::to_owned);
         let limits = store.capture().map(|capture| capture.limits());
@@ -599,7 +604,7 @@ impl Render for CsvTransferView {
                     .child(
                         chrome::tool_column()
                             .child(crate::ui::heading(if xlsx { "Format" } else { "CSV format" }))
-                            .when(!xlsx && import,|column|column.child("JSON, JSONL, XML and Parquet files convert to these settings before review."))
+                            .when(!xlsx && import,|column|column.child("JSON, JSONL, XML, Parquet and split ZIP files convert to these settings before review."))
                             .when(!xlsx, |column| {
                                 column
                                     .child(
@@ -678,6 +683,7 @@ impl Render for CsvTransferView {
                                             }),
                                     )
                                     .child(self.button(3, cx))
+
                                     .when(xlsx, |row| row.child(self.button(28, cx))),
                             )
                             .child(workbook)
@@ -688,6 +694,7 @@ impl Render for CsvTransferView {
                                     .items_center()
                                     .gap(px(style::S2))
                                     .child(self.button(4, cx))
+                                    .when(import && !xlsx, |row|row.child(self.button(30,cx)))
                                     .when(shown(5), |row| row.child(self.button(5, cx)))
                                     .when(shown(22), |row| row.child(self.button(22, cx))),
                             )

@@ -132,11 +132,20 @@ impl CsvTarget {
     }
 }
 #[derive(Clone)]
+pub(super) enum TableInput {
+    File(PathBuf),
+    Pin(
+        std::sync::Arc<crate::backend::grid_changes::TablePin>,
+        String,
+    ),
+}
+
+#[derive(Clone)]
 pub struct CsvInspectionIntent {
     pub(super) direction: CsvDirection,
     pub(super) target: CsvTarget,
     pub(super) options: CsvOptions,
-    pub(super) source: Option<PathBuf>,
+    pub(super) source: Option<TableInput>,
     pub(super) xlsx: bool,
 }
 impl CsvInspectionIntent {
@@ -150,7 +159,7 @@ impl CsvInspectionIntent {
             direction: CsvDirection::Import,
             target,
             options,
-            source: Some(source),
+            source: Some(TableInput::File(source)),
             xlsx: false,
         };
         value.checked_heap_bytes().ok_or(CsvError::InvalidRequest)?;
@@ -168,12 +177,32 @@ impl CsvInspectionIntent {
         intent.xlsx = true;
         Ok(intent)
     }
+    pub fn pinned(
+        pin: std::sync::Arc<crate::backend::grid_changes::TablePin>,
+        name: String,
+        target: CsvTarget,
+        options: CsvOptions,
+    ) -> Result<Self, CsvError> {
+        if name.trim().is_empty() || name.len() > 1024 || name.chars().any(char::is_control) {
+            return Err(CsvError::InvalidRequest);
+        }
+        let value = Self {
+            direction: CsvDirection::Import,
+            target,
+            options,
+            source: Some(TableInput::Pin(pin, name)),
+            xlsx: false,
+        };
+        value.checked_heap_bytes().ok_or(CsvError::InvalidRequest)?;
+        Ok(value)
+    }
     pub(super) fn structured(&self) -> bool {
         !self.xlsx
-            && self
-                .source
-                .as_deref()
-                .is_some_and(crate::backend::dataset::structured_file)
+            && match &self.source {
+                None => false,
+                Some(TableInput::File(path)) => crate::backend::dataset::structured_file(path),
+                Some(TableInput::Pin(..)) => true,
+            }
     }
     pub fn is_xlsx(&self) -> bool {
         self.xlsx
@@ -202,7 +231,10 @@ impl CsvInspectionIntent {
         std::mem::size_of::<Self>()
             .checked_add(self.target.checked_heap_bytes()?)?
             .checked_add(self.options.checked_heap_bytes()?)?
-            .checked_add(self.source.as_ref().map_or(0, PathBuf::capacity))
+            .checked_add(self.source.as_ref().map_or(0, |source| match source {
+                TableInput::File(p) => p.capacity(),
+                TableInput::Pin(_, name) => name.capacity(),
+            }))
     }
 }
 impl fmt::Debug for CsvInspectionIntent {

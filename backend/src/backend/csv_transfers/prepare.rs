@@ -1,3 +1,4 @@
+use super::types::TableInput;
 use super::*;
 use crate::{
     backend::{admit_connection, Inner},
@@ -83,7 +84,10 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
         .source
         .as_ref()
         .filter(|_| intent.structured())
-        .and_then(|path| path.file_name()?.to_str())
+        .and_then(|source| match source {
+            TableInput::File(path) => path.file_name()?.to_str(),
+            TableInput::Pin(_, name) => Some(name.as_str()),
+        })
         .map(str::to_owned);
     let mut failure_detail = None;
     let operation = async {
@@ -122,7 +126,16 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
             (hydrated, target, requires)
         };
         let structured = intent.structured();
-        let mut path = intent.source;
+        let mut source_input = intent.source;
+        let mut path = if structured {
+            None
+        } else {
+            match source_input.take() {
+                Some(TableInput::File(path)) => Some(path),
+                Some(TableInput::Pin(..)) => return Err(CsvError::InvalidRequest),
+                None => None,
+            }
+        };
         let mut provenance = None;
         if intent.xlsx {
             let source = source.as_ref().ok_or(CsvError::StaleReview)?;
@@ -159,7 +172,7 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
                     .as_ref()
                     .ok_or(CsvError::StaleReview)?
                     .convert_table(
-                        path.take().ok_or(CsvError::InvalidRequest)?,
+                        source_input.take().ok_or(CsvError::InvalidRequest)?,
                         intent.options.legacy(),
                         permit,
                     )

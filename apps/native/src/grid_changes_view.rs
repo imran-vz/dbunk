@@ -864,11 +864,19 @@ impl GridChanges {
                 .when(edit.kind == Edit::Insert, |bar| {
                     bar.child(
                         ui::tool_button("review-file", "Review file…", None, idle, false).on_click(
-                            cx.listener(|this, _, window, cx| this.review_file(window, cx)),
+                            cx.listener(|this, _, window, cx| this.review_file(false,window, cx)),
                         ),
                     )
                 })
-                .child("CSV/TSV with header (\\N is NULL), JSON, JSONL, XML, Parquet or single-sheet XLSX");
+                .when(edit.kind==Edit::Insert,|bar| {
+                    let pin=self.host.pinned_table.lock().unwrap().clone();
+                    bar.when_some(pin,|bar,pin|bar.child(ui::tool_button("review-pin",format!("Review pinned table · {} rows",pin.snapshot.rows()),None,idle,false)
+                        .on_click(cx.listener(move|this,_,window,cx|{
+                            let same=this.host.pinned_table.lock().unwrap().as_ref().is_some_and(|p|Arc::ptr_eq(p,&pin));
+                            if same{this.review_file(true,window,cx);}else{this.edit_error("The pinned table changed. Review the new source.".into(),cx);}
+                        }))))
+                })
+                .child("CSV/TSV with header (\\N is NULL), JSON, JSONL, XML, Parquet, split ZIP or single-sheet XLSX");
         }
         bar = bar.child(ui::grow()).child(
             ui::button(

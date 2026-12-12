@@ -6,7 +6,9 @@ pub(super) use files::{review_rows, structured_file, visit_import};
 mod insert;
 
 pub use compare::{compare, Comparison};
-pub use files::{compare_files, file_insert_script, FileComparison, ScriptTarget};
+pub use files::{
+    compare_files, compare_tables, file_insert_script, missing_rows, FileComparison, ScriptTarget,
+};
 pub use insert::insert_script;
 
 use std::collections::HashSet;

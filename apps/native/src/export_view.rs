@@ -2,8 +2,10 @@
 //! buffers reserve shared retention until the joined job has finished.
 mod exchange;
 mod structure;
+mod tables;
 mod whole;
 pub(crate) use structure::PinnedStructure;
+pub(crate) use tables::PinnedTable;
 mod file_exchange;
 use crate::{
     accessible_editor::{AccessibleEditor, fresh_editor},
@@ -12,6 +14,7 @@ use crate::{
     results::encoded_size,
 };
 use dbunk_lib::backend::dataset::Dataset;
+use dbunk_lib::backend::export_configurations::ExportCompression;
 use dbunk_lib::backend::{result_files as files, table_stream::Format as StreamFormat};
 use editor::{Editor, EditorEvent, EditorMode};
 pub(crate) use exchange::Pinned;
@@ -205,6 +208,10 @@ enum Action {
     PinStructure,
     StructureDiff(bool),
     ClearStructure,
+    PinTable,
+    CompareTables,
+    ClearTable,
+    MissingRows,
     Pin,
     ClearPin,
     Engine,
@@ -275,6 +282,7 @@ impl ExportView {
                 namespace,
                 table,
                 format: 0,
+                compression: ExportCompression::None,
             });
         let mut view = Self {
             whole,
@@ -291,7 +299,7 @@ impl ExportView {
             target,
             target_accessible,
             root: cx.focus_handle(),
-            buttons: (0..24).map(|_| cx.focus_handle()).collect(),
+            buttons: (0..28).map(|_| cx.focus_handle()).collect(),
             busy: false,
             cancellation: None,
             status,
@@ -459,10 +467,19 @@ impl ExportView {
             Action::Pin | Action::Preview => {
                 !self.busy && !self.capture.data.truncated && self.capture.data.rows.len() <= 10_000
             }
+            Action::PinTable => !self.busy && self.can_read_structure(),
+            Action::CompareTables | Action::MissingRows => {
+                !self.busy
+                    && self.can_read_structure()
+                    && self.host.pinned_table.lock().unwrap().is_some()
+            }
+            Action::ClearTable => !self.busy && self.host.pinned_table.lock().unwrap().is_some(),
             Action::ClearPin => !self.busy && self.host.pinned_result.lock().unwrap().is_some(),
             Action::Engine => !self.busy && self.exchange.artifact.is_none(),
             Action::Encoding => !self.busy && matches!(FORMATS[self.format].0, GridFormat::Text(_)),
-            Action::Compression => !self.busy && !self.parquet(),
+            Action::Compression => {
+                !self.busy && (self.exchange.mode == Mode::Whole || !self.parquet())
+            }
             _ => !self.busy,
         }
     }
@@ -472,6 +489,13 @@ impl ExportView {
         }
         match action {
             Action::Format if self.exchange.mode == Mode::Whole => self.next_stream_format(),
+            Action::PinTable | Action::CompareTables | Action::MissingRows => {
+                self.table_operation(action, window, cx)
+            }
+            Action::ClearTable => {
+                self.host.pinned_table.lock().unwrap().take();
+                self.status = "Whole-table pin cleared".into();
+            }
             Action::PinStructure | Action::StructureDiff(_) => {
                 self.read_structure(action, window, cx)
             }
@@ -489,6 +513,11 @@ impl ExportView {
                     Encoding::Utf16Le
                 } else {
                     Encoding::Utf8
+                }
+            }
+            Action::Compression if self.exchange.mode == Mode::Whole => {
+                if let Some(whole) = &mut self.whole {
+                    whole.compression = whole.compression.next(true, whole.parquet());
                 }
             }
             Action::Compression => self.gzip = !self.gzip,
@@ -766,6 +795,10 @@ impl Render for ExportView {
                     Action::ClearStructure,
                     Action::ScriptFile(false),
                     Action::ScriptFile(true),
+                    Action::PinTable,
+                    Action::CompareTables,
+                    Action::ClearTable,
+                    Action::MissingRows,
                 ]
                 .into_iter()
                 .enumerate()
@@ -784,6 +817,14 @@ impl Render for ExportView {
                         }
                         Action::ScriptFile(_) => {
                             mode == Mode::Insert && this.exchange.artifact.is_none()
+                        }
+                        Action::PinTable
+                        | Action::CompareTables
+                        | Action::ClearTable
+                        | Action::MissingRows => {
+                            mode == Mode::Compare
+                                && this.can_read_structure()
+                                && this.exchange.artifact.is_none()
                         }
                         Action::CompareFiles(_) => {
                             mode == Mode::Compare && this.exchange.artifact.is_none()

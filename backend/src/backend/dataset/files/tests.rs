@@ -454,3 +454,214 @@ fn single_sheet_import_requires_exact_headers_and_preserves_text_only_rows() {
     book.save(&path).unwrap();
     assert!(read().err().unwrap().contains("exactly one"));
 }
+
+#[test]
+fn split_exports_preserve_exact_rows_across_parts_and_nondefault_delimiters() {
+    use crate::backend::{
+        export_configurations::ExportCompression,
+        table_stream::{self, Format},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let row = |n: usize| {
+        vec![
+            Some(n.to_string()),
+            match n % 3 {
+                0 => None,
+                1 => Some("\\N".into()),
+                _ => Some("雪\n\t,<&>".into()),
+            },
+        ]
+    };
+    for (format, count) in [
+        (Format::Csv, 10000),
+        (Format::Tsv, 10001),
+        (Format::JsonLines, 10001),
+        (Format::Xml, 10001),
+        (Format::Parquet, 10001),
+    ] {
+        let path = dir.path().join(format!("table.{}.zip", format.extension()));
+        let published = table_stream::export_with_compression(
+            rt.handle(),
+            &path,
+            format,
+            ExportCompression::Zip10k,
+            &Cancellation::default(),
+            |sink| async {
+                let mut stream = sink.start(vec!["k".into(), "text".into()])?;
+                for i in 0..count {
+                    stream.push(row(i)).await?;
+                }
+                stream.finish().await
+            },
+        )
+        .unwrap();
+        assert_eq!(published.rows, count as u64);
+        let archive = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        assert_eq!(archive.len(), if count == 10000 { 2 } else { 3 });
+        let total = visit_import(
+            &path,
+            !matches!(format, Format::Tsv),
+            None,
+            &Cancellation::default(),
+            |names, n, values| {
+                assert_eq!(names, ["k", "text"]);
+                assert_eq!(values, row(n as usize - 1));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(total, count as u64);
+    }
+}
+
+#[test]
+fn split_input_rejects_missing_members_bad_counts_and_changes_after_the_selected_range() {
+    use zip::write::SimpleFileOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.zip");
+    for (part, second) in [
+        ("part-00003.csv", "id\n2\n"),
+        ("part-00002.csv", "wrong\n2\n"),
+        ("part-00002.csv", "id\n"),
+        ("../input.csv", "id\n2\n"),
+    ] {
+        let mut file = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (name, body) in [
+            ("part-00001.csv", "id\n1\n"),
+            (part, second),
+            (
+                "table.json",
+                r#"{"version":1,"format":"csv","columns":["id"],"rows":2,"rows_per_file":1}"#,
+            ),
+        ] {
+            file.start_file(name, SimpleFileOptions::default()).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+        }
+        file.finish().unwrap();
+        assert!(review_rows(&path, false, Some(1..=1), &Cancellation::default()).is_err());
+        assert!(!dir.path().join("input.csv").exists());
+    }
+}
+
+#[test]
+fn full_table_pins_compare_reordered_columns_beyond_grid_and_never_publish_duplicate_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pin = |reorder: bool, duplicate: bool| {
+        TablePin::capture(
+            runtime.handle(),
+            &Cancellation::default(),
+            |sink| async move {
+                let mut cols = vec!["id".into(), "value".into()];
+                if reorder {
+                    cols.reverse();
+                }
+                let mut writer = sink.start(cols)?;
+                for n in 0..10004 {
+                    let mut row = vec![
+                        Some(n.to_string()),
+                        if reorder && n == 10003 {
+                            None
+                        } else {
+                            Some("\\N".into())
+                        },
+                    ];
+                    if reorder {
+                        row.reverse();
+                    }
+                    writer.push(row).await?;
+                }
+                if duplicate {
+                    writer.push(vec![Some("0".into()), None]).await?;
+                }
+                writer.finish().await
+            },
+        )
+        .unwrap()
+    };
+    let first = pin(false, false);
+    let second = pin(true, false);
+    let path = dir.path().join("whole.json");
+    let report = compare_tables(
+        &first,
+        &second,
+        &["id".into()],
+        &path,
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!((report.changed, report.unchanged), (1, 10003));
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(json["differences"][0]["before"][1], "\\N");
+    assert!(json["differences"][0]["after"][1].is_null());
+    let refused = dir.path().join("duplicate.json");
+    assert!(compare_tables(
+        &first,
+        &pin(false, true),
+        &["id".into()],
+        &refused,
+        &Cancellation::default()
+    )
+    .is_err());
+    assert!(!refused.exists());
+}
+
+#[test]
+fn missing_keys_keep_source_values_and_skip_changed_existing_rows() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let token = Cancellation::default();
+    let read = |target: bool| {
+        TablePin::capture(rt.handle(), &token, |sink| async move {
+            if target {
+                let mut writer = sink.start(vec!["payload".into(), "k".into()])?;
+                for key in ["a", "c", "x"] {
+                    writer
+                        .push(vec![Some("changed".into()), Some(key.into())])
+                        .await?;
+                }
+                writer.finish().await
+            } else {
+                let mut writer = sink.start(vec!["k".into(), "payload".into()])?;
+                for (k, value) in [
+                    ("a", Some("1")),
+                    ("b", None),
+                    ("c", Some("3")),
+                    ("d", Some("\\N")),
+                ] {
+                    writer
+                        .push(vec![Some(k.into()), value.map(str::to_owned)])
+                        .await?;
+                }
+                writer.finish().await
+            }
+        })
+        .unwrap()
+    };
+    let source = read(false);
+    let target = read(true);
+    let keys = ["k".into()];
+    let diff = missing_rows(rt.handle(), &source, &target, &keys, &token).unwrap();
+    let mut rows = vec![];
+    diff.visit(None, &token, |columns, _, values| {
+        assert_eq!(columns, ["k", "payload"]);
+        rows.push(values);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("b".into()), None],
+            vec![Some("d".into()), Some("\\N".into())]
+        ]
+    );
+    assert_eq!(
+        missing_rows(rt.handle(), &source, &source, &keys, &token)
+            .unwrap()
+            .rows(),
+        0
+    );
+    token.cancel();
+    assert!(missing_rows(rt.handle(), &source, &target, &keys, &token).is_err());
+}

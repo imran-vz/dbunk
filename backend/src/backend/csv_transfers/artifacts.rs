@@ -1,6 +1,7 @@
 //! Registry-owned files. UI handles contain metadata only. Every file is installed
 //! here before work can fail or its reply can be abandoned; cleanup explicitly
 //! joins the file/parser workers before unlinking and retains failed owners.
+use super::types::TableInput;
 use super::*;
 use crate::postgres::backup::native::{source, Ownership};
 use std::{
@@ -60,7 +61,7 @@ impl Artifacts {
     /// and execution all see exactly the bytes produced before inspection.
     pub async fn convert_table(
         self: &Arc<Self>,
-        path: PathBuf,
+        source: TableInput,
         options: crate::postgres::transfer::csv::CsvOptions,
         permit: OwnedSemaphorePermit,
     ) -> Result<PathBuf, CsvError> {
@@ -85,7 +86,7 @@ impl Artifacts {
                     written: 0,
                     exceeded: false,
                 };
-                let result = canonicalize(&path, &options, &this.table_cancel, &mut bounded);
+                let result = canonicalize(&source, &options, &this.table_cancel, &mut bounded);
                 if bounded.exceeded {
                     return Err(CsvError::Limit);
                 }
@@ -370,7 +371,7 @@ pub(in crate::backend) fn workbook_table(
 }
 
 fn canonicalize(
-    path: &std::path::Path,
+    source: &TableInput,
     options: &crate::postgres::transfer::csv::CsvOptions,
     cancel: &crate::backend::result_files::Cancellation,
     output: impl Write,
@@ -397,7 +398,7 @@ fn canonicalize(
         }
         output.write_all(b"\n").map_err(|_| CsvError::FileIo)
     };
-    crate::backend::dataset::visit_import(path, false, None, cancel, |names, n, values| {
+    let visit = |names: &[String], n: u64, values: Vec<Option<String>>| {
         let mut write = || {
             if n == 1 && options.header {
                 row(&names.iter().cloned().map(Some).collect::<Vec<_>>())?;
@@ -408,7 +409,13 @@ fn canonicalize(
             failure = error;
             String::new()
         })
-    })
+    };
+    match source {
+        TableInput::File(path) => {
+            crate::backend::dataset::visit_import(path, false, None, cancel, visit)
+        }
+        TableInput::Pin(pin, _) => pin.visit(None, cancel, visit),
+    }
     .map_err(|_| failure)?;
     output.flush().map_err(|_| CsvError::FileIo)
 }

@@ -113,7 +113,6 @@ impl Setup {
         }
         Ok(())
     }
-    #[cfg(test)]
     pub fn target(&self) -> Option<&CsvTarget> {
         self.target.as_ref()
     }
