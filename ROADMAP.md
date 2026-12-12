@@ -4,14 +4,14 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-All six tabular engines support reviewed edits and whole-table export. The shared grid stages CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet Excel imports in encrypted batches. PostgreSQL uses its own review and mapping workflow. Whole tables stream to JSON Lines, XML and Parquet. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, streams, time series, filters and sketches.
+All six tabular engines support reviewed edits and whole-table export. The shared grid stages CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet Excel imports in encrypted batches. PostgreSQL uses its own review and mapping workflow. Whole tables stream to CSV, TSV, JSON Lines, XML and Parquet, optionally split into a ZIP. Encrypted table pins support key comparisons, reviewed copies and missing-row selection. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, streams, time series, filters and sketches.
 
 Connection options include PostgreSQL password files, direct TLS, macOS Kerberos and GSS encryption, MySQL host and role selection, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
 
 ### Remaining compatibility work
 
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
-- PostgreSQL SQLx-only helpers still lack direct TLS, GSS and required channel binding. Native sessions and advanced queries use the dedicated driver. Debugging requires a session-bound connection and pldbgapi in public. MySQL uses UTF-8 on the wire even for legacy expression settings. Some authentication plugins require a different driver.
+- PostgreSQL SQLx-only helpers still lack direct TLS, GSS and required channel binding. Native sessions and advanced queries use the dedicated driver. Debugging requires a session-bound connection and access to the installed pldbgapi extension. MySQL uses UTF-8 on the wire even for legacy expression settings. Some authentication plugins require a different driver.
 - Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. SQL Server rolls back an entire reviewed batch on conflict. Larger imports still commit by batch. Cassandra commits by row.
 - SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse needs explicit casts or finalization for opaque and unsupported aggregate states. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
 
@@ -102,7 +102,7 @@ Have: per-table or selection export through the data grid.
 - ✅ Save export config as re-runnable task (`export-tasks.ts`)
 - ✅ File-backed PostgreSQL backup/restore: typed cancellable jobs, safe archive publication, restore policy, teardown fencing, global and table-context UI, native file selection, restore review and session job history (Plans 018–019, completed at `ab33968`).
 - ✅ Bounded PostgreSQL CSV import/export: Plan 020 completed at `7745946`, confirmed by Imran on 2026-09-05. Table Transfer sub-tab (A), native streaming, progress, cancellation, CSV settings, mapping and safe file publication. UTF-8 CSV only; this does not establish full transfer parity.
-- 🟡 Compression / split / encoding — gzip + encoding picker + NULL token shipped; split-file not yet
+- ✅ Whole-table ZIP export splits at 10,000, 100,000 or 1,000,000 rows per part. Text exports also support gzip.
 
 ### 7. Data import
 Have: CSV / XLSX import wizard with column mapping.
@@ -126,7 +126,7 @@ Have: CSV / XLSX import wizard with column mapping.
 - ✅ `json` / `jsonb` tree editor — modal editor with `JSON.parse` validation + Pretty print; writes into pending edits
 - ✅ PostGIS / geometry visualization — WKT modal editor with sanity validation; writes into pending edits
 - 🟡 Schema compare: bounded read-only PostgreSQL 16 ordinary-table comparison backend completed in [Plan 021](https://github.com/imran-vz/dbunk/blob/9312b41ab2d2c92f48b54d2b3229332bf74641a2/plans/021-bounded-postgres-schema-comparison.md) at `9312b41`. [Plan 022](https://github.com/imran-vz/dbunk/blob/db2dae24c504248d62f15f772bf82e4c8d1f5ff2/plans/022-postgres-schema-comparison-activation.md), completed at `db2dae2`, adds the Object inspector (mock A) workbench surface: a PostgreSQL-only Schema compare rail item with explicit source/target endpoints, paged object and field inspection, lazy value chunks, coverage metadata and session job controls. Frontend checks pass and the native fixture and WebView memory gate ran on 2026-10-01 (macOS, debug native build). Wider object coverage and migration SQL follow separately.
-- 🟡 Data comparison in the native app supports retained results and complete CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet XLSX files. Direct cross-server synchronization remains open.
+- 🟡 Data comparison in the native app supports retained results and complete CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet XLSX files. Whole-table pins support reviewed inserts across connections, including missing-key selection. Conflicting values and deletes require explicit edits.
 - ✅ Mock data generator (column-aware INSERTs from real `tableStructure`)
 - 🟡 Varied seed data (ADR-0014, "Seed data variety"): length ranges per column, libphonenumber-valid phones, multi-locale names and addresses, long text; fictional-safe by default. Phases: (1) ✅ fix length/precision/enum bugs, (2) ✅ length-targeted name, email, username, word and prose generators with per-row personas, eight locales and the in-repo data pipeline (`tools/seed-data/build.py`), (3) ✅ libphonenumber-backed phones (fiction-only ranges for US/UK/DE/FR), coherent per-row addresses from GeoNames and libaddressinput, length-aware companies and URLs, (4) ✅ native per-column length ranges, run-level locales and realism, and a database-free preview of sample values, (5) ✅ native MySQL (InnoDB) and SQLite seeding with the same review, single-transaction, cancellation and recovery guarantees.
 
@@ -157,7 +157,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
   connection's default DB; re-key open key tabs or reuse the scan session's
   connection.
 - **Redis topology** now supports separate Sentinel credentials, failover without replay, slot-aware routing and cluster scans.
-- **Module viewers** include RedisTimeSeries and RedisBloom. RediSearch still needs a dedicated viewer.
+- **Module viewers** include RedisTimeSeries, RedisBloom and Redis Search index inspection with paged document IDs.
 - **Advanced tab kinds** — Transaction Builder, Lua / Redis Functions
   scripting, MONITOR capture; parameter substitution for saved commands;
   non-string multi-key compare.

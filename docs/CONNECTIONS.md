@@ -62,11 +62,11 @@ Channel binding accepts `disable`, `prefer` and `require`. Required binding need
 
 **Kerberos ticket** uses your current macOS ticket on a dedicated connection. Enter your PostgreSQL user, one fully qualified DNS host and the Kerberos service name (usually `postgres`). Leave the password, client certificate, SSH and hostname override empty. Saving in this mode removes the stored password.
 
-By default, Kerberos uses **Verify full** TLS. To use [GSSAPI encryption](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-GSSAPI), select **Use GSS encryption**. This requires mutual authentication and encrypted messages in both directions, including a new encrypted connection for cancellation. A refusal ends the attempt. For imports, select both switches before pasting `gssencmode=require`. Omit `sslmode` or set it to `disable`. SQLx, backup and restore do not support Kerberos profiles.
+By default, Kerberos uses **Verify full** TLS. To use [GSSAPI encryption](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-GSSAPI), select **Use GSS encryption**. This requires mutual authentication and encrypted messages in both directions, including a new encrypted connection for cancellation. A refusal ends the attempt. For imports, select both switches before pasting `gssencmode=require`. Omit `sslmode` or set it to `disable`. For ticket-based backup or restore on macOS, use current patched PostgreSQL 16 or later tools built with GSSAPI. The app requires GSS authentication, disables ticket delegation and keeps the selected encryption policy. Older SQLx-only helpers still refuse Kerberos profiles.
 
 ### Debug a PL/pgSQL routine
 
-The server needs [pldebugger](https://github.com/EnterpriseDB/pldebugger) preloaded and the `pldbgapi` extension in the `public` schema. The app does not install either. Check that you have permission to debug the routine. Use two session-bound query tabs on the same database and login, both in autocommit mode. A breakpoint pauses the target, which can keep locks open.
+The server needs [pldebugger](https://github.com/EnterpriseDB/pldebugger) preloaded and the `pldbgapi` extension installed in a schema you can use. The app resolves the extension’s functions on the active session. Grant schema usage and execute privileges on the debugger functions. If the extension moves or you reconnect, start a new listener. The app does not install either. Check that you have permission to debug the routine. Use two session-bound query tabs on the same database and login, both in autocommit mode. A breakpoint pauses the target, which can keep locks open.
 
 1. In the target tab, choose **Query → PL/pgSQL debugger → List routines and target PID**. Note the PID and the routine OID.
 2. In a second tab, choose **Listen for routine**, enter both numbers and click **Listen for routine**. Check the returned target and session ID. An empty result means no matching target was armed.
@@ -119,6 +119,15 @@ For legacy formats or custom page sizes, specify a **read-only snapshot**. For e
 
 Read-only sessions open attachments read-only. TLS does not apply to these local files.
 
+### SQLite connection pragmas
+
+Enter comma-separated settings in **Pragmas**, for example `temp_store=memory,recursive_triggers=on,synchronous=full`. SQLite and JDBC URLs accept the same names as query parameters. Settings apply on open, including SQLCipher sessions.
+
+- `automatic_index`, `cache_spill`, `recursive_triggers`, `trusted_schema`, `reverse_unordered_selects` and `cell_size_check` accept `on` or `off`.
+- `temp_store` accepts `default`, `file` or `memory`. Set `threads` between 0 and 8. The SQLite build can impose a lower worker limit.
+- `synchronous` accepts `off`, `normal`, `full` or `extra`. Turning synchronization off risks corruption after a crash. See [SQLite’s durability guidance](https://www.sqlite.org/pragma.html#pragma_synchronous).
+- `analysis_limit` and `wal_autocheckpoint` accept nonnegative integers up to 2,147,483,647. A zero checkpoint threshold disables automatic checkpoints on this connection.
+
 ### Trusted SQLite extensions
 
 An extension runs native code with the app's permissions when you test or open the connection. Use only libraries you trust. In **Trusted extensions**, enter a JSON array with an absolute path and the 64 hexadecimal digits of the SHA-256 you verified for each file. You can add `"entryPoint":"sqlite3_extension_init"` to specify an initializer. On macOS, `shasum -a 256 /path/to/library.dylib` prints the file digest.
@@ -131,7 +140,7 @@ Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for
 
 You can include supported settings in a URI or JDBC URL, such as `clickhouse://db.example/default?prefer_column_name_to_alias=true&max_block_size=8192`. HTTP and TCP check the same settings. Set `wait_for_async_insert=1` when enabling `async_insert` so the app can report server failures.
 
-Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. TCP decodes common aggregate states as JSON objects. For example, an average retains its sum and count. To get the final result instead, use `finalizeAggregation(column)`. TCP also decodes native JSON, Dynamic and Variant values, including nested arrays, maps, tuples, enums and timestamps in shared storage. If the server uses a nested type that the decoder cannot read, try `output_format_native_write_json_as_string=1` or HTTP. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
+Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. TCP decodes common aggregate states as JSON objects. These include exact and sampled quantiles, t-digest centroids, distinct hashes and grouped arrays. Hashes cannot recover the original strings. Unsupported sketch types still require server-side conversion. For example, an average retains its sum and count. To get the final result instead, use `finalizeAggregation(column)`. TCP also decodes native JSON, Dynamic and Variant values, including nested arrays, maps, tuples, enums and timestamps in shared storage. If the server uses a nested type that the decoder cannot read, try `output_format_native_write_json_as_string=1` or HTTP. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
 
@@ -149,6 +158,12 @@ For a time series, choose an existing timestamp and review its new value. The ed
 
 Open a RedisJSON key to inspect up to 256 KiB. Review a replacement of up to 64 KiB before applying. If the key changed, reload and review the new document. Expiring documents require Redis 7 or later. The editor checks the original document and preserves its absolute expiry. The server must permit the JSON, expiry and transaction commands it uses.
 
+### Redis Search
+
+In **Console**, choose **Indexes**, then **Inspect index**. Use **Search documents** to start a query. For example, `FT.SEARCH products @title:$term NOCONTENT SORTBY score ASC LIMIT 0 25 PARAMS 2 term red DIALECT 2` requests up to 25 IDs. Select an ID to inspect its key. Use **Next page** to advance without retyping the query. Choose a stable sort order when paging. Concurrent writes can change page boundaries.
+
+The console accepts up to 200 IDs per page. Use dialect 2 or later for parameters. The server must permit the requested Search commands. Index listing and metadata can arrive in full before display limits apply.
+
 ## Microsoft SQL Server
 
 Enter a host and TCP port, or enter `host\instance` and clear Port for discovery. SSH requires a fixed TCP port. Choose SQL credentials, a supplied Microsoft Entra token or the current macOS Kerberos ticket. Kerberos needs a fully qualified service name. Kerberos and Azure redirects both require verified TLS and a direct connection.
@@ -163,7 +178,7 @@ Set application name, language, date order, transaction isolation and lock timeo
 
 ### Always Encrypted
 
-Use **Always Encrypted** to access encrypted columns with the [Microsoft JDBC driver](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver). This option starts a separate Java process per session and needs a local JDK 17 or newer. The app includes the driver. Choose SQL login, a Microsoft Entra token, Azure CLI or Azure VM managed identity. Use a fixed TCP port and direct verified TLS without redirection. Entra tokens go to JDBC through a private pipe. Kerberos is unavailable with Always Encrypted. Choose a local JKS or PKCS#12 keystore, its password and one trusted RSA key alias. The private key and store must use the same password. Replacing the keystore requires fresh credentials.
+Use **Always Encrypted** to access encrypted columns with the [Microsoft JDBC driver](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver). This option starts a separate Java process per session and needs a local JDK 17 or newer. The app includes the driver. Choose SQL login, a Microsoft Entra token, Azure CLI or Azure VM managed identity. Use a fixed TCP port and direct verified TLS without redirection. Entra tokens go to JDBC through a private pipe. For Kerberos on macOS, select your current ticket, enter a fully qualified service DNS name and leave the username and password empty. The Java helper uses the system GSS framework with the verified name and fixed port for the service principal. Choose a local JKS or PKCS#12 keystore, its password and one trusted RSA key alias. The private key and store must use the same password. Replacing the keystore requires fresh credentials.
 
 To use **Azure Key Vault** instead, clear the keystore fields, enter the tenant UUID and pin a specific key version using `https://<vault>.vault.azure.net/keys/<name>/<version>`. Leave **Vault VM identity** blank to use Azure CLI. On an Azure VM, enter `system` to use its system-assigned identity or enter a user-assigned identity’s client UUID. This is independent of the SQL login. The app checks the vault’s tenant challenge and refuses opaque grants or a mismatch in tenant, audience or identity. The key must permit signature verification and key unwrapping. The database cannot choose a different key URL. Rotation requires editing the connection. The vault token stays outside the Java helper and is separate from the database login.
 
@@ -231,11 +246,21 @@ In SQL Server or Cassandra **Structure**, choose a column or index operation to 
 
 The steps above use captured rows only. A page or a selection can cover part of a table. Partial results with omitted data cannot be compared or transferred. A capture is limited to 8 MiB and 100,000 cells including headings. Comparison and INSERT scripts accept up to 10,000 rows. The preview shows the first 64 KiB of a report or script. Saved output is limited to 8 MiB.
 
+### Compare or copy whole tables
+
+1. On the source table, choose **Export**, **Compare**, then **Pin whole table**. This reads all rows once, regardless of the grid selection or page. The app keeps one encrypted temporary snapshot. A new pin replaces it.
+2. For a comparison, open **Export** and **Compare** on the destination. Enter unique, non-null key columns and choose **Compare whole tables**. Choose a new JSON report. Column order can differ. The two snapshots reflect their separate read times. Allow temporary space for sorting. Comparison runs use anonymous scratch files.
+3. To copy only absent keys, choose **Pin missing rows**. This reads the current table and replaces the original pin with the unmatched source rows in key order. When every key matches, the original pin stays in place. Values are compared as exact driver text. Two strings can differ here but still match under the destination’s collation. No update or delete is generated.
+4. For a copy, choose **Add rows** on the destination and review the pinned table. Use **File rows** to select a range. On PostgreSQL, choose **Import CSV** and **Inspect pinned table**, then map the columns and review the transfer. The PostgreSQL conversion limit is 512 MiB. These are insert operations. Existing rows are never automatically reconciled or deleted.
+5. Choose **Clear table pin** to release the snapshot. Quitting the app also releases it. Temporary import reviews have their own lifetimes.
+
 ### Whole tables and large files
 
-Open a table and choose **Export** and **Whole table**. SQLite, MySQL, SQL Server, Cassandra and ClickHouse read every column and row again on the current session. Grid selection, page and sort do not apply. On PostgreSQL, select JSON Lines, XML or Parquet and choose **Stream whole table**. The read uses a fresh committed snapshot with a five-minute deadline. **Save captured table** writes the existing bounded snapshot. CSV still opens the transfer tool.
+Open a table and choose **Export** and **Whole table**. SQLite, MySQL, SQL Server, Cassandra and ClickHouse read every column and row again on the current session. Grid selection, page and sort do not apply. On PostgreSQL, select CSV stream, TSV, JSON Lines, XML or Parquet and choose **Stream whole table**. The read uses a fresh committed snapshot with a five-minute deadline. **Save captured table** writes the existing bounded snapshot. CSV still opens the transfer tool.
 
 For PostgreSQL import, choose the JSON, JSON Lines, XML or Parquet file in the CSV transfer tool. The app converts the source into a private copy using the selected CSV settings before review. Review the column mapping and confirm the import. The copy has a 512 MiB limit. Changes to the original after inspection do not affect the reviewed rows.
+
+For a split export, cycle **Compression** to ZIP with 10,000, 100,000 or 1,000,000 rows per file. The exporter writes a single archive with numbered parts and `table.json`. Each part opens independently. Use the ZIP directly for review, comparison or conversion. Keep the part names, order and headers intact. The archive can contain up to 10,000 parts. File import limits still apply to the whole archive.
 
 The shared exporter supports UTF-8 CSV, TSV, JSON Lines and XML with optional gzip, plus Parquet with Snappy compression. CSV and TSV include headers and use an unquoted `\N` for NULL. JSON Lines contains strings or null. A decoded row must fit 16 MiB, including cell overhead. Driver and server limits can stop the read earlier. Cancellation may close a busy session. Choose a new file each time.
 
