@@ -240,7 +240,7 @@ fn tab_glyph(icon: &'static str) -> &'static str {
 /// PostgreSQL-only tools are left out, the app-wide ones stay. `general` is
 /// the general PostgreSQL profile, the only one with bastion and managed
 /// servers.
-fn tool_entries(engine: Option<bool>, general: bool) -> Vec<ToolEntry> {
+fn tool_entries(engine: Option<bool>, general: bool, create: bool) -> Vec<ToolEntry> {
     use dbunk_lib::backend::WorkspaceTool as T;
     let library = Operation::Library;
     let mut entries = match engine {
@@ -387,6 +387,19 @@ fn tool_entries(engine: Option<bool>, general: bool) -> Vec<ToolEntry> {
             entries
         }
     };
+    if create {
+        let index = entries.partition_point(|entry| entry.group < GROUP_DATA);
+        entries.insert(
+            index,
+            tool(
+                GROUP_DATA,
+                "Create table",
+                "icons/table.svg",
+                None,
+                Operation::CreateTable,
+            ),
+        );
+    }
     if general {
         entries.push(tool(
             GROUP_SETTINGS,
@@ -1021,7 +1034,7 @@ impl Workspace {
                 .map(|document| document.view.read(cx).connection_phase(cx)),
         )
     }
-    fn current_connection(&self) -> Option<&DevelopmentConnection> {
+    pub(super) fn current_connection(&self) -> Option<&DevelopmentConnection> {
         // A selected engine connection owns the whole workspace view.
         if let Some(connection) = self.active_engine_connection() {
             return Some(connection);
@@ -1168,18 +1181,20 @@ impl Workspace {
                     .check(current)
                 })
                 .collect(),
-            ShellMenu::Tools => {
-                tool_entries(self.active_engine_can_clear(), self.general_profile())
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, entry)| {
-                        MenuEntry::new(format!("tool-{index}"), entry.label, entry.operation)
-                            .icon(entry.icon)
-                            .group(entry.group)
-                            .hint(entry.hint)
-                    })
-                    .collect()
-            }
+            ShellMenu::Tools => tool_entries(
+                self.active_engine_can_clear(),
+                self.general_profile(),
+                self.can_create_table(),
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                MenuEntry::new(format!("tool-{index}"), entry.label, entry.operation)
+                    .icon(entry.icon)
+                    .group(entry.group)
+                    .hint(entry.hint)
+            })
+            .collect(),
             ShellMenu::Connection(id) => {
                 let connection = self.connections.iter().find(|c| &c.id == id);
                 let postgres = connection
@@ -2722,7 +2737,7 @@ mod tests {
     #[test]
     fn engine_tools_keep_app_wide_entries_and_drop_postgres_ones() {
         let labels = |engine, general| -> Vec<&'static str> {
-            tool_entries(engine, general)
+            tool_entries(engine, general, false)
                 .into_iter()
                 .map(|entry| entry.label)
                 .collect()
@@ -2755,7 +2770,7 @@ mod tests {
     #[test]
     fn tools_are_grouped_in_order_with_an_icon_on_every_row() {
         for (engine, general) in [(None, true), (None, false), (Some(true), true)] {
-            let entries = tool_entries(engine, general);
+            let entries = tool_entries(engine, general, true);
             let groups: Vec<u8> = entries.iter().map(|entry| entry.group).collect();
             // Groups never interleave: each appears as one run, in order.
             assert!(
@@ -2766,7 +2781,7 @@ mod tests {
                 entries.iter().map(|entry| !entry.icon.is_empty())
             ));
         }
-        let entries = tool_entries(None, false);
+        let entries = tool_entries(None, false, true);
         let group_of = |label: &str| {
             entries
                 .iter()
@@ -2776,6 +2791,7 @@ mod tests {
         assert_eq!(group_of("Save query"), Some(GROUP_QUERY));
         assert_eq!(group_of("Schema map"), Some(GROUP_DATABASE));
         assert_eq!(group_of("Open table by name"), Some(GROUP_DATA));
+        assert_eq!(group_of("Create table"), Some(GROUP_DATA));
         assert_eq!(group_of("Pin tab"), Some(GROUP_TAB));
         assert_eq!(group_of("Credentials"), Some(GROUP_SETTINGS));
     }

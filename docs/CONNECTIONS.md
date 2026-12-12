@@ -261,6 +261,15 @@ For [Astra](https://docs.datastax.com/en/astra-db-serverless/databases/secure-co
 
 For lists, sets, vectors and tuples, enter a JSON array. For maps and user-defined types, enter a JSON object. Include every field of a user-defined type. Nested frozen collections are supported. Quote high-precision numbers to preserve every digit. The editor also accepts the displayed CQL form. It checks the original collection before replacing the whole value. This can reset individual element TTLs. Frozen tuples, user-defined types and collections can identify rows when their complete values are available. For complex map keys, enter an array of key/value pairs. Duplicate keys and lossy values are refused.
 
+## Creating a table
+
+Select a PostgreSQL, MySQL, SQLite, ClickHouse, SQL Server or Cassandra connection. Choose **Tools → Create table** or search for **Create table** in Open Anything.
+
+1. Check the destination and enter a table name. The grid starts with an editable `id` column.
+2. Choose **+ Column** to add a row. Tab and Shift-Tab move between fields. Click the key, nullability or default cell to cycle through the choices. For a text default, enter the text without SQL quotes. **Text** with a blank value means an empty string. **None** omits the default.
+3. Use **↑** to move a column up. Column order determines the order of a composite key. Cassandra uses partition and clustering keys. ClickHouse creates a MergeTree table and supports partition and sorting columns.
+4. Choose **Open SQL** to put the statement in a new query tab. Check the types, constraints and destination before running it. The designer never executes SQL. Use the query editor for additional engine-specific clauses.
+
 ## Server tools
 
 In a MySQL, SQLite, ClickHouse, Cassandra or SQL Server query tab, choose **Server tools**. Each command opens an inspectable query in another tab and follows the connection policy. Available results depend on server version, enabled features and catalog permissions.

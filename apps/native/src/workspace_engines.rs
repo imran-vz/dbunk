@@ -245,7 +245,7 @@ impl EngineSurface {
         }
     }
 
-    fn tabs(&self, cx: &App) -> Vec<TabInfo> {
+    pub(super) fn tabs(&self, cx: &App) -> Vec<TabInfo> {
         match self {
             Self::Redis(view) => view.read(cx).tabs(),
             Self::Sqlite(view) => view.read(cx).tabs(cx),
@@ -280,6 +280,33 @@ impl EngineSurface {
             }
             Self::Tabular(view, _) => view.update(cx, |view, cx| view.close_tab(id, window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.close_tab(id, window, cx)),
+        }
+    }
+
+    pub(super) fn draft_namespace(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::Sqlite(view) => view.read(cx).draft_namespace(),
+            Self::MySql(view) => view.read(cx).draft_namespace(cx),
+            Self::Tabular(view, _) => view.read(cx).draft_namespace(cx),
+            Self::Redis(_) => None,
+        }
+    }
+
+    /// Never use a server tool for a draft. Those execute on open.
+    pub(super) fn open_ddl(
+        &self,
+        namespace: String,
+        sql: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        match self {
+            Self::Sqlite(view) => view.update(cx, |view, cx| view.open_ddl(sql, window, cx)),
+            Self::MySql(view) => {
+                view.update(cx, |view, cx| view.open_ddl(namespace, sql, window, cx))
+            }
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.open_ddl(sql, window, cx)),
+            Self::Redis(_) => false,
         }
     }
 

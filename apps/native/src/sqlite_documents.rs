@@ -237,6 +237,11 @@ impl SqliteQueryView {
 
     /// The whole buffer for a script; otherwise the selection, or the
     /// statement under the cursor when nothing is selected.
+    pub fn set_ddl(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(sql, window, cx));
+    }
+
     pub fn open_tool(&mut self, sql: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.set_text(sql, window, cx));

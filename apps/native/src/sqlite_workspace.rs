@@ -325,6 +325,29 @@ impl SqliteWorkspace {
         }
     }
 
+    pub fn draft_namespace(&self) -> Option<String> {
+        match &self.tabs.get(self.active_index()?)?.kind {
+            TabKind::Data { schema, .. } | TabKind::Structure { schema, .. } => {
+                Some(schema.clone())
+            }
+            TabKind::Query(_) => None,
+        }
+    }
+
+    pub fn open_ddl(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let before = self.tabs.len();
+        self.new_query(window, cx);
+        let Some(Tab {
+            view: TabView::Query(view),
+            ..
+        }) = self.tabs.get(before)
+        else {
+            return false;
+        };
+        view.update(cx, |view, cx| view.set_ddl(sql, window, cx));
+        true
+    }
+
     pub fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.at_tab_limit(cx) {
             return;

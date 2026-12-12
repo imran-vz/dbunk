@@ -79,7 +79,18 @@ impl Navigation {
         let target = &page.targets[next];
         if next < page.scrollable {
             let mut offset = self.scroll.offset();
-            offset.y += reveal(self.scroll.bounds(), target.bounds);
+            let view = self.scroll.bounds();
+            offset.y += reveal(view, target.bounds);
+            if self.scroll.max_offset().x > px(0.) {
+                let gap = px(crate::style::S4);
+                offset.x += if target.bounds.left() < view.left() + gap
+                    || target.bounds.size.width + gap * 2. > view.size.width
+                {
+                    view.left() + gap - target.bounds.left()
+                } else {
+                    (view.right() - gap - target.bounds.right()).min(px(0.))
+                };
+            }
             self.scroll.set_offset(offset);
         }
         let handle = target.handle.clone();

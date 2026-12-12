@@ -138,6 +138,23 @@ impl ClickHouseWorkspace {
         self.tabs.iter().any(|tab| tab.id == id)
     }
 
+    pub fn draft_namespace(&self, cx: &gpui::App) -> Option<String> {
+        let (namespace, ..) = self.active_tab()?.view.read(cx).mode().object()?;
+        (!namespace.is_empty()).then(|| namespace.to_owned())
+    }
+
+    pub fn open_ddl(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let count = self.tabs.len();
+        self.open(Mode::Query, window, cx);
+        let Some(tab) = self.tabs.get_mut(count) else {
+            return false;
+        };
+        tab.title = "Schema change".into();
+        tab.view
+            .update(cx, |view, cx| view.set_ddl(sql, window, cx));
+        true
+    }
+
     pub fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open(Mode::Query, window, cx);
     }
@@ -267,15 +284,7 @@ impl ClickHouseWorkspace {
             window,
             |this, view, event: &DocumentEvent, window, cx| match event {
                 DocumentEvent::Draft(sql) => {
-                    let count = this.tabs.len();
-                    this.open(Mode::Query, window, cx);
-                    if this.tabs.len() > count
-                        && let Some(tab) = this.tabs.last_mut()
-                    {
-                        tab.title = "Schema change".into();
-                        tab.view
-                            .update(cx, |view, cx| view.set_ddl(sql.clone(), window, cx));
-                    }
+                    this.open_ddl(sql.clone(), window, cx);
                 }
                 DocumentEvent::Tool(title, sql) => {
                     let count = this.tabs.len();

@@ -17,6 +17,7 @@ use gpui::{
 use std::{collections::HashMap, sync::Arc};
 
 mod bastions;
+pub(crate) mod create_table;
 mod diagnosis;
 mod engine;
 mod engine_view;

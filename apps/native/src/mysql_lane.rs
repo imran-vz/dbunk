@@ -397,6 +397,35 @@ impl MySqlLane {
         self.select_tab(&id, window, cx);
     }
 
+    pub fn draft_namespace(&self, cx: &gpui::App) -> Option<String> {
+        let id = self.active.as_ref()?;
+        self.documents
+            .iter()
+            .find(|doc| &doc.id == id)?
+            .view
+            .read(cx)
+            .database()
+            .map(str::to_owned)
+    }
+
+    pub fn open_ddl(
+        &mut self,
+        database: String,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before = self.documents.len();
+        self.open(DocKind::Query, Some(database), window, cx);
+        let Some(tab) = self.documents.get_mut(before) else {
+            return false;
+        };
+        tab.title = "Create table".into();
+        tab.view
+            .update(cx, |view, cx| view.set_ddl(sql, window, cx));
+        true
+    }
+
     pub fn new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open(DocKind::Query, None, window, cx);
     }

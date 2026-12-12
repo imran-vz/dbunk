@@ -18,6 +18,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("pin-tab", "Pin or unpin tab"),
     ("new-connection", "New connection"),
     ("open-table", "Open table by name"),
+    ("create-table", "Create table"),
     ("history", "Query history"),
     ("saved", "Saved queries"),
     ("objects", "Objects"),
@@ -101,6 +102,7 @@ fn command(id: &str) -> Option<Operation> {
         "pin-tab" => Operation::Pin,
         "new-connection" => Operation::NewConnection,
         "open-table" => Operation::OpenTable,
+        "create-table" => Operation::CreateTable,
         "history" => Operation::Library(WorkspaceTool::History),
         "saved" => Operation::Library(WorkspaceTool::SavedQueries),
         "objects" => Operation::Library(WorkspaceTool::Objects),
@@ -138,6 +140,7 @@ impl Workspace {
         let mut items: Vec<_> = COMMANDS
             .iter()
             .filter(|(id, _)| general || !GENERAL_ONLY.contains(id))
+            .filter(|(id, _)| *id != "create-table" || self.can_create_table())
             .map(|(id, label)| {
                 Item::new(
                     format!("command:{id}"),

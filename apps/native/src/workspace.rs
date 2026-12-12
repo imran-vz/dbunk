@@ -1,5 +1,7 @@
 //! Selected stage04 persistent Navigator. Documents own editors and results;
 //! the workspace owns focus, fair draining, restoration and acknowledged saves.
+#[path = "workspace_create.rs"]
+mod create;
 #[path = "workspace_engines.rs"]
 mod engines;
 #[path = "workspace_health.rs"]
@@ -92,6 +94,7 @@ enum Operation {
     Move(bool),
     NewConnection,
     OpenTable,
+    CreateTable,
     Library(WorkspaceTool),
     SaveQuery,
     Credentials,
@@ -183,7 +186,7 @@ pub struct Workspace {
     /// Bumped by each user action; keys the error shake so a repeated
     /// identical error still moves.
     message_seq: u64,
-    dialog: Option<Entity<Form>>,
+    dialog: Option<gpui::AnyView>,
     managed: Option<Entity<managed_view::ManagedServersView>>,
     _managed_events: Option<Subscription>,
     focus: FocusHandle,
@@ -1544,7 +1547,7 @@ impl Workspace {
                 }),
             );
         form.update(cx, |form, cx| form.focus(window, cx));
-        self.dialog = Some(form);
+        self.dialog = Some(form.into());
         cx.notify();
     }
 
@@ -1651,6 +1654,7 @@ impl Workspace {
                 self.open_library(kind, window, cx);
             }
             Operation::SaveQuery => self.save_query(window, cx),
+            Operation::CreateTable => self.create_table(window, cx),
             Operation::OpenTable => {
                 if self.selected_connection.is_none() {
                     self.message = Some("Select a connection first".into());

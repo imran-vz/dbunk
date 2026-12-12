@@ -311,6 +311,21 @@ impl MySqlDocument {
         }
     }
 
+    pub fn database(&self) -> Option<&str> {
+        match &self.kind {
+            DocKind::Query => self.query.as_ref()?.database.as_deref(),
+            DocKind::Data(o) | DocKind::Structure(o) | DocKind::Definition(o) => Some(&o.database),
+        }
+    }
+
+    pub fn set_ddl(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(query) = &self.query {
+            query
+                .editor
+                .update(cx, |editor, cx| editor.set_text(sql, window, cx));
+        }
+    }
+
     pub fn open_tool(&mut self, sql: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(query) = &self.query {
             query
