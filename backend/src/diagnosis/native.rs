@@ -230,10 +230,29 @@ async fn diagnose_startup(
     probe: &mut Probe<'_>,
     report: &mut Report,
 ) -> Result<Option<Started>, String> {
-    let mode = spec.tls.mode;
-    let verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
+    let mut transport = spec.tls.clone();
+    if transport.mode == PgTlsMode::Allow {
+        let started = Instant::now();
+        let attempt = allow::attempt(stream, spec, report, Some(probe.drivers));
+        match probe.wait(attempt).await {
+            Err(stop) => {
+                let stage = STAGE_ORDER[report.stages.len()];
+                return stopped(stop, report, stage, started);
+            }
+            Ok(allow::Attempt::Plain(result)) => {
+                return finish_startup(Ok(result), None, false, report, started);
+            }
+            Ok(allow::Attempt::Require(retry)) => {
+                transport.mode = PgTlsMode::Require;
+                stream = retry;
+            }
+            Ok(allow::Attempt::Failed) => return Ok(None),
+        }
+    }
+    let mode = transport.mode;
+    let verification = tls::pool_hostname_verification(&transport, &spec.host);
     let tls_started = Instant::now();
-    let tls_config = match tls::native::client_config(&spec.tls) {
+    let tls_config = match tls::native::client_config(&transport) {
         Ok(config) => config,
         Err(_) => {
             fail(
@@ -336,6 +355,16 @@ async fn diagnose_startup(
         auth_started = Instant::now();
         startup(&config, stream, NoTls, probe).await
     };
+    finish_startup(startup, handshake, client_cert, report, auth_started)
+}
+
+fn finish_startup(
+    startup: Result<Result<Started, tokio_postgres::Error>, Stop>,
+    mut handshake: Option<(u64, StageDetail)>,
+    client_cert: bool,
+    report: &mut Report,
+    auth_started: Instant,
+) -> Result<Option<Started>, String> {
     let client = match startup {
         Err(stop) => {
             confirm_handshake(report, handshake.take());

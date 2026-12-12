@@ -30,9 +30,10 @@ fn pg(port: u16, mode: PgTlsMode, timeout: u32) -> crate::PgStoredConnection {
 }
 async fn startup_packet(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
     let length = stream.read_u32().await.unwrap() as usize;
-    assert!((8..8192).contains(&length));
+    assert!((9..8192).contains(&length));
     let mut payload = vec![0; length - 4];
     stream.read_exact(&mut payload).await.unwrap();
+    assert!(matches!(&payload[..4], [0, 3, 0, 0 | 2]));
 }
 async fn ready(stream: &mut TcpStream) {
     stream
@@ -296,22 +297,10 @@ async fn session_option_failure_is_database_failure_and_never_reachable() {
     );
 }
 
-/// A synthetic TLS peer advertises both SCRAM mechanisms, then stops at the
-/// first SASL packet. This exercises the binding decision without a database.
-#[tokio::test]
-async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
+fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use std::sync::Arc;
-    use tokio::net::{TcpListener, TcpSocket};
-    use tokio_rustls::TlsAcceptor;
-
-    let unavailable = TcpSocket::new_v4().unwrap();
-    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let standby_addr = standby.local_addr().unwrap();
-    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cert_path = tls::testdata("db-example.pem");
-    let cert = CertificateDer::from_pem_file(&cert_path).unwrap();
+    let cert = CertificateDer::from_pem_file(tls::testdata("db-example.pem")).unwrap();
     let key = PrivateKeyDer::from_pem_file(tls::testdata("client-key.pem")).unwrap();
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -321,16 +310,27 @@ async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
     .with_no_client_auth()
     .with_single_cert(vec![cert], key)
     .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
+}
+
+/// A synthetic TLS peer advertises both SCRAM mechanisms, then stops at the
+/// first SASL packet. This exercises the binding decision without a database.
+#[tokio::test]
+async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
+    use tokio::net::{TcpListener, TcpSocket};
+    let unavailable = TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let standby_addr = standby.local_addr().unwrap();
+    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cert_path = tls::testdata("db-example.pem");
     let server = tokio::spawn(async move {
         let (mut stream, _) = standby.accept().await.unwrap();
         let mut request = [0; 8];
         stream.read_exact(&mut request).await.unwrap();
         assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
         stream.write_all(b"S").await.unwrap();
-        let mut tls = TlsAcceptor::from(Arc::new(server_config))
-            .accept(stream)
-            .await
-            .unwrap();
+        let mut tls = test_tls_acceptor().accept(stream).await.unwrap();
         let len = tls.read_u32().await.unwrap() as usize;
         assert!((8..8192).contains(&len));
         tls.read_exact(&mut vec![0; len - 4]).await.unwrap();
@@ -444,4 +444,162 @@ async fn an_unmatched_target_is_a_database_failure_before_role_setup() {
     );
     server_one.await.unwrap();
     server_two.await.unwrap();
+}
+
+async fn startup_rejection(stream: &mut (impl tokio::io::AsyncWrite + Unpin), code: &str) {
+    let body = format!("SFATAL\0C{code}\0Mprivate authentication detail\0\0");
+    stream.write_u8(b'E').await.unwrap();
+    stream.write_u32((body.len() + 4) as u32).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn allow_retries_an_initial_access_rule_rejection_with_mandatory_tls_on_that_peer() {
+    for accepts_tls in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let next = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = pg(port, PgTlsMode::Allow, 2000);
+        settings.driver_options.as_mut().unwrap().alternate_hosts =
+            Some(next.local_addr().unwrap().to_string());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            startup_packet(&mut stream).await;
+            startup_rejection(&mut stream, "28000").await;
+            closed(stream).await;
+            let (mut retry, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8];
+            retry.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+            if accepts_tls {
+                retry.write_all(b"S").await.unwrap();
+                let mut tls = test_tls_acceptor().accept(retry).await.unwrap();
+                startup_packet(&mut tls).await;
+                startup_rejection(&mut tls, "28000").await;
+            } else {
+                retry.write_all(b"N").await.unwrap();
+                assert_eq!(
+                    retry.read_u8().await.unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof
+                );
+            }
+            listener
+        });
+        let (_cancel, receiver) = watch::channel(false);
+        let report = run(&settings, &DriverJoins::default(), receiver)
+            .await
+            .unwrap();
+        if accepts_tls {
+            assert!(
+                matches!(
+                    report.stages[3].result,
+                    NativeStageResult::Passed {
+                        detail: Some(NativeStageDetail::Tls {
+                            encrypted: true,
+                            certificate_verified: false,
+                            hostname_verified: false,
+                            ..
+                        }),
+                        ..
+                    }
+                ),
+                "{report:?}"
+            );
+            assert!(matches!(
+                report.stages[4].result,
+                NativeStageResult::Failed {
+                    kind: NativeFailureKind::AuthenticationFailed,
+                    ..
+                }
+            ));
+        } else {
+            assert!(
+                matches!(
+                    report.stages[3].result,
+                    NativeStageResult::Failed {
+                        kind: NativeFailureKind::ServerRefusedTls,
+                        ..
+                    }
+                ),
+                "{report:?}"
+            );
+        }
+        assert!(!report
+            .warnings
+            .contains(&NativeDiagnosisWarning::NotEncrypted));
+        let listener = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        for endpoint in [listener, next] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), endpoint.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn allow_does_not_replay_passwords_ambiguous_disconnects_or_late_errors() {
+    for (authenticated, code) in [(false, Some("28P01")), (true, Some("28000")), (false, None)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            startup_packet(&mut stream).await;
+            if authenticated {
+                stream
+                    .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+            }
+            if let Some(code) = code {
+                startup_rejection(&mut stream, code).await;
+            }
+            drop(stream);
+            listener
+        });
+        let (_cancel, receiver) = watch::channel(false);
+        let report = run(
+            &pg(port, PgTlsMode::Allow, 2000),
+            &DriverJoins::default(),
+            receiver,
+        )
+        .await
+        .unwrap();
+        let listener = server.await.unwrap();
+        assert!(
+            matches!(
+                report.outcome,
+                NativeDiagnosisOutcome::Failed {
+                    stage: NativeStageKind::Authentication
+                }
+            ),
+            "{report:?}"
+        );
+        assert!(matches!(
+            report.stages[3].result,
+            NativeStageResult::Passed {
+                detail: Some(NativeStageDetail::Tls {
+                    encrypted: false,
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(report
+            .warnings
+            .contains(&NativeDiagnosisWarning::NotEncrypted));
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("private authentication detail"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
 }

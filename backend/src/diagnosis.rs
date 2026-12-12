@@ -10,6 +10,7 @@
 //! PostgreSQL only gets the full ladder. Other engines get the tunnel
 //! stage and one `database` stage wrapping today's ping.
 
+mod allow;
 #[cfg(feature = "isolated-profile")]
 pub(crate) mod native;
 
@@ -119,7 +120,7 @@ pub(crate) enum StageDetail {
     },
     Tls {
         /// From `pg_stat_ssl` when the session got that far, else from the
-        /// handshake outcome. The only honest source for `prefer`.
+        /// handshake outcome. This includes fallback modes.
         encrypted: bool,
         protocol: Option<String>,
         cipher: Option<String>,
@@ -438,14 +439,7 @@ fn report_dial<T>(
             Some(socket)
         }
         Err(error) => {
-            let kind = match error.kind() {
-                io::ErrorKind::ConnectionRefused => FailureKind::ConnectionRefused,
-                io::ErrorKind::TimedOut => FailureKind::TimedOut,
-                io::ErrorKind::HostUnreachable
-                | io::ErrorKind::NetworkUnreachable
-                | io::ErrorKind::NetworkDown => FailureKind::Unreachable,
-                _ => FailureKind::Other,
-            };
+            let kind = tcp_failure(&error);
             report.fail(
                 DiagnosisStageKind::Tcp,
                 tcp_started,
@@ -467,6 +461,17 @@ fn report_dial<T>(
             );
             None
         }
+    }
+}
+
+fn tcp_failure(error: &io::Error) -> FailureKind {
+    match error.kind() {
+        io::ErrorKind::ConnectionRefused => FailureKind::ConnectionRefused,
+        io::ErrorKind::TimedOut => FailureKind::TimedOut,
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::NetworkDown => FailureKind::Unreachable,
+        _ => FailureKind::Other,
     }
 }
 
@@ -637,8 +642,8 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
     );
 }
 
-/// A probe never repeats authentication after a failure. For prefer-standby,
-/// keep the first primary's connection and matching transport report together.
+/// For prefer-standby, keep the first primary's connection and matching
+/// transport report together. No login is repeated to select a fallback.
 struct DiagnosisChoice<T> {
     fallback: Option<(T, Report)>,
     tried: bool,
@@ -702,11 +707,35 @@ async fn diagnose_startup(
     report: &mut Report,
     connect_timeout: Duration,
 ) -> Option<tokio_postgres::Client> {
-    let mode = spec.tls.mode;
-    let pool_hostname_verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
+    let mut transport = spec.tls.clone();
+    let stream = if transport.mode == PgTlsMode::Allow {
+        let started = Instant::now();
+        match allow::attempt(stream, spec, report, None).await {
+            allow::Attempt::Plain(result) => {
+                return finish_startup(
+                    result
+                        .map(|(client, _)| client)
+                        .map_err(StartupError::Postgres),
+                    None,
+                    false,
+                    report,
+                    started,
+                );
+            }
+            allow::Attempt::Require(stream) => {
+                transport.mode = PgTlsMode::Require;
+                stream
+            }
+            allow::Attempt::Failed => return None,
+        }
+    } else {
+        stream
+    };
+    let mode = transport.mode;
+    let pool_hostname_verification = tls::pool_hostname_verification(&transport, &spec.host);
     // tls ------------------------------------------------------------------
     let tls_started = Instant::now();
-    let tls_config = match tls::client_config(&spec.tls) {
+    let tls_config = match tls::client_config(&transport) {
         Ok(config) => config,
         Err(error) => {
             report.fail(
@@ -843,8 +872,22 @@ async fn diagnose_startup(
         }
     };
 
-    // authentication -------------------------------------------------------
-    let started = Instant::now();
+    finish_startup(
+        startup,
+        handshake,
+        client_cert_configured,
+        report,
+        Instant::now(),
+    )
+}
+
+fn finish_startup(
+    startup: Result<tokio_postgres::Client, StartupError>,
+    mut handshake: Option<(u64, StageDetail)>,
+    client_cert_configured: bool,
+    report: &mut Report,
+    started: Instant,
+) -> Option<tokio_postgres::Client> {
     let client = match startup {
         Ok(client) => {
             confirm_handshake(report, handshake.take());
