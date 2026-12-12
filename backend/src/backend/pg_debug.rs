@@ -16,7 +16,10 @@ const API: &str = "
 SELECT n.nspname::pg_catalog.text AS schema_name,
        pg_catalog.format('%s:%s:%s:%s', pg_catalog.pg_backend_pid(), e.oid, n.oid,
          pg_catalog.string_agg(p.oid::pg_catalog.text, ',' ORDER BY p.oid)) AS binding,
-       pg_catalog.current_setting('dbunk.debug_binding', true) AS previous
+       pg_catalog.current_setting('dbunk.debug_binding', true) AS previous,
+       pg_catalog.max(t.typrelid) FILTER (WHERE t.typname OPERATOR(pg_catalog.=) 'breakpoint') AS breakpoint_rel,
+       pg_catalog.max(t.typrelid) FILTER (WHERE t.typname OPERATOR(pg_catalog.=) 'var') AS var_rel,
+       pg_catalog.max(t.typrelid) FILTER (WHERE t.typname OPERATOR(pg_catalog.=) 'frame') AS frame_rel
 FROM pg_catalog.pg_extension e
 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
 JOIN pg_catalog.pg_depend d ON d.refobjid OPERATOR(pg_catalog.=) e.oid
@@ -26,6 +29,9 @@ JOIN pg_catalog.pg_depend d ON d.refobjid OPERATOR(pg_catalog.=) e.oid
 JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) d.objid
   AND p.pronamespace OPERATOR(pg_catalog.=) n.oid
 JOIN pg_catalog.pg_language lang ON p.prolang OPERATOR(pg_catalog.=) lang.oid
+LEFT JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.prorettype
+  AND t.typnamespace OPERATOR(pg_catalog.=) n.oid
+  AND t.typtype OPERATOR(pg_catalog.=) 'c'
 JOIN (VALUES
   ('pldbg_create_listener',''), ('pldbg_set_global_breakpoint','23 26 23 23'),
   ('pldbg_wait_for_target','23'), ('pldbg_wait_for_breakpoint','23'),
@@ -205,14 +211,23 @@ impl DebugCommand {
         } else {
             " AND api.previous OPERATOR(pg_catalog.=) api.binding"
         };
-        // Materialize the handle so a lateral call can never be hoisted
-        // ahead of the identity check by subquery flattening.
+        // pldebugger calls RelationNameGetTupleDesc with bare names. Change
+        // the path only inside the admitted autocommit transaction. Listing
+        // pg_temp last prevents its usual implicit precedence over relations.
+        // Materialize first, then check the actual relation OIDs visible to
+        // the C functions against the extension's declared result types.
         let guard = format!(
             "(WITH pinned AS MATERIALIZED (
-               {context} FROM ({API}) api
+               {context}, api.breakpoint_rel, api.var_rel, api.frame_rel,
+                 pg_catalog.set_config('search_path',
+                   pg_catalog.format('pg_catalog, %I, pg_temp', api.schema_name), true) AS local_path
+               FROM ({API}) api
                WHERE api.binding OPERATOR(pg_catalog.=) '{binding}'
                  AND api.schema_name OPERATOR(pg_catalog.=) {}{same_session}
-             ) SELECT * FROM pinned)",
+             ) SELECT * FROM pinned
+               WHERE pg_catalog.pg_table_is_visible(pinned.breakpoint_rel)
+                 AND pg_catalog.pg_table_is_visible(pinned.var_rel)
+                 AND pg_catalog.pg_table_is_visible(pinned.frame_rel))",
             crate::quote_literal(schema)
         );
         // Insert the identifier last. No catalog-provided text is rescanned

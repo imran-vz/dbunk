@@ -19,6 +19,14 @@ async fn dial(port: u16, password: &str) -> Result<Client, String> {
     Ok(client)
 }
 
+async fn search_path(client: &Client) -> Result<String, String> {
+    client
+        .query_one("SHOW search_path", &[])
+        .await
+        .map(|row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
 pub async fn run(port: u16, password: &str) -> Result<(), String> {
     let target = dial(port, password).await?;
     let client = dial(port, password).await?;
@@ -34,6 +42,16 @@ pub async fn run(port: u16, password: &str) -> Result<(), String> {
             .await
             .map_err(err)?;
     }
+    // Unqualified composite lookups in the extension must not see the
+    // caller's temporary relations, even when pg_temp normally comes first.
+    client
+        .batch_execute(
+            "CREATE TEMP TABLE breakpoint (func boolean, linenumber integer, targetname text);
+         SET search_path = public, pg_catalog",
+        )
+        .await
+        .map_err(err)?;
+    let original_path = search_path(&client).await?;
     assert!(Wait.resolve(&client).await.is_err());
     client
         .batch_execute(
@@ -73,6 +91,7 @@ $$",
         .await
         .map_err(err)?;
     assert_eq!(location.get::<_, u32>("func").to_string(), oid);
+    assert_eq!(search_path(&client).await?, original_path);
     let source = client
         .query(
             &Source
@@ -140,6 +159,7 @@ $$",
     let _ = client.query(&Continue.resolve(&client).await?, &[]).await;
     let row = call.await.map_err(|e| e.to_string())?.map_err(err)?;
     assert_eq!(row.get::<_, i32>(0), 42);
+    assert_eq!(search_path(&client).await?, original_path);
     if relocatable {
         client
             .batch_execute(
