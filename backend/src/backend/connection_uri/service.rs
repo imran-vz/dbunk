@@ -19,8 +19,10 @@ pub struct ParsedPostgresService {
     /// environment or an existing credential associated with another host.
     pub password: Option<String>,
     pub tls: DevelopmentTlsOptions,
+    /// No explicit TLS preference. A form may retain stricter verification.
+    pub tls_defaulted: bool,
     pub driver_options: DevelopmentDriverOptions,
-    /// A JDBC read-only request can strengthen the native policy.
+    /// A JDBC or startup setting can strengthen the native read-only policy.
     pub read_only: bool,
 }
 
@@ -120,6 +122,7 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "user"
             | "password"
             | "sslmode"
+            | "requiressl"
             | "sslrootcert"
             | "sslcert"
             | "sslkey"
@@ -129,7 +132,9 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "application_name"
             | "fallback_application_name"
             | "connect_timeout"
-            | "keepalives_idle",
+            | "keepalives_idle"
+            | "keepalives"
+            | "options",
             _,
         ) => Ok(()),
         // These settings already match the native driver.
@@ -144,8 +149,8 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
         {
             Ok(())
         }
-        ("passfile" | "service" | "servicefile" | "options" | "sslpassword", _) => {
-            Err("External credentials, nested services and raw startup options are unsupported")
+        ("passfile" | "service" | "servicefile" | "sslpassword", _) => {
+            Err("External credentials and nested services are unsupported")
         }
         _ if [
             "ssl",
@@ -179,11 +184,20 @@ fn certificate_path(value: Option<&str>) -> Result<Option<String>, String> {
 fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, String> {
     use DevelopmentTlsMode::*;
     let root = values.get("sslrootcert").copied();
+    let legacy = match values.get("requiressl").copied() {
+        Some("1") => Some(Require),
+        Some("0") => Some(Prefer),
+        Some(_) => return Err("Use 0 or 1 for requiressl".into()),
+        None => None,
+    };
     let mut mode = match values.get("sslmode") {
         Some(name) => parse_tls(name).ok_or("Unsupported PostgreSQL sslmode")?,
         None if root == Some("system") => VerifyFull,
-        None => Prefer,
+        None => legacy.unwrap_or(Prefer),
     };
+    if legacy.is_some_and(|requested| requested != mode) {
+        return Err("Conflicting PostgreSQL sslmode and requiressl settings".into());
+    }
     let root_cert_path = match root {
         Some("system") if mode != VerifyFull => {
             return Err("sslrootcert=system requires verify-full".into())
@@ -267,7 +281,8 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
         if get("load_balance_hosts") == Some("random") {
             return Err("Random PostgreSQL host order requires a direct TCP connection".into());
         }
-        if (get("sslmode").is_some() && tls.mode != DevelopmentTlsMode::Disable)
+        if ((get("sslmode").is_some() || get("requiressl").is_some())
+            && tls.mode != DevelopmentTlsMode::Disable)
             || get("sslrootcert").is_some()
             || tls.client_cert_path.is_some()
         {
@@ -310,7 +325,15 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
                 .ok_or_else(|| "PostgreSQL timeout is too large".to_string())
         })
         .transpose()?;
-    Ok(ParsedPostgresService {
+    if let Some(active) = get("keepalives") {
+        if active != "1" || get("keepalives_idle").is_none() {
+            return Err("Specify keepalives=1 with a positive keepalives_idle interval".into());
+        }
+    }
+    let mut parsed = ParsedPostgresService {
+        tls_defaulted: get("sslmode").is_none()
+            && get("requiressl").is_none()
+            && tls.mode == DevelopmentTlsMode::Prefer,
         host,
         port,
         user: user.into(),
@@ -323,12 +346,172 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             target_session_attrs: target_session_attrs.map(str::to_owned),
             load_balance_hosts: load_balance_hosts.map(str::to_owned),
             channel_binding: channel_binding.map(str::to_owned),
-            application_name: application_name.map(str::to_owned),
+            application_name: get("application_name").map(str::to_owned),
             connect_timeout_ms,
             keepalive_seconds: get("keepalives_idle").map(seconds).transpose()?,
             ..Default::default()
         },
-    })
+    };
+    if let Some(options) = get("options") {
+        session_options(options, &mut parsed)?;
+    }
+    if parsed.driver_options.application_name.is_none() {
+        parsed.driver_options.application_name = application_name.map(str::to_owned);
+    }
+    Ok(parsed)
+}
+
+const INVALID_FLAGS: &str = "Use only supported PostgreSQL -c name=value or --name=value settings";
+const INVALID_TIME: &str = "Use an exact PostgreSQL timeout between 0 and 2147483647 milliseconds";
+
+/// Accept only whole milliseconds, independently of input units. Reject
+/// ambiguous octal notation and any fractional rounding or overflow.
+fn milliseconds(value: &str) -> Result<u32, String> {
+    let split = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let factor: u64 = match unit.trim_ascii_start() {
+        "us" => 1,
+        "ms" | "" => 1000,
+        "s" => 1_000_000,
+        "min" => 60_000_000,
+        "h" => 3_600_000_000,
+        "d" => 86_400_000_000,
+        _ => return Err(INVALID_TIME.into()),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.is_empty()
+        || (whole.len() > 1 && whole.starts_with('0'))
+        || number.ends_with('.')
+        || fraction.len() > 9
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(INVALID_TIME.into());
+    }
+    let scale = 1000 * 10u128.pow(fraction.len() as u32);
+    let micros = format!("{whole}{fraction}")
+        .parse::<u128>()
+        .ok()
+        .and_then(|n| n.checked_mul(factor.into()))
+        .ok_or(INVALID_TIME)?;
+    if !micros.is_multiple_of(scale) || micros / scale > i32::MAX as u128 {
+        return Err(INVALID_TIME.into());
+    }
+    Ok((micros / scale) as u32)
+}
+
+/// The native search-path field separates names with commas. Quoted names
+/// containing a comma or leading/trailing whitespace cannot round-trip.
+pub(super) fn schema_list(value: &str) -> Result<Vec<String>, String> {
+    const INVALID: &str = "Use up to 64 PostgreSQL schema names without embedded commas";
+    let mut names = Vec::new();
+    for part in value.split(',').map(str::trim) {
+        let name = if let Some(quoted) = part.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            let decoded = quoted.replace("\"\"", "\"");
+            if decoded.replace('"', "\"\"") != quoted || decoded.trim() != decoded {
+                return Err(INVALID.into());
+            }
+            decoded
+        } else if part == "$user"
+            || (part
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')))
+        {
+            part.to_ascii_lowercase()
+        } else {
+            return Err(INVALID.into());
+        };
+        if names.len() >= 64
+            || name.is_empty()
+            || name.len() > 63
+            || name.chars().any(char::is_control)
+        {
+            return Err(INVALID.into());
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// PostgreSQL splits options on whitespace with backslash escapes. This
+/// is not a shell command. No pasted flags or SQL go to the server.
+fn session_options(options: &str, parsed: &mut ParsedPostgresService) -> Result<(), String> {
+    let mut args = Vec::new();
+    let mut chars = options.chars().peekable();
+    while chars.peek().is_some() {
+        let mut arg = String::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => arg.push(chars.next().ok_or(INVALID_FLAGS)?),
+                c if c.is_ascii_whitespace() => break,
+                _ => arg.push(ch),
+            }
+        }
+        if !arg.is_empty() {
+            if args.len() >= 64 {
+                return Err(INVALID_FLAGS.into());
+            }
+            args.push(arg);
+        }
+    }
+    let driver = &mut parsed.driver_options;
+    let mut args = args.iter();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(arg) = args.next() {
+        let assignment = if arg == "-c" {
+            args.next().ok_or(INVALID_FLAGS)?.as_str()
+        } else {
+            arg.strip_prefix("-c")
+                .or_else(|| arg.strip_prefix("--"))
+                .ok_or(INVALID_FLAGS)?
+        };
+        let (key, value) = assignment.split_once('=').ok_or(INVALID_FLAGS)?;
+        let key = key.replace('-', "_").to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err("Duplicate PostgreSQL startup setting".into());
+        }
+        match key.as_str() {
+            "statement_timeout" => driver.statement_timeout_ms = Some(milliseconds(value)?),
+            "lock_timeout" => driver.lock_timeout_ms = Some(milliseconds(value)?),
+            "idle_in_transaction_session_timeout" => {
+                driver.idle_in_transaction_timeout_ms = Some(milliseconds(value)?)
+            }
+            "search_path" => driver.default_search_path = Some(schema_list(value)?),
+            "timezone"
+                if !value.is_empty()
+                    && value.len() <= MAX_FIELD_BYTES
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"+-_/:.".contains(&b)) =>
+            {
+                driver.time_zone = Some(value.to_owned())
+            }
+            "application_name"
+                if !value.is_empty()
+                    && value.trim() == value
+                    && value.len() <= 63
+                    && value.bytes().all(|b| (b' '..=b'~').contains(&b)) =>
+            {
+                super::set_unique(&mut driver.application_name, value.to_owned())
+                    .map_err(|_| "Conflicting PostgreSQL application names")?;
+            }
+            "default_transaction_read_only"
+                if matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "on" | "yes" | "true" | "1"
+                ) =>
+            {
+                parsed.read_only = true
+            }
+            _ => return Err("Unsupported PostgreSQL startup setting. Check the -c options".into()),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

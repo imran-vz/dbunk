@@ -596,7 +596,7 @@ fn paste_rejects_ambiguous_or_unsafe_settings_without_exposing_values_or_keys() 
         "jdbc:postgresql://db/app?password=SECRET%ZZ",
         "jdbc:postgresql://user:SECRET@db/app",
         "jdbc:postgresql://db/app?readOnly=true&readOnly=false",
-        "jdbc:postgresql://db/app?currentSchema=ok%2C%22oops%22",
+        "jdbc:postgresql://db/app?currentSchema=ok%2C%22oops",
     ] {
         let error = parse_postgres_connection(input).unwrap_err();
         assert!(!error.contains("SECRET"));
@@ -618,4 +618,146 @@ fn paste_rejects_ambiguous_or_unsafe_settings_without_exposing_values_or_keys() 
         parse_postgres_connection("postgresql://user:pass@db/dev"),
         Ok(PostgresImport::Uri(_))
     ));
+}
+
+#[test]
+fn startup_settings_map_to_identical_typed_fields_from_each_source() {
+    let options = "-c statement_timeout=1.5s -clock_timeout=2000us --idle-in-transaction-session-timeout=2min -c TimeZone=Europe/Berlin -c search_path=app,public -c default_transaction_read_only=on";
+    let mut encoded = String::new();
+    encode_component(options, &mut encoded);
+    let file = format!("[app]\nhost=h\noptions={options}");
+    for parsed in [
+        imported(&format!("host=h options='{options}'")),
+        imported(&format!("postgres://h/db?options={encoded}")),
+        imported(&format!("jdbc:postgresql://h/db?options={encoded}")),
+        parse_postgres_service(&file, "app").unwrap(),
+    ] {
+        assert!(parsed.read_only);
+        assert!(parsed.tls_defaulted);
+        let driver = parsed.driver_options;
+        assert_eq!(driver.statement_timeout_ms, Some(1500));
+        assert_eq!(driver.lock_timeout_ms, Some(2));
+        assert_eq!(driver.idle_in_transaction_timeout_ms, Some(120_000));
+        assert_eq!(driver.time_zone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(driver.default_search_path.unwrap(), ["app", "public"]);
+    }
+    let escaped =
+        imported(r#"host=h options='-c application_name=Data\\ Viewer -c lock_timeout=0'"#);
+    assert_eq!(
+        escaped.driver_options.application_name.as_deref(),
+        Some("Data Viewer")
+    );
+    assert_eq!(escaped.driver_options.lock_timeout_ms, Some(0));
+}
+
+#[test]
+fn uri_prefill_imports_tls_paths_passwords_and_explicit_service_requests_atomically() {
+    let settings = imported("postgresql://ops@db.example:5434/prod?password=SENTINEL+p%2B%3D&sslmode=require&sslrootcert=%2Fprivate%2Ftrust%20store.pem&sslcert=/keys/client.crt&sslkey=/keys/client.pem");
+    assert_eq!(settings.password.as_deref(), Some("SENTINEL+p+="));
+    assert!(!format!("{settings:?}").contains("SENTINEL"));
+    assert_eq!(settings.host, "db.example");
+    assert_eq!(settings.port, 5434);
+    assert_eq!(settings.user, "ops");
+    assert_eq!(settings.tls.mode, DevelopmentTlsMode::VerifyCa);
+    assert!(!settings.tls_defaulted);
+    assert_eq!(
+        settings.tls.root_cert_path.as_deref(),
+        Some("/private/trust store.pem")
+    );
+    assert_eq!(
+        settings.tls.client_key_path.as_deref(),
+        Some("/keys/client.pem")
+    );
+    let ips = imported("postgres:///db?hostaddr=192.0.2.1,2001:db8::2&port=5432,6000");
+    assert_eq!(ips.host, "192.0.2.1");
+    assert_eq!(
+        ips.driver_options.alternate_hosts.as_deref(),
+        Some("[2001:db8::2]:6000")
+    );
+    let PostgresImport::Service(request) =
+        parse_postgres_connection("postgresql:///orders?service=local&user=app").unwrap()
+    else {
+        panic!("expected explicit file selection")
+    };
+    let resolved = request
+        .resolve("[local]\nhost=db\nsslrootcert=system\noptions=--statement-timeout=3s")
+        .unwrap();
+    assert_eq!(resolved.tls.mode, DevelopmentTlsMode::VerifyFull);
+    assert_eq!(resolved.database, "orders");
+    assert_eq!(resolved.driver_options.statement_timeout_ms, Some(3000));
+}
+
+#[test]
+fn jdbc_quoted_schema_names_and_explicit_sslmode_keep_their_meaning() {
+    let parsed = imported("jdbc:postgresql://h/db?currentSchema=%22Sales+Data%22%2C%22a%22%22b%22%2CPUBLIC&ssl=false&sslmode=verify-full");
+    assert_eq!(
+        parsed.driver_options.default_search_path.unwrap(),
+        ["Sales Data", "a\"b", "public"]
+    );
+    assert_eq!(parsed.tls.mode, DevelopmentTlsMode::VerifyFull);
+    assert!(!parsed.tls_defaulted);
+    assert_eq!(
+        imported("jdbc:postgresql://h/db?sslmode=disable&ssl=false")
+            .tls
+            .mode,
+        DevelopmentTlsMode::Disable
+    );
+    assert_eq!(
+        imported("host=h keepalives=1 keepalives_idle=20")
+            .driver_options
+            .keepalive_seconds,
+        Some(20)
+    );
+}
+
+#[test]
+fn unsafe_or_lossy_startup_options_are_rejected_without_echoing_secrets() {
+    for text in [
+        "host=h options='-c role=SECRET'",
+        "host=h options='-c statement_timeout=1;SELECT'",
+        "host=h options='-c lock_timeout=2147483648'",
+        "host=h options='-c statement_timeout=1us'",
+        "host=h options='-c statement_timeout=1 -cstatement_timeout=2'",
+        "host=h options='--session-preload-libraries=SECRET'",
+        "host=h options='-c default_transaction_read_only=off'",
+        "host=h options='-c search_path=ok,,other'",
+        "host=h options='-c search_path=\"has,comma\"'",
+        "host=h keepalives=0 keepalives_idle=120",
+        "postgresql://u:SECRET@db/d?password=other",
+        "postgresql://h/db?sslmode=disable&sslrootcert=/SECRET",
+        "postgresql://h/db?sslkey=/SECRET&sslmode=verify-full",
+        "postgresql://h/db?options=-c%20role%3DSECRET",
+        "postgresql://h/db?client_encoding=LATIN1",
+        "jdbc:postgresql://h/db?currentSchema=public&options=-c+search_path%3Dother",
+        "jdbc:postgresql://h/db?readOnly=false&options=-c+default_transaction_read_only%3Don",
+        "jdbc:postgresql://h/db?ssl=false&ssl=true",
+    ] {
+        let error = parse_postgres_connection(text).unwrap_err();
+        assert!(!error.contains("SECRET"));
+    }
+}
+
+#[test]
+fn service_import_allows_stricter_verification_without_redirecting_credentials() {
+    let profile = "[local]\nhost=db\npassword=SECRET";
+    let PostgresImport::Service(request) =
+        parse_postgres_connection("jdbc:postgresql:app?service=local&ssl=true").unwrap()
+    else {
+        panic!("expected an explicit service file");
+    };
+    let verified = request.resolve(profile).unwrap();
+    assert_eq!(verified.tls.mode, DevelopmentTlsMode::VerifyFull);
+    assert_eq!(verified.password.as_deref(), Some("SECRET"));
+    assert_eq!(
+        parse_postgres_service(&format!("{profile}\nrequiressl=1"), "local")
+            .unwrap()
+            .tls
+            .mode,
+        DevelopmentTlsMode::Require
+    );
+    assert!(parse_postgres_service(
+        &format!("{profile}\nrequiressl=0\nsslmode=verify-full"),
+        "local"
+    )
+    .is_err());
 }

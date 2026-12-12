@@ -23,6 +23,7 @@ struct Parameters {
     values: HashMap<String, String>,
     search_path: Option<Vec<String>>,
     read_only: Option<bool>,
+    jdbc_ssl: Option<bool>,
 }
 
 pub struct ServiceRequest {
@@ -96,17 +97,24 @@ impl Parameters {
             let previous = base.get(key).copied();
             let security = matches!(
                 key,
-                "sslmode" | "sslrootcert" | "sslcert" | "sslkey" | "channel_binding"
+                "sslmode" | "requiressl" | "sslrootcert" | "sslcert" | "sslkey" | "channel_binding"
             );
             let destination = matches!(key, "host" | "hostaddr" | "port" | "user");
             let default_port = key == "port" && previous.is_none() && value == "5432";
             let changed = previous != Some(value.as_str()) && !default_port;
-            let protected = if security {
+            let protected = if key == "options" {
+                previous.is_some()
+            } else if security {
                 has_identity || previous.is_some()
             } else {
                 has_identity && destination
             };
-            if changed && protected {
+            let strengthens = previous.is_none()
+                && matches!(
+                    (key, value.as_str()),
+                    ("sslmode", "verify-full") | ("channel_binding", "require")
+                );
+            if changed && protected && !strengthens {
                 return Err(
                     "The pasted destination or TLS options conflict with the selected service"
                         .into(),
@@ -115,11 +123,14 @@ impl Parameters {
             base.insert(key, value);
         }
         let mut parsed = service::parse_options(&base)?;
-        parsed.read_only = self.read_only.unwrap_or(false);
-        parsed
-            .driver_options
-            .default_search_path
-            .clone_from(&self.search_path);
+        if parsed.read_only && self.read_only == Some(false) {
+            return Err(CONFLICT.into());
+        }
+        parsed.read_only |= self.read_only.unwrap_or(false);
+        if let Some(path) = &self.search_path {
+            super::set_unique(&mut parsed.driver_options.default_search_path, path.clone())
+                .map_err(|_| CONFLICT)?;
+        }
         Ok(parsed)
     }
 
@@ -149,6 +160,9 @@ pub fn parse_postgres_connection(input: &str) -> Result<PostgresImport, String> 
         .split_once("://")
         .is_some_and(|(scheme, _)| !scheme.contains('='))
     {
+        if let Some(options) = extended_uri(trimmed)? {
+            return options.finish();
+        }
         let uri = parse_postgres_uri(input).map_err(|e| e.to_string())?;
         // The lower-level URI reader also serves callers that inspect
         // omissions. A prefill must not apply an incomplete security policy.
@@ -161,11 +175,113 @@ pub fn parse_postgres_connection(input: &str) -> Result<PostgresImport, String> 
             .into_iter()
             .any(|prefix| key.starts_with(prefix))
         }) {
-            return Err("Unsupported security, credential or service option in the URI. Use PostgreSQL keyword/value syntax for TLS files or services".into());
+            return Err(
+                "Unsupported security, credential or service option in the PostgreSQL URI".into(),
+            );
         }
         return Ok(PostgresImport::Uri(Box::new(uri)));
     }
     keywords(input)?.finish()
+}
+
+fn authority_options(options: &mut Parameters, authority: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Ok(());
+    }
+    if authority.split(',').count() > 9 {
+        return Err("Use up to nine PostgreSQL hosts".into());
+    }
+    let mut hosts = Vec::new();
+    let mut ports = Vec::new();
+    let mut explicit_port = false;
+    for address in authority.split(',') {
+        let (host, port) = parse_authority(address, None).map_err(|e| e.to_string())?;
+        if host.starts_with('/') {
+            if host.contains(',') {
+                return Err("A socket directory cannot contain a comma".into());
+            }
+        } else {
+            super::validate_host(&host).map_err(|e| e.to_string())?;
+        }
+        explicit_port |= address.contains(':') && !address.ends_with(']');
+        hosts.push(host);
+        ports.push(port.to_string());
+    }
+    options.put("host", hosts.join(","))?;
+    if explicit_port {
+        options.put("port", ports.join(","))?;
+    }
+    Ok(())
+}
+
+/// URI prefill with settings that need the native TLS or driver fields.
+/// Preserve the lower-level URI reader's omission-reporting contract.
+fn extended_uri(input: &str) -> Result<Option<Parameters>, String> {
+    let Some((base, query)) = input.split_once('?') else {
+        return Ok(None);
+    };
+    let mut pairs = Vec::new();
+    let mut extended = false;
+    for raw in query.split('&').filter(|p| !p.is_empty()) {
+        if pairs.len() >= MAX_QUERY_PAIRS {
+            return Err("Use at most 32 PostgreSQL URI parameters".into());
+        }
+        let (key, value) = raw.split_once('=').unwrap_or((raw, ""));
+        let key = super::decode_component(key).map_err(|e| e.to_string())?;
+        let value = super::decode_component(value).map_err(|e| e.to_string())?;
+        extended |= matches!(
+            key.as_str(),
+            "password"
+                | "service"
+                | "sslcert"
+                | "sslkey"
+                | "options"
+                | "keepalives"
+                | "client_encoding"
+                | "requiressl"
+                | "gssencmode"
+                | "sslsni"
+                | "sslcompression"
+                | "sslnegotiation"
+                | "ssl_min_protocol_version"
+                | "sslcertmode"
+        ) || (key == "sslrootcert" && value != "system")
+            || (key == "hostaddr" && value.contains(','));
+        pairs.push((key, value));
+    }
+    if !extended {
+        return Ok(None);
+    }
+    if input.contains('#') || input.chars().any(char::is_control) {
+        return Err("Invalid PostgreSQL URI".into());
+    }
+    let (scheme, location) = base.split_once("://").ok_or("Invalid PostgreSQL URI")?;
+    let (authority, path) = location.split_once('/').unwrap_or((location, ""));
+    let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let prefix = &authority[..authority.len() - hosts.len()];
+    // Reuse strict credential, path and scheme validation, including the
+    // query-only host and service forms that have no authority at all.
+    let identity = parse_postgres_uri(&format!("{scheme}://{prefix}placeholder/{path}"))
+        .map_err(|e| e.to_string())?;
+    let mut options = Parameters::default();
+    authority_options(&mut options, hosts)?;
+    if !identity.user.is_empty() {
+        options.put("user", identity.user)?;
+    }
+    if prefix.contains(':') {
+        options.put("password", identity.password.unwrap_or_default())?;
+    }
+    if !identity.database.is_empty() {
+        options.put("dbname", identity.database)?;
+    }
+    for (key, value) in pairs {
+        if key == "ssl" && value == "true" {
+            options.put("sslmode", "require".into())?;
+        } else {
+            options.put(&key, value)?;
+        }
+    }
+    Ok(Some(options))
 }
 
 fn keywords(input: &str) -> Result<Parameters, String> {
@@ -212,16 +328,7 @@ fn keywords(input: &str) -> Result<Parameters, String> {
                 None => break,
             }
         }
-        if key == "requiressl" {
-            let mode = match value.as_str() {
-                "1" => "require",
-                "0" => "prefer",
-                _ => return Err("Use 0 or 1 for requiressl".into()),
-            };
-            options.put("sslmode", mode.into())?;
-        } else {
-            options.put(&key, value)?;
-        }
+        options.put(&key, value)?;
     }
 }
 
@@ -239,25 +346,9 @@ fn boolean(value: &str) -> Result<bool, String> {
     }
 }
 
-fn schema_list(value: &str) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for part in value.split(',').map(str::trim) {
-        if names.len() >= 64
-            || part.is_empty()
-            || part.len() > 63
-            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || part.as_bytes()[0].is_ascii_digit()
-        {
-            return Err("Use up to 64 simple unquoted schema names in currentSchema".into());
-        }
-        names.push(part.to_ascii_lowercase());
-    }
-    Ok(names)
-}
-
 fn jdbc_option(options: &mut Parameters, key: &str, value: String) -> Result<(), String> {
     let canonical = match key {
-        "user" | "password" | "sslcert" | "sslkey" | "sslrootcert" | "service" => key,
+        "user" | "password" | "sslcert" | "sslkey" | "sslrootcert" | "service" | "options" => key,
         "host" | "PGHOST" => "host",
         "port" | "PGPORT" => "port",
         "dbname" | "PGDBNAME" => "dbname",
@@ -268,14 +359,14 @@ fn jdbc_option(options: &mut Parameters, key: &str, value: String) -> Result<(),
         "gssEncMode" => "gssencmode",
         "sslmode" => return options.put("sslmode", value.to_ascii_lowercase()),
         "ssl" => {
-            // pgJDBC defaults to prefer for ssl=false, and uses verify-full
-            // for an empty ssl property or ssl=true. Never weaken the latter.
-            let mode = if value.is_empty() || boolean(&value)? {
-                "verify-full"
-            } else {
-                "prefer"
-            };
-            return options.put("sslmode", mode.into());
+            // ssl=false does not override a separate sslmode. Explicitly
+            // requesting ssl=true, however, must never lose verification.
+            let enabled = value.is_empty() || boolean(&value)?;
+            super::set_unique(&mut options.jdbc_ssl, enabled).map_err(|_| CONFLICT)?;
+            if enabled {
+                options.put("sslmode", "verify-full".into())?;
+            }
+            return Ok(());
         }
         "targetServerType" => {
             let target = match value.as_str() {
@@ -299,7 +390,7 @@ fn jdbc_option(options: &mut Parameters, key: &str, value: String) -> Result<(),
             )
         }
         "currentSchema" => {
-            return super::set_unique(&mut options.search_path, schema_list(&value)?)
+            return super::set_unique(&mut options.search_path, service::schema_list(&value)?)
                 .map_err(|_| CONFLICT.into())
         }
         "readOnly" => {
@@ -330,25 +421,10 @@ fn parse_jdbc(input: &str) -> Result<Parameters, String> {
         } else {
             rest.split_once('/').ok_or(INVALID_JDBC)?
         };
-        if !authority.is_empty() {
-            if authority.contains(['%', '@']) || authority.split(',').count() > 9 {
-                return Err(INVALID_JDBC.into());
-            }
-            let mut hosts = Vec::new();
-            let mut ports = Vec::new();
-            let mut explicit_port = false;
-            for address in authority.split(',') {
-                let (host, port) = parse_authority(address, None).map_err(|e| e.to_string())?;
-                super::validate_host(&host).map_err(|e| e.to_string())?;
-                explicit_port |= address.contains(':') && !address.ends_with(']');
-                hosts.push(host);
-                ports.push(port.to_string());
-            }
-            options.put("host", hosts.join(","))?;
-            if explicit_port {
-                options.put("port", ports.join(","))?;
-            }
+        if authority.contains(['%', '@']) {
+            return Err(INVALID_JDBC.into());
         }
+        authority_options(&mut options, authority)?;
         path
     } else {
         location

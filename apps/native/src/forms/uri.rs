@@ -97,7 +97,14 @@ impl Form {
         self.read_only |= parsed.read_only;
         self.replace_field("pg-service", service, window, cx);
         let options = parsed.driver_options;
-        self.tls = parsed.tls.mode;
+        if !parsed.tls_defaulted
+            || matches!(
+                self.tls,
+                DevelopmentTlsMode::Disable | DevelopmentTlsMode::Prefer
+            )
+        {
+            self.tls = parsed.tls.mode;
+        }
         for (key, text) in [
             ("host", parsed.host),
             ("port", parsed.port.to_string()),
