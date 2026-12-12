@@ -4,6 +4,7 @@
 //! an average is still a sum and count, never a rounded quotient.
 mod arena;
 mod distinct;
+mod moments;
 mod sequence;
 use super::{
     append, bytes, charge, protocol, render_string, scalar, var, Error, Layout, Reader, Type,
@@ -18,6 +19,9 @@ enum Kind {
     Count,
     Sum(Type),
     Kahan,
+    Bitwise(&'static str, Type),
+    WeightedAverage(Type),
+    Moments(moments::Moments),
     Average(Type),
     Single(&'static str, Layout),
     Arg(&'static str, Layout, Layout),
@@ -27,7 +31,15 @@ enum Kind {
 
 pub(in crate::clickhouse::native) struct State {
     kind: Kind,
-    nullable: bool,
+    prefix: Prefix,
+}
+
+// ClickHouse's Null combinator either omits the prefix, marks absent
+// results or writes an unconditional true byte before the default state.
+enum Prefix {
+    None,
+    Presence,
+    AlwaysSet,
 }
 
 // AggregateFunctionSum and AggregateFunctionAvg store NearestFieldType.
@@ -53,56 +65,147 @@ fn plain_number(value: &Type) -> bool {
     )
 }
 
-impl State {
-    fn plain(kind: Kind) -> Self {
-        Self {
-            kind,
-            nullable: false,
-        }
-    }
+fn numeric_field(ty: &Type) -> bool {
+    plain_number(ty)
+        || matches!(
+            ty,
+            Type::Int128 | Type::Int256 | Type::UInt128 | Type::UInt256
+        )
+}
 
+fn without_dictionary(ty: Layout) -> Layout {
+    match ty {
+        Layout::LowCardinality(inner) => *inner,
+        other => other,
+    }
+}
+
+impl State {
     pub(in crate::clickhouse::native) fn parse(
         name: &str,
         mut values: Vec<Layout>,
     ) -> Result<Self, Error> {
-        // count(Nullable(T)) uses its own adapter with the same count state.
-        if name == "count" && values.len() <= 1 {
-            return Ok(Self::plain(Kind::Count));
+        let (function, params) = sequence::function(name)?;
+        let nested = function.strip_suffix("If");
+        let condition_nullable = if nested.is_some() {
+            let condition = without_dictionary(values.pop().ok_or_else(unsupported)?);
+            let (ty, nullable) = match condition {
+                Layout::Nullable(ty) => (*ty, true),
+                ty => (ty, false),
+            };
+            if !matches!(ty, Layout::Scalar(Type::UInt8) | Layout::Bool) {
+                return Err(unsupported());
+            }
+            nullable
+        } else {
+            false
+        };
+        let base = nested.unwrap_or(function);
+        let inner_name = nested
+            .zip(params)
+            .map(|(f, params)| format!("{f}({params})"));
+        let name = inner_name.as_deref().or(nested).unwrap_or(name);
+        let mut nullable = false;
+        for arg in &mut values {
+            let ty = without_dictionary(std::mem::replace(arg, Layout::Nothing));
+            *arg = match ty {
+                Layout::Nullable(inner) => {
+                    nullable = true;
+                    match without_dictionary(*inner) {
+                        Layout::Nothing | Layout::Nullable(_) => return Err(unsupported()),
+                        ty => ty,
+                    }
+                }
+                ty => ty,
+            };
         }
-        let single = |ty: &Layout| !matches!(ty, Layout::Nullable(_)) && arena::supported(ty);
+        // The If adapter treats a NULL condition as false. A NULL argument
+        // can still make the result nullable. Variadic If with a non-scalar
+        // result depends on whether that result type can be nullable.
+        if nullable
+            && nested.is_some()
+            && (base == "simpleLinearRegression"
+                || matches!(base, "argMin" | "argMax")
+                    && matches!(
+                        values.first(),
+                        Some(Layout::Tuple(_) | Layout::Array(_) | Layout::Map(..))
+                    ))
+        {
+            return Err(unsupported());
+        }
+        let kind = Self::kind(name, values)?;
+        let prefix = if (!nullable && !condition_nullable) || (base == "count" && nested.is_none())
+        {
+            // count(Nullable(T)) has a dedicated count adapter.
+            Prefix::None
+        } else if matches!(base, "count" | "uniq" | "uniqExact" | "uniqHLL12")
+            || base.starts_with("quantiles")
+        {
+            Prefix::AlwaysSet
+        } else if !nullable
+            || matches!(
+                base,
+                "groupArray" | "groupUniqArray" | "groupArrayLast" | "groupArraySample"
+            )
+        {
+            Prefix::None
+        } else {
+            Prefix::Presence
+        };
+        Ok(Self { kind, prefix })
+    }
+
+    fn kind(name: &str, mut values: Vec<Layout>) -> Result<Kind, Error> {
+        if name == "count" && values.len() <= 1 {
+            return Ok(Kind::Count);
+        }
+        if let Some(state) = moments::Moments::parse(name, &values)? {
+            return Ok(Kind::Moments(state));
+        }
         match (name, values.as_slice()) {
-            ("argMin" | "argMax", [arg, value]) if single(arg) && single(value) => {
+            ("argMin" | "argMax", [arg, value])
+                if arena::supported(arg) && arena::supported(value) =>
+            {
                 let value = values.pop().ok_or_else(unsupported)?;
                 let arg = values.pop().ok_or_else(unsupported)?;
                 let label = if name == "argMin" { "argMin" } else { "argMax" };
-                return Ok(Self::plain(Kind::Arg(label, arg, value)));
+                return Ok(Kind::Arg(label, arg, value));
             }
-            ("min" | "max" | "any" | "anyLast", [ty]) if single(ty) => {
+            ("min" | "max" | "any" | "anyLast" | "anyHeavy", [ty]) if arena::supported(ty) => {
                 let label = match name {
                     "min" => "min",
                     "max" => "max",
                     "any" => "any",
+                    "anyHeavy" => "anyHeavy",
                     _ => "anyLast",
                 };
                 let value = values.pop().ok_or_else(unsupported)?;
-                return Ok(Self::plain(Kind::Single(label, value)));
+                return Ok(Kind::Single(label, value));
+            }
+            ("avgWeighted", [Layout::Scalar(value), Layout::Scalar(weight)])
+                if numeric_field(value) && numeric_field(weight) =>
+            {
+                // Both 64-bit promoted field widths tie, so MaxFieldType
+                // selects the weight's type for the numerator too.
+                let ty = match weight {
+                    Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => Type::UInt64,
+                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Type::Int64,
+                    _ => Type::Float64,
+                };
+                return Ok(Kind::WeightedAverage(ty));
             }
             _ => (),
         }
         if let Some(state) = distinct::Distinct::parse(name, &values)? {
-            return Ok(Self::plain(Kind::Distinct(state)));
+            return Ok(Kind::Distinct(state));
         }
         if let Some(sequence) = sequence::Sequence::parse(name, &mut values)? {
-            return Ok(Self::plain(Kind::Sequence(sequence)));
+            return Ok(Kind::Sequence(sequence));
         }
         if values.len() != 1 {
             return Err(unsupported());
         }
-        let (ty, nullable) = match values.pop().ok_or_else(unsupported)? {
-            Layout::Nullable(inner) => (*inner, true),
-            other => (other, false),
-        };
-        let Layout::Scalar(ty) = ty else {
+        let Layout::Scalar(ty) = values.pop().ok_or_else(unsupported)? else {
             return Err(unsupported());
         };
         let kind = match name {
@@ -110,9 +213,19 @@ impl State {
             "avg" => Kind::Average(accumulator(&ty).ok_or_else(unsupported)?),
             "sumWithOverflow" if accumulator(&ty).is_some() => Kind::Sum(ty),
             "sumKahan" if plain_number(&ty) => Kind::Kahan,
+            "groupBitOr" | "groupBitAnd" | "groupBitXor"
+                if numeric_field(&ty) && !matches!(ty, Type::Float32 | Type::Float64) =>
+            {
+                let key = match name {
+                    "groupBitOr" => "bitOr",
+                    "groupBitAnd" => "bitAnd",
+                    _ => "bitXor",
+                };
+                Kind::Bitwise(key, ty)
+            }
             _ => return Err(unsupported()),
         };
-        Ok(Self { kind, nullable })
+        Ok(kind)
     }
 
     pub(super) async fn read(
@@ -120,7 +233,10 @@ impl State {
         input: &mut Reader<'_>,
         remaining: &mut usize,
     ) -> Result<String, Error> {
-        if self.nullable && !flag(input).await? {
+        if !matches!(self.prefix, Prefix::None) && !flag(input).await? {
+            if matches!(self.prefix, Prefix::AlwaysSet) {
+                return Err(protocol("Missing default ClickHouse aggregate state"));
+            }
             let empty = r#"{"empty":true}"#;
             charge(remaining, empty.len())?;
             return Ok(empty.into());
@@ -138,6 +254,23 @@ impl State {
                 }
                 out.push('}');
             }
+            Kind::Bitwise(name, ty) => {
+                out.push_str(&format!("{{\"{name}\":"));
+                item(&mut out, input, ty, remaining).await?;
+                out.push('}');
+            }
+            Kind::Moments(state) => state.read(input, &mut out, remaining).await?,
+            Kind::WeightedAverage(ty) => {
+                out.push_str("{\"weightedSum\":");
+                item(&mut out, input, ty, remaining).await?;
+                out.push_str(",\"weight\":");
+                if matches!(ty, Type::UInt64) {
+                    out.push_str(&var(input).await?.to_string());
+                } else {
+                    item(&mut out, input, ty, remaining).await?;
+                }
+                out.push('}');
+            }
             Kind::Kahan => {
                 out.push_str("{\"sum\":");
                 item(&mut out, input, &Type::Float64, remaining).await?;
@@ -147,7 +280,14 @@ impl State {
             }
             Kind::Single(name, ty) => {
                 out.push_str(&format!("{{\"{name}\":"));
-                single(&mut out, input, ty, remaining).await?;
+                let present = single(&mut out, input, ty, remaining).await?;
+                if *name == "anyHeavy" {
+                    let count = input.read_u64_le().await?;
+                    if !present && count != 0 {
+                        return Err(protocol("Invalid ClickHouse anyHeavy counter"));
+                    }
+                    out.push_str(&format!(",\"counter\":{count}"));
+                }
                 out.push('}');
             }
             Kind::Arg(name, arg, value) => {

@@ -191,6 +191,24 @@ impl Sequence {
                 };
                 (label, element)
             }
+            "quantileTDigestWeighted" | "quantilesTDigestWeighted" | "medianTDigestWeighted"
+                if valid_levels(name, params) =>
+            {
+                let [Layout::Scalar(value), Layout::Scalar(weight)] = args.as_slice() else {
+                    return Err(unsupported());
+                };
+                if !numeric(value)
+                    || !matches!(
+                        weight,
+                        Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                    )
+                {
+                    return Err(unsupported());
+                }
+                // The weight is already folded into each centroid.
+                limit = 65_536;
+                ("centroids", Element::Centroid)
+            }
             "quantile" | "quantiles" | "median" | "quantileExact" | "quantilesExact"
             | "medianExact" | "quantileExactLow" | "quantilesExactLow" | "quantileExactHigh"
             | "quantilesExactHigh" | "quantileTDigest" | "quantilesTDigest" | "medianTDigest"

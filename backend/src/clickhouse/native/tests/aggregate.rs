@@ -179,6 +179,12 @@ async fn exact_samples_and_tdigest_centroids_keep_state_instead_of_returning_a_p
         &[r#"{"centroids":[[1.25,2],[3,5]]}"#],
     )
     .await;
+    check(
+        "AggregateFunction(quantilesTDigestWeighted(0.5, 0.95), Float64, UInt16)",
+        &centroids,
+        &[r#"{"centroids":[[1.25,2],[3,5]]}"#],
+    )
+    .await;
     let mut last = vec![2, 3, 2];
     last.extend(3_u64.to_le_bytes());
     check(
@@ -350,5 +356,184 @@ async fn distinct_sketches_use_type_dependent_keys_and_container_sizes() {
     let ty = "AggregateFunction(uniqCombined64(12), UInt64)";
     for bad in [&oversized[..], &[4, 0]] {
         assert!(response(packet(ty, 1, bad)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn conditional_and_nullable_adapters_distinguish_predicate_and_data() {
+    check(
+        "AggregateFunction(countIf, UInt8)",
+        &[3, 0],
+        &[r#"{"count":3}"#, r#"{"count":0}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(count, Nullable(UInt8))",
+        &[0, 2],
+        &[r#"{"count":0}"#, r#"{"count":2}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(countIf, Nullable(UInt8))",
+        &[1, 0, 1, 2],
+        &[r#"{"count":0}"#, r#"{"count":2}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(sumIf, UInt16, Nullable(UInt8))",
+        &123_u64.to_le_bytes(),
+        &[r#"{"sum":123}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(argMaxIf, Nullable(UInt8), UInt16, UInt8)",
+        &[0, 1, 1, 42, 1, 1, 2],
+        &[r#"{"empty":true}"#, r#"{"argMax":42,"max":513}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(quantileExactIf(0.75), Nullable(UInt8), Bool)",
+        &[1, 2, 19, 34, 0],
+        &[r#"{"samples":[19,34]}"#, r#"{"empty":true}"#],
+    )
+    .await;
+    // Array results cannot be NULL, and distinct counts have a default.
+    check(
+        "AggregateFunction(groupArray, Nullable(UInt8))",
+        &[2, 7, 9, 0],
+        &[r#"{"groupArray":[7,9]}"#, r#"{"groupArray":[]}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(uniqExact, LowCardinality(Nullable(UInt16)))",
+        &[1, 1, 1, 2, 1, 0],
+        &[r#"{"uniqExact":[513]}"#, r#"{"uniqExact":[]}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(uniqCombined, Nullable(UInt8))",
+        &[0, 1, 1, 1, 1, 2, 3, 0],
+        &[r#"{"empty":true}"#, r#"{"hashes":[197121]}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn statistics_use_the_declared_precision_and_three_count_encodings() {
+    let raw = [3.0_f32, 3., 5.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    check(
+        "AggregateFunction(stddevSamp, Float32)",
+        &raw,
+        &[r#"{"count":3,"sum":3,"sumSquares":5}"#],
+    )
+    .await;
+    let mixed = [3.0_f64, 3., 6., 10., 5., 20.]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect::<Vec<_>>();
+    check(
+        "AggregateFunction(corr, Float32, Float64)",
+        &mixed,
+        &[r#"{"count":3,"sumX":3,"sumY":6,"sumXY":10,"sumXX":5,"sumYY":20}"#],
+    )
+    .await;
+    let mut stable = vec![0xac, 2];
+    stable.extend(
+        [1.0_f64, 2., 4., 2., 8.]
+            .into_iter()
+            .flat_map(f64::to_le_bytes),
+    );
+    check(
+        "AggregateFunction(corrStable, UInt64, UInt32)",
+        &stable,
+        &[r#"{"count":300,"meanX":1,"meanY":2,"coMoment":4,"m2X":2,"m2Y":8}"#],
+    )
+    .await;
+    let mut regression = 3_u64.to_le_bytes().to_vec();
+    regression.extend(
+        [3.0_f64, 6., 5., 10.]
+            .into_iter()
+            .flat_map(f64::to_le_bytes),
+    );
+    check(
+        "AggregateFunction(simpleLinearRegression, Int8, UInt16)",
+        &regression,
+        &[r#"{"count":3,"sumX":3,"sumY":6,"sumXX":5,"sumXY":10}"#],
+    )
+    .await;
+    let kurt = [1_f64, f64::INFINITY, f64::NAN, 1., 2.]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect::<Vec<_>>();
+    check(
+        "AggregateFunction(kurtPop, Float64)",
+        &kurt,
+        &[r#"{"count":1,"sum":"inf","sumSquares":"NaN","sumCubes":1,"sumFourth":2}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn weighted_averages_bit_masks_and_majority_counters_preserve_field_widths() {
+    let mut unsigned = 17_u64.to_le_bytes().to_vec();
+    put_var(&mut unsigned, 300);
+    check(
+        "AggregateFunction(avgWeighted, UInt8, UInt32)",
+        &unsigned,
+        &[r#"{"weightedSum":17,"weight":300}"#],
+    )
+    .await;
+    let mut signed = (-14_i64).to_le_bytes().to_vec();
+    signed.extend((-7_i64).to_le_bytes());
+    check(
+        "AggregateFunction(avgWeighted, Int32, Int8)",
+        &signed,
+        &[r#"{"weightedSum":-14,"weight":-7}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(groupBitOr, UInt16)",
+        &[3, 0, 0, 2],
+        &[r#"{"bitOr":3}"#, r#"{"bitOr":512}"#],
+    )
+    .await;
+    let mut heavy = vec![1, 42];
+    heavy.extend(45_u64.to_le_bytes());
+    check(
+        "AggregateFunction(anyHeavy, UInt8)",
+        &heavy,
+        &[r#"{"anyHeavy":42,"counter":45}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_statistical_and_nullable_states_stop_before_the_next_column() {
+    let ty = "AggregateFunction(varSamp, Float32)";
+    for count in [-1.0_f32, f32::NAN, 1.5, f32::INFINITY] {
+        let raw = [count, 0., 0.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert!(response(packet(ty, 1, &raw)).await.is_err());
+    }
+    for spec in [
+        "uniqExact, Nullable(Int32)",
+        "sumIf, UInt8, String",
+        "varPop, String",
+        "corr, Float32",
+        "avgWeighted, UInt32, Decimal(9, 2)",
+        "groupBitAnd, Float32",
+        "min, Nullable(Nothing)",
+    ] {
+        assert!(
+            response(packet(&format!("AggregateFunction({spec})"), 1, &[0]))
+                .await
+                .is_err(),
+            "{spec}"
+        );
     }
 }
