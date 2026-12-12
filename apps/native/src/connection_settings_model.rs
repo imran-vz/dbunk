@@ -214,6 +214,14 @@ fn visit(
     )?;
     let d = &p.driver_options;
     row(
+        "Target session",
+        format_args!("{}", Optional(&d.target_session_attrs)),
+    )?;
+    row(
+        "Load balance hosts",
+        format_args!("{}", Optional(&d.load_balance_hosts)),
+    )?;
+    row(
         "Alternate hosts",
         format_args!("{}", Optional(&d.alternate_hosts)),
     )?;

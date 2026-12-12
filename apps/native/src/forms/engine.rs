@@ -29,6 +29,7 @@ pub(super) enum Toggle {
     SqlServerVerify,
     EntraToken,
     Kerberos,
+    AzureCli,
     AzureRedirect,
     SeedsOnly,
     CassandraTls,
@@ -53,6 +54,7 @@ pub(super) struct Toggles {
     pub(super) sql_verify: bool,
     pub(super) aad_token: bool,
     pub(super) kerberos: bool,
+    pub(super) azure_cli: bool,
     pub(super) azure_redirect: bool,
     pub(super) seeds_only: bool,
     pub(super) cassandra_tls: bool,
@@ -78,6 +80,7 @@ impl Default for Toggles {
             sql_verify: true,
             aad_token: false,
             kerberos: false,
+            azure_cli: false,
             azure_redirect: false,
             seeds_only: false,
             cassandra_tls: true,
@@ -116,6 +119,7 @@ impl Toggles {
                 toggles.sql_verify = c.verify_tls_cert;
                 toggles.aad_token = c.options.aad_token;
                 toggles.kerberos = c.options.sql_kerberos;
+                toggles.azure_cli = c.options.sql_azure_cli;
                 toggles.azure_redirect = c.options.sql_azure_redirect;
             }
             DevelopmentEngineConnection::Cassandra(c) => {
@@ -158,6 +162,7 @@ impl Toggles {
             Toggle::SqlServerVerify => self.sql_verify,
             Toggle::EntraToken => self.aad_token,
             Toggle::Kerberos => self.kerberos,
+            Toggle::AzureCli => self.azure_cli,
             Toggle::AzureRedirect => self.azure_redirect,
             Toggle::SeedsOnly => self.seeds_only,
             Toggle::CassandraTls => self.cassandra_tls,
@@ -184,8 +189,16 @@ impl Toggles {
                 self.aad_token = value;
                 if value {
                     self.kerberos = false;
+                    self.azure_cli = false;
+                    self.sql_tls = true;
+                    self.sql_verify = true;
                 }
+            }
+            Toggle::AzureCli => {
+                self.azure_cli = value;
                 if value {
+                    self.kerberos = false;
+                    self.aad_token = false;
                     self.sql_tls = true;
                     self.sql_verify = true;
                 }
@@ -194,6 +207,7 @@ impl Toggles {
                 self.kerberos = value;
                 if value {
                     self.aad_token = false;
+                    self.azure_cli = false;
                     self.azure_redirect = false;
                     self.sql_tls = true;
                     self.sql_verify = true;
@@ -229,8 +243,11 @@ impl Toggles {
             "password" | "cipher-compatibility" if engine == Engine::Sqlite => self.sqlcipher,
             "redis-sentinel" | "sentinel-user" | "sentinel-password" => !self.redis_cluster,
             "url-path" => !self.clickhouse_native,
-            "password" if engine == Engine::SqlServer => !self.kerberos,
-            "user" => engine != Engine::SqlServer || (!self.aad_token && !self.kerberos),
+            "password" if engine == Engine::SqlServer => !self.kerberos && !self.azure_cli,
+            "user" => {
+                engine != Engine::SqlServer
+                    || (!self.aad_token && !self.kerberos && !self.azure_cli)
+            }
             "root-cert" | "server-name" | "client-cert" | "client-key" => {
                 let identity = matches!(key, "client-cert" | "client-key");
                 match engine {
@@ -244,7 +261,7 @@ impl Toggles {
                     Engine::Redis => self.redis_tls && (identity || self.redis_verify),
                     Engine::ClickHouse => self.https,
                     Engine::Cassandra => self.cassandra_tls && self.cassandra_verify,
-                    Engine::SqlServer => self.sql_tls && self.sql_verify,
+                    Engine::SqlServer => self.sql_tls && self.sql_verify && !self.azure_cli,
                     Engine::Sqlite => false,
                 }
             }
@@ -253,9 +270,11 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 11] = [
+pub(super) const POSTGRES_ONLY: [&str; 13] = [
     "pg-hosts",
     "channel-binding",
+    "pg-target",
+    "pg-balance",
     "application-name",
     "time-zone",
     "lock-timeout",
@@ -304,7 +323,7 @@ impl Engine {
     }
 
     pub(super) fn tunnels(self) -> bool {
-        !matches!(self, Self::Sqlite | Self::Cassandra)
+        self != Self::Sqlite
     }
 
     pub(super) fn shows(self, key: &str) -> bool {
@@ -514,7 +533,8 @@ pub(super) fn stored_tunnel(
         DevelopmentEngineConnection::Redis(c) => c.ssh_tunnel.clone(),
         DevelopmentEngineConnection::PostgreSQL(c) => c.ssh_tunnel.clone(),
         DevelopmentEngineConnection::SqlServer(c) => c.ssh_tunnel.clone(),
-        DevelopmentEngineConnection::SQLite(_) | DevelopmentEngineConnection::Cassandra(_) => None,
+        DevelopmentEngineConnection::Cassandra(c) => c.ssh_tunnel.clone(),
+        DevelopmentEngineConnection::SQLite(_) => None,
     }
 }
 
@@ -647,6 +667,7 @@ pub(super) fn input(
         compression: optional("compression"),
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
         sql_kerberos: engine == Engine::SqlServer && toggles.kerberos,
+        sql_azure_cli: engine == Engine::SqlServer && toggles.azure_cli,
         sql_azure_redirect: engine == Engine::SqlServer && toggles.azure_redirect,
         mysql_tls: if engine == Engine::MySql {
             toggles.mysql_tls
@@ -731,7 +752,7 @@ pub(super) fn input(
                 host: value("host").trim().into(),
                 port: port()?,
                 database: value("database").trim().into(),
-                user: if options.aad_token || options.sql_kerberos {
+                user: if options.aad_token || options.sql_kerberos || options.sql_azure_cli {
                     String::new()
                 } else {
                     value("user")
@@ -749,7 +770,7 @@ pub(super) fn input(
                 } else {
                     toggles.cassandra_verify
                 },
-                ssh_tunnel: if sql { ssh_tunnel } else { None },
+                ssh_tunnel,
                 options,
             };
             if sql {
@@ -1035,7 +1056,13 @@ mod tests {
         assert!(toggles.sql_tls && toggles.sql_verify);
         assert!(!toggles.shows(Engine::SqlServer, "user"));
         assert!(toggles.shows(Engine::SqlServer, "password"));
-        assert!(!toggles.shows(Engine::Cassandra, "tunnel-jump"));
+        assert!(toggles.shows(Engine::Cassandra, "tunnel-jump"));
+        toggles.flip(Toggle::AzureCli);
+        assert!(toggles.azure_cli && toggles.sql_tls && toggles.sql_verify);
+        assert!(!toggles.aad_token && !toggles.kerberos);
+        for key in ["password", "user", "root-cert", "server-name"] {
+            assert!(!toggles.shows(Engine::SqlServer, key));
+        }
         toggles.flip(Toggle::CassandraVerify);
         assert!(!toggles.shows(Engine::Cassandra, "client-key"));
         toggles.mysql_tls = Some(MySqlTlsMode::Required);

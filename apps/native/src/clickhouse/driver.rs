@@ -44,7 +44,7 @@ impl TabularSession {
     pub fn epoch(&self) -> Option<uuid::Uuid> {
         match self {
             Self::Remote(s) => s.data_epoch(),
-            Self::Http(_) => None,
+            Self::Http(s) => Some(s.data_epoch()),
         }
     }
 

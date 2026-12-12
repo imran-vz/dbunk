@@ -301,7 +301,7 @@ impl Form {
             form.toggles = engine::Toggles::from_settings(settings);
             if form.engine == engine::Engine::SqlServer {
                 form.saved_aad_token = form.toggles.aad_token;
-                form.saved_kerberos = form.toggles.kerberos;
+                form.saved_kerberos = form.toggles.kerberos || form.toggles.azure_cli;
             }
             form.environment = policy.environment;
             form.safe = policy.safe_mode;
@@ -331,6 +331,16 @@ impl Form {
             ("rack", "Local rack", String::new()),
             ("cql-page-size", "Page size (1 to 5000)", String::new()),
             ("cql-keepalive", "Keepalive (seconds)", String::new()),
+            (
+                "pg-target",
+                "Target session (e.g. read-write)",
+                data.driver_options.target_session_attrs.unwrap_or_default(),
+            ),
+            (
+                "pg-balance",
+                "Host order (disable or random)",
+                data.driver_options.load_balance_hosts.unwrap_or_default(),
+            ),
             ("mysql-mode", "SQL mode (comma separated)", String::new()),
             (
                 "mysql-lock-wait",
@@ -635,6 +645,8 @@ impl Form {
                 statement_timeout_ms: numeric("statement-timeout")?,
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
+                target_session_attrs: optional("pg-target"),
+                load_balance_hosts: optional("pg-balance"),
                 application_name: optional("application-name"),
                 time_zone: optional("time-zone"),
                 lock_timeout_ms: numeric("lock-timeout")?,
@@ -743,6 +755,7 @@ impl Form {
     fn needs_fresh_sql_secret(&self) -> bool {
         self.engine == engine::Engine::SqlServer
             && !self.toggles.kerberos
+            && !self.toggles.azure_cli
             && (self.saved_kerberos || self.saved_aad_token != self.toggles.aad_token)
     }
 
@@ -762,6 +775,7 @@ impl Form {
                 if self.engine == engine::Engine::SqlServer {
                     if !self.toggles.aad_token
                         && !self.toggles.kerberos
+                        && !self.toggles.azure_cli
                         && self.value("user", cx).trim().is_empty()
                     {
                         errors.push(("user", "Enter a SQL Server login".into()));
@@ -961,6 +975,7 @@ impl Form {
                 if matches!(
                     toggle,
                     engine::Toggle::EntraToken
+                        | engine::Toggle::AzureCli
                         | engine::Toggle::Kerberos
                         | engine::Toggle::SqlCipher
                 ) {

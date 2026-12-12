@@ -4,6 +4,7 @@
 //! retention here is charged to the workspace allowance like query tabs.
 use crate::accessible_editor::AccessibleEditor;
 use crate::grid::ResultGrid;
+use crate::grid_changes_view::{Binding, Driver};
 use crate::schema_edit_view::{Channel, SchemaEditEvent, SchemaEditView};
 use crate::sqlite_model::{self, Paging};
 use crate::sqlite_workspace::SqliteContext;
@@ -548,8 +549,11 @@ pub struct SqliteDataView {
     schema: String,
     name: String,
     paging: Paging,
+    order: Option<(String, bool)>,
+    _headers: Subscription,
     page: Option<SqlitePage>,
     grid: Entity<ResultGrid>,
+    changes: Binding,
     loading: Option<(u64, Task<()>)>,
     error: Option<String>,
     retention: Retention,
@@ -563,14 +567,47 @@ impl SqliteDataView {
         context: SqliteContext,
         schema: String,
         name: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let grid = new_grid(&context, cx);
+        let grid = cx.new(|cx| {
+            let mut grid = ResultGrid::new_table(schema.clone(), name.clone(), cx);
+            grid.set_inspection_budget(context.retained.clone());
+            grid.set_export_host(context.host.clone());
+            grid
+        });
+        let headers = cx.subscribe(&grid, |this, grid, event, cx| {
+            if this.loading.is_none()
+                && let Some(column) = grid.read(cx).header_column(event)
+            {
+                let order = crate::grid::next_order(this.order.as_ref(), &column);
+                this.load_ordered(
+                    Paging {
+                        offset: 0,
+                        ..this.paging
+                    },
+                    order,
+                    cx,
+                );
+            }
+        });
+        let changes = Binding::new(
+            &context.host,
+            &grid,
+            &schema,
+            &name,
+            window,
+            cx,
+            |this, cx| this.reload(cx),
+        );
         let mut view = Self {
+            changes,
             context,
             schema,
             name,
             paging: Paging::default(),
+            order: None,
+            _headers: headers,
             page: None,
             grid,
             loading: None,
@@ -605,6 +642,19 @@ impl SqliteDataView {
 
     /// Loads one page. A newer page request interrupts the older one.
     fn load(&mut self, paging: Paging, cx: &mut Context<Self>) {
+        self.load_ordered(paging, self.order.clone(), cx)
+    }
+
+    fn load_ordered(
+        &mut self,
+        paging: Paging,
+        order: Option<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.changes.busy(cx) {
+            return;
+        }
+        self.changes.detach(cx);
         let Some(session) = self.context.session() else {
             self.error = Some("Not connected".into());
             cx.notify();
@@ -613,11 +663,13 @@ impl SqliteDataView {
         if let Some((ticket, _)) = self.loading.take() {
             session.cancel(ticket);
         }
+        let driver = Driver::SQLite(session.clone());
         let ticket = session.ticket();
         let (schema, name) = (self.schema.clone(), self.name.clone());
+        let requested = order.clone();
         let task = self.context.host.runtime.spawn(async move {
             session
-                .browse(ticket, schema, name, paging.offset, paging.limit)
+                .browse_sorted(ticket, schema, name, paging.offset, paging.limit, requested)
                 .await
         });
         self.error = None;
@@ -638,9 +690,19 @@ impl SqliteDataView {
                     match result {
                         Ok(Ok(page)) => {
                             this.paging = paging;
+                            this.order = order.clone();
+                            this.grid.update(cx, |grid, cx| grid.show_order(order, cx));
                             let events = sqlite_model::page_events(&page, paging.limit);
                             this.retention.feed(&this.context, &this.grid, events, cx);
                             cx.emit(SqliteDocEvent::Latency(page.elapsed_ms));
+                            if page.set.truncated_cells == 0 && page.set.omitted_rows == 0 {
+                                this.changes.bind(
+                                    driver,
+                                    &page.set.columns,
+                                    page.set.rows.len(),
+                                    cx,
+                                );
+                            }
                             this.page = Some(page);
                         }
                         Ok(Err(error)) => this.error = session_error(error),
@@ -657,11 +719,13 @@ impl SqliteDataView {
     }
 
     pub fn detached(&mut self, cx: &mut Context<Self>) {
+        self.changes.detach(cx);
         self.loading = None;
         cx.notify();
     }
 
     pub fn release(&mut self, cx: &mut Context<Self>) {
+        self.changes.detach(cx);
         if let (Some((ticket, _)), Some(session)) = (&self.loading, self.context.session()) {
             session.cancel(*ticket);
         }
@@ -673,7 +737,7 @@ impl SqliteDataView {
 impl Render for SqliteDataView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.context.session().is_some();
-        let idle = connected && self.loading.is_none();
+        let idle = connected && self.loading.is_none() && !self.changes.busy(cx);
         let has_previous = idle && self.paging.offset > 0;
         let has_next = idle && self.page.as_ref().is_some_and(|page| page.has_more);
         let notes = diagnostics(&self.grid, cx);
@@ -752,6 +816,7 @@ impl Render for SqliteDataView {
                         )),
                 )
             })
+            .children(self.changes.view())
             .child(div().flex_1().min_h_0().child(self.grid.clone()))
             .when_some(self.page.as_ref(), |root, page| {
                 root.child(

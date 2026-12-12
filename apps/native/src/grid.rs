@@ -147,6 +147,14 @@ pub fn rows_summary(returned: Option<u64>, loaded: usize, partial: bool, limited
     summary
 }
 
+/// Shared by the adapters with one server-side ORDER BY expression.
+pub(crate) fn next_order(current: Option<&(String, bool)>, column: &str) -> Option<(String, bool)> {
+    match current {
+        Some((name, descending)) if name == column => (!descending).then(|| (name.clone(), true)),
+        _ => Some((column.to_owned(), false)),
+    }
+}
+
 pub enum GridEvent {
     /// Shift-click on a header: append or cycle a sort key.
     Sort {
@@ -173,6 +181,7 @@ pub enum GridEvent {
         change: uuid::Uuid,
     },
     CheckedRowsChanged,
+    ExportVisibilityChanged,
     /// Replaces the grid status row in table mode.
     Status(SharedString),
 }
@@ -218,9 +227,12 @@ impl ResultGrid {
         self.embedded_status = embedded;
     }
 
-    /// Whether Export has something to export: a host and at least one row.
+    pub fn export_visible(&self) -> bool {
+        self.exporter.is_some()
+    }
+
     pub fn can_export(&self) -> bool {
-        self.export_host.is_some() && self.row_count() > 0
+        self.export_host.is_some() && self.column_count() > 0
     }
 
     /// The status row text: row summary, pins and the last copy result.
@@ -282,12 +294,47 @@ impl ResultGrid {
         cx.notify();
     }
 
+    pub(crate) fn header_column(&self, event: &GridEvent) -> Option<String> {
+        match event {
+            GridEvent::Sort { column, .. } => Some(column.clone()),
+            GridEvent::HeaderMenu { source, .. } => self
+                .column_name(self.display_of(*source)?)
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Adopt the order only when the corresponding server page has arrived.
+    pub(crate) fn show_order(&mut self, order: Option<(String, bool)>, cx: &mut Context<Self>) {
+        use dbunk_lib::backend::data::{BrowseNulls, BrowseSortDirection};
+        let keys = order
+            .into_iter()
+            .map(|(column, descending)| BrowseSortKey {
+                column,
+                direction: if descending {
+                    BrowseSortDirection::Desc
+                } else {
+                    BrowseSortDirection::Asc
+                },
+                nulls: BrowseNulls::Default,
+            })
+            .collect();
+        self.set_sort_indicators(keys, cx);
+    }
+
     pub fn set_sort_indicators(&mut self, sort: Vec<BrowseSortKey>, cx: &mut Context<Self>) {
         if self.sort_keys != sort {
             self.sort_keys = sort;
             cx.notify();
         }
     }
+    pub(crate) fn end_table_editing(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.reset_checked(cx);
+        self.set_inline_editor(None, cx);
+        self.set_overlay(Rc::new(DraftOverlay::empty(self.row_count())), cx);
+    }
+
     /// Checked page rows in ascending order.
     pub fn checked_rows(&self) -> Vec<usize> {
         self.checked.rows()
@@ -640,11 +687,11 @@ impl ResultGrid {
         self.table = Some(page);
         self.copy_status = None;
         self.views = vec![GridView::default()];
-        self.sortable = true;
+        self.sortable = self.sql_target.is_some();
         cx.notify();
     }
 
-    fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.table.as_ref().map_or_else(
             || self.model.active_set().map_or(0, |set| set.rows.len()),
             |page| page.rows.len(),
@@ -695,7 +742,7 @@ impl ResultGrid {
                 .as_deref(),
         }
     }
-    fn row(&self, index: usize) -> Option<&[Option<String>]> {
+    pub(crate) fn row(&self, index: usize) -> Option<&[Option<String>]> {
         match &self.table {
             Some(page) => page.rows.get(index).map(Vec::as_slice),
             None => self
@@ -1126,12 +1173,29 @@ impl ResultGrid {
         })
     }
     fn export(&mut self, _: &ExportCells, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = &self.exporter {
+            window.focus(&view.read(cx).focus(), cx);
+            return;
+        }
         let Some(host) = self.export_host.clone() else {
             return;
         };
         match self.with_export(true, |table| {
+            let types = match (&self.table, table.source_columns) {
+                (Some(page), Some(columns)) => columns
+                    .iter()
+                    .map(|&i| {
+                        page.columns
+                            .get(i)
+                            .map(|col| col.cast_type.clone())
+                            .ok_or("Stale source column")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => vec![],
+            };
             crate::export_view::Capture::new(
                 table,
+                types,
                 self.sql_target.clone(),
                 self.inspection_budget.clone(),
             )
@@ -1143,11 +1207,13 @@ impl ResultGrid {
                     Some(cx.subscribe_in(&view, window, |this, _, _, window, cx| {
                         this.exporter = None;
                         this.export_events = None;
+                        cx.emit(GridEvent::ExportVisibilityChanged);
                         window.focus(&this.focus, cx);
                         cx.notify();
                     }));
                 window.focus(&view.read(cx).focus(), cx);
                 self.exporter = Some(view);
+                cx.emit(GridEvent::ExportVisibilityChanged);
             }
             Err(error) => self.set_status(format!("Export refused: {error}"), cx),
         }

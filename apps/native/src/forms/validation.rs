@@ -34,7 +34,9 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
             {
                 errors.push(("host", "Separate contact points with commas".into()));
             }
-        } else if host.chars().any(char::is_whitespace) {
+        } else if host.chars().any(char::is_whitespace)
+            && !(engine == Engine::Postgres && host.starts_with('/'))
+        {
             errors.push(("host", "Host cannot contain spaces".into()));
         }
     }

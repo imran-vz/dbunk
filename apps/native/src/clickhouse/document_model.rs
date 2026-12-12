@@ -48,11 +48,7 @@ impl Paging {
     /// Header click: ascending, then descending, then unsorted. Any sort
     /// change returns to the first page.
     pub fn sort_by(&mut self, column: &str) {
-        self.sort = match self.sort.take() {
-            Some((current, false)) if current == column => Some((current, true)),
-            Some((current, true)) if current == column => None,
-            _ => Some((column.to_owned(), false)),
-        };
+        self.sort = crate::grid::next_order(self.sort.as_ref(), column);
         self.offset = 0;
     }
 }
@@ -64,8 +60,7 @@ pub fn take_page(mut rows: ClickHouseRows) -> (ClickHouseRows, bool) {
     (rows, has_more)
 }
 
-/// The shared grid's page shape. ClickHouse rows have no identity, so the
-/// grid stays read-only.
+/// A browse page has no inferred unique identity. The driver separately checks edits.
 pub fn grid_page(
     rows: ClickHouseRows,
     request_id: u64,
@@ -104,7 +99,9 @@ pub fn grid_page(
             sql,
             params: Vec::new(),
         },
-        omitted_rows: 0,
+        // The protocol reports that at least one row was omitted, but
+        // stops reading before it can count the rest.
+        omitted_rows: u64::from(rows.truncated.is_some()),
         truncated_cells: 0,
         runtime_ms: rows.runtime_ms,
     }
@@ -326,6 +323,14 @@ mod tests {
             runtime_ms: 7,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_capped_result_stays_partial_when_converted_for_export() {
+        let mut rows = result(1);
+        rows.truncated = Some(ClickHouseTruncation::Bytes);
+        let page = grid_page(rows, 1, None, false, String::new());
+        assert!(page.omitted_rows > 0);
     }
 
     #[test]

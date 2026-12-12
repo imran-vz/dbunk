@@ -315,7 +315,7 @@ impl TableView {
         let events = cx.subscribe_in(&grid, window, |this, _, event, window, cx| {
             match event {
                 GridEvent::Status(message) => this.status = message.to_string(),
-                GridEvent::CheckedRowsChanged => {}
+                GridEvent::CheckedRowsChanged | GridEvent::ExportVisibilityChanged => {}
                 GridEvent::Preferences(patch) => this.grid_preferences(patch.clone(), cx),
                 GridEvent::RemoveInsert { change } => {
                     let change = *change;

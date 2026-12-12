@@ -69,6 +69,7 @@ impl Form {
             Engine::Redis => &[(Toggle::RedisTls, "TLS")],
             Engine::SqlServer
                 if self.toggles.aad_token
+                    || self.toggles.azure_cli
                     || self.toggles.kerberos
                     || self.toggles.azure_redirect =>
             {

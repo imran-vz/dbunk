@@ -5,6 +5,7 @@
 //! document's request.
 use super::model::{Load, ObjectRef};
 use super::statements;
+use crate::grid_changes_view::{Binding, Driver};
 use crate::{
     accessible_editor::AccessibleEditor,
     controller::Host,
@@ -68,8 +69,9 @@ pub enum DocEvent {
 }
 
 /// Data page navigation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
+    Sort(String),
     Reload,
     Next,
     Previous,
@@ -92,6 +94,9 @@ pub struct MySqlDocument {
     focus: FocusHandle,
     query: Option<Query>,
     grid: Entity<ResultGrid>,
+    changes: Binding,
+    order: Option<(String, bool)>,
+    _headers: Subscription,
     has_result: bool,
     /// First row of the shown page.
     offset: u64,
@@ -149,9 +154,32 @@ impl MySqlDocument {
                 confirm: None,
             }
         });
-        let grid = cx.new(ResultGrid::new);
+        let grid = cx.new(|cx| match &kind {
+            DocKind::Data(obj) => ResultGrid::new_table(obj.database.clone(), obj.name.clone(), cx),
+            _ => ResultGrid::new(cx),
+        });
+        let headers = cx.subscribe(&grid, |this, grid, event, cx| {
+            if let Some(column) = grid.read(cx).header_column(event) {
+                this.load_page(Step::Sort(column), cx);
+            }
+        });
         grid.update(cx, |grid, _| grid.set_export_host(host.clone()));
+        let changes = match &kind {
+            DocKind::Data(obj) if structure_editable(obj) => Binding::new(
+                &host,
+                &grid,
+                &obj.database,
+                &obj.name,
+                window,
+                cx,
+                |this, cx| this.load_page(Step::Reload, cx),
+            ),
+            _ => Binding::default(),
+        };
         let mut document = Self {
+            changes,
+            order: None,
+            _headers: headers,
             host,
             kind,
             session: None,
@@ -189,6 +217,12 @@ impl MySqlDocument {
         cx: &mut Context<Self>,
     ) {
         let connected = session.is_some();
+        if !matches!((&self.session,&session),(Some(old),Some(new)) if old.same_session(new)) {
+            self.changes.detach(cx);
+            if matches!(self.kind, DocKind::Data(_)) {
+                self.has_result = false;
+            }
+        }
         if let Some(view) = &self.schema_edit {
             let source = session.clone().map(SchemaEditSource::MySql);
             view.update(cx, |view, cx| view.set_source(source, cx));
@@ -426,13 +460,21 @@ impl MySqlDocument {
     }
 
     fn load_page(&mut self, step: Step, cx: &mut Context<Self>) {
+        if self.changes.busy(cx) {
+            return;
+        }
         let DocKind::Data(object) = &self.kind else {
             return;
         };
         if self.running.is_some() {
             return;
         }
+        let order = match &step {
+            Step::Sort(column) => crate::grid::next_order(self.order.as_ref(), column),
+            _ => self.order.clone(),
+        };
         let offset = match step {
+            Step::Sort(_) => 0,
             Step::Reload => self.offset,
             Step::Next => match self.next_offset {
                 Some(offset) => offset,
@@ -440,6 +482,7 @@ impl MySqlDocument {
             },
             Step::Previous => self.history.last().copied().unwrap_or(0),
         };
+        self.changes.detach(cx);
         let (database, table) = (object.database.clone(), object.name.clone());
         let Some(session) = self.session() else {
             cx.notify();
@@ -449,19 +492,24 @@ impl MySqlDocument {
         self.status = "Loading…".into();
         let id = session.request_id();
         self.request = Some(id);
-        let task = self
-            .host
-            .runtime
-            .spawn(async move { session.browse(database, table, offset, PAGE_ROWS, id).await });
+        let requested = order.clone();
+        let task = self.host.runtime.spawn(async move {
+            let epoch = session.data_epoch();
+            let page = session
+                .browse_sorted(database, table, offset, PAGE_ROWS, requested, id)
+                .await?;
+            Ok::<_, MySqlSessionError>((page, Driver::MySql(session, epoch)))
+        });
         self.running = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.running = None;
                 this.request = None;
                 match result {
-                    Ok(Ok(page)) => {
+                    Ok(Ok((page, driver))) => {
                         cx.emit(DocEvent::Latency(page.runtime_ms));
                         match step {
+                            Step::Sort(_) => this.history.clear(),
                             Step::Next => this.history.push(this.offset),
                             Step::Previous => {
                                 this.history.pop();
@@ -473,6 +521,12 @@ impl MySqlDocument {
                         this.next_offset = next_offset(offset, &page);
                         this.status = page_label(offset, &page);
                         this.show(&page, cx);
+                        this.order = order.clone();
+                        this.grid.update(cx, |grid, cx| grid.show_order(order, cx));
+                        if page.truncated_cells == 0 && !page.truncated {
+                            this.changes
+                                .bind(driver, &page.columns, page.rows.len(), cx);
+                        }
                     }
                     Ok(Err(MySqlSessionError::Cancelled)) => this.status = "Cancelled".into(),
                     Ok(Err(error)) => {
@@ -721,7 +775,7 @@ impl MySqlDocument {
                 ));
             }
             DocKind::Data(object) => {
-                let idle = connected && !running;
+                let idle = connected && !running && !self.changes.busy(cx);
                 bar = ui::toolbar_strip()
                     .child(self.switch(object, cx))
                     .child(ui::separator())
@@ -1313,6 +1367,7 @@ impl Render for MySqlDocument {
                         .my(px(style::S3)),
                 )
             })
+            .children(self.changes.view())
             .child(body)
             .child(
                 ui::status_line()

@@ -517,6 +517,7 @@ impl Form {
         }
         if engine == Engine::SqlServer {
             for (toggle, label) in [
+                (engine::Toggle::AzureCli, "Azure CLI"),
                 (engine::Toggle::Kerberos, "Kerberos ticket"),
                 (engine::Toggle::AzureRedirect, "Azure redirection"),
             ] {
@@ -561,6 +562,18 @@ impl Form {
                 } else {
                     "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
                 }));
+        } else if engine == Engine::Postgres && self.value("host", cx).starts_with('/') {
+            section = section.child(hint(
+                "For a Unix socket directory, disable TLS and SSH. Port selects the socket.",
+            ));
+        } else if engine == Engine::Cassandra && self.tunnel.as_ref().is_some_and(|t| t.enabled) {
+            section = section.child(hint(
+                "SSH requires one host, a separate port and Contact points only.",
+            ));
+        } else if engine == Engine::SqlServer && self.toggles.azure_cli {
+            section = section.child(hint(
+                "Uses the active Azure CLI account for each new connection to Azure SQL.",
+            ));
         } else if engine == Engine::SqlServer {
             section = section.child(hint(
                 r"For a named instance, use host\instance and clear Port. SSH requires a host and TCP port.",
@@ -838,9 +851,13 @@ impl Form {
             Kind::Connection { .. } => Some(("Save", FormAction::Submit)),
         };
         let mut leading = div().flex().items_center().gap(px(style::S4));
-        if matches!(self.kind, Kind::Connection { id: None }) && self.engine == Engine::Postgres {
+        if matches!(self.kind, Kind::Connection { id: None }) {
             leading = leading.child(self.button(
-                "Import URI from clipboard",
+                if self.engine == Engine::SqlServer {
+                    "Import connection string"
+                } else {
+                    "Import URI from clipboard"
+                },
                 FormAction::ImportUri,
                 false,
                 cx,

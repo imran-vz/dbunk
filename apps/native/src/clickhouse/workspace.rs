@@ -266,6 +266,17 @@ impl ClickHouseWorkspace {
             &view,
             window,
             |this, view, event: &DocumentEvent, window, cx| match event {
+                DocumentEvent::Draft(sql) => {
+                    let count = this.tabs.len();
+                    this.open(Mode::Query, window, cx);
+                    if this.tabs.len() > count
+                        && let Some(tab) = this.tabs.last_mut()
+                    {
+                        tab.title = "Schema change".into();
+                        tab.view
+                            .update(cx, |view, cx| view.set_ddl(sql.clone(), window, cx));
+                    }
+                }
                 DocumentEvent::Tool(title, sql) => {
                     let count = this.tabs.len();
                     this.open(Mode::Query, window, cx);

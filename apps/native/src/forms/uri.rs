@@ -101,6 +101,11 @@ impl Form {
                                 options.default_search_path.unwrap_or_default().join(", "),
                             ),
                             ("role", options.default_role.unwrap_or_default()),
+                            (
+                                "pg-target",
+                                options.target_session_attrs.unwrap_or_default(),
+                            ),
+                            ("pg-balance", options.load_balance_hosts.unwrap_or_default()),
                         ] {
                             this.replace_field(key, text, window, cx);
                         }
@@ -127,6 +132,55 @@ impl Form {
             cx.notify();
             return;
         }
+        if self.engine != engine::Engine::Postgres {
+            match crate::connection_uri::read_driver(cx) {
+                Ok(parsed) if engine::Engine::of(&parsed.settings) == self.engine => {
+                    let settings = &parsed.settings;
+                    let values = engine::initial_values(settings);
+                    self.toggles = engine::Toggles::from_settings(settings);
+                    self.read_only |= engine::Policy::of(settings).read_only;
+                    let keys = self
+                        .fields
+                        .iter()
+                        .map(|field| field.key)
+                        .filter(|key| {
+                            self.engine.shows(key)
+                                && !key.starts_with("tunnel-")
+                                && !matches!(
+                                    *key,
+                                    "name" | "folder" | "color" | "project" | "pg-service"
+                                )
+                        })
+                        .collect::<Vec<_>>();
+                    for key in keys {
+                        let value = match key {
+                            "password" => parsed.password.clone(),
+                            "sentinel-password" => parsed.sentinel_password.clone(),
+                            _ => values
+                                .iter()
+                                .find(|(name, _)| *name == key)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default(),
+                        };
+                        if !value.is_empty()
+                            || !self.value(key, cx).is_empty()
+                            || matches!(key, "password" | "sentinel-password")
+                        {
+                            self.replace_field(key, value, window, cx);
+                        }
+                    }
+                    self.update_engine_labels(cx);
+                    self.note("Connection imported. Review the host, credentials and TLS before connecting.");
+                }
+                Ok(parsed) => self.fail(format!(
+                    "Select {} before importing this connection",
+                    parsed.settings.engine()
+                )),
+                Err(error) => self.fail(error),
+            }
+            cx.notify();
+            return;
+        }
         let parsed = match crate::connection_uri::read(cx) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -139,6 +193,8 @@ impl Form {
         // prevent repeated imports from retaining earlier passwords in undo.
         for (key, value) in [
             ("host", parsed.host),
+            ("pg-target", parsed.target_session_attrs.unwrap_or_default()),
+            ("pg-balance", parsed.load_balance_hosts.unwrap_or_default()),
             ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
@@ -147,6 +203,7 @@ impl Form {
             self.replace_field(key, value, window, cx);
         }
         for (key, value) in [
+            ("keepalive", Some(number(parsed.keepalive_seconds))),
             ("channel-binding", parsed.channel_binding),
             ("application-name", parsed.application_name),
             (
@@ -161,7 +218,13 @@ impl Form {
         // An imported endpoint must never inherit another host's password or
         // client certificate, even on a second import into the same form.
         self.replace_field("password", parsed.password.unwrap_or_default(), window, cx);
-        for key in ["root-cert", "client-cert", "client-key", "server-name"] {
+        self.replace_field(
+            "server-name",
+            parsed.server_name.unwrap_or_default(),
+            window,
+            cx,
+        );
+        for key in ["root-cert", "client-cert", "client-key"] {
             self.replace_field(key, String::new(), window, cx);
         }
         if let Some(mode) = parsed.tls_mode {

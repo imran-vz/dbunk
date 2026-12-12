@@ -97,7 +97,7 @@ impl ResultGrid {
         px(style::CONTROL)
     }
     fn sort_indicator(&self, name: &str) -> Option<gpui::AnyElement> {
-        if !self.table_mode() {
+        if !self.table_mode() && !self.sortable {
             return None;
         }
         Some(match sort_badge(&self.sort_keys, name) {
@@ -150,7 +150,7 @@ impl ResultGrid {
             .as_ref()
             .map(|cast_type| format!("{label} · {cast_type}").into());
         let table_mode = self.table_mode();
-        let sort = sort_badge(&self.sort_keys, &label).filter(|_| table_mode);
+        let sort = sort_badge(&self.sort_keys, &label);
         let interactive = self.sortable || table_mode;
         let accessible_label: SharedString = match sort {
             Some((BrowseSortDirection::Asc, _)) => format!("{label}, sorted ascending").into(),
@@ -215,10 +215,19 @@ impl ResultGrid {
                         this.header_clicked(source, &label, event, cx);
                     }))
             })
-            .when(table_mode, |header| {
+            .when(interactive, |header| {
                 header.on_a11y_action(gpui::accesskit::Action::Click, move |_, _, cx| {
-                    weak.update(cx, |this, cx| this.open_header_menu(source, None, cx))
-                        .ok();
+                    weak.update(cx, |this, cx| {
+                        if this.table_mode() {
+                            this.open_header_menu(source, None, cx);
+                        } else if let Some(column) = this.column_name(column) {
+                            cx.emit(GridEvent::Sort {
+                                column: column.into(),
+                                append: false,
+                            });
+                        }
+                    })
+                    .ok();
                 })
             })
             .child(self.resize_handle(column, cx))

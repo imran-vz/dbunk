@@ -365,7 +365,7 @@ impl SqliteWorkspace {
             return;
         }
         let context = self.context.clone();
-        let view = cx.new(|cx| SqliteDataView::new(context, schema, name, cx));
+        let view = cx.new(|cx| SqliteDataView::new(context, schema, name, window, cx));
         let events = self.subscribe_document(&view, window, cx);
         self.push_tab(kind, TabView::Data(view), events, window, cx);
     }

@@ -1,13 +1,17 @@
 //! Explicit retained-result export. The immutable selection and all derived
 //! buffers reserve shared retention until the joined job has finished.
+mod exchange;
 use crate::{
     accessible_editor::{AccessibleEditor, fresh_editor},
     controller::Host,
     result_export::{self, Completeness, Encoding, ExportTable, Format, Options, Scope, SqlTarget},
     results::encoded_size,
 };
+use dbunk_lib::backend::dataset::Dataset;
 use dbunk_lib::backend::result_files as files;
 use editor::{Editor, EditorEvent, EditorMode};
+pub(crate) use exchange::Pinned;
+use exchange::{Exchange, Mode};
 use gpui::{
     Context, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
     Subscription, Window, div, prelude::*,
@@ -86,25 +90,21 @@ impl Drop for Reservation {
             .set(self.budget.get().saturating_sub(RESERVATION));
     }
 }
-struct Data {
-    columns: Vec<String>,
-    rows: Vec<Vec<Option<String>>>,
-    partial: bool,
-    target: Option<(String, String)>,
-}
 pub struct Capture {
-    data: Arc<Data>,
+    data: Arc<Dataset>,
+    target: Option<(String, String)>,
     lease: Rc<Reservation>,
 }
 impl Capture {
     pub fn new(
         table: &ExportTable<'_>,
+        types: Vec<String>,
         target: Option<(String, String)>,
         budget: Rc<Cell<usize>>,
     ) -> Result<Self, String> {
         if target
             .as_ref()
-            .is_some_and(|(_, name)| name.len() > FIELD_BYTES)
+            .is_some_and(|(schema, name)| schema.len() > FIELD_BYTES || name.len() > FIELD_BYTES)
         {
             return Err("SQL export table name exceeds 8 KiB".into());
         }
@@ -119,10 +119,12 @@ impl Capture {
             || (0..table.columns.len()).collect::<Vec<_>>(),
             <[usize]>::to_vec,
         );
-        if indexes.len() != table.columns.len() {
+        if indexes.len() != table.columns.len()
+            || (!types.is_empty() && types.len() != indexes.len())
+        {
             return Err("Export column projection is stale".into());
         }
-        let mut bytes = encoded_size(&(table.columns, &target));
+        let mut bytes = encoded_size(&(table.columns, &target, &types));
         for row in table.rows {
             for &index in &indexes {
                 bytes = bytes.saturating_add(encoded_size(
@@ -143,17 +145,21 @@ impl Capture {
         }
         budget.set(budget.get() + RESERVATION);
         let lease = Rc::new(Reservation { budget });
-        let data = Arc::new(Data {
+        let data = Arc::new(Dataset {
+            types,
             columns: table.columns.iter().map(|s| (*s).to_owned()).collect(),
             rows: table
                 .rows
                 .iter()
                 .map(|row| indexes.iter().map(|&i| row[i].clone()).collect())
                 .collect(),
-            partial: table.completeness == Completeness::Partial,
-            target,
+            truncated: table.completeness == Completeness::Partial,
         });
-        Ok(Self { data, lease })
+        Ok(Self {
+            data,
+            lease,
+            target,
+        })
     }
 }
 const FORMATS: [Option<Format>; 8] = [
@@ -169,6 +175,12 @@ const FORMATS: [Option<Format>; 8] = [
 const EXTENSIONS: [&str; 8] = ["csv", "json", "sql", "html", "md", "txt", "tsv", "xlsx"];
 #[derive(Clone, Copy)]
 enum Action {
+    Panel(Mode),
+    Pin,
+    ClearPin,
+    Engine,
+    Preview,
+    Reset,
     Format,
     Encoding,
     Compression,
@@ -178,6 +190,7 @@ enum Action {
 }
 pub struct Close;
 pub struct ExportView {
+    exchange: Exchange,
     capture: Capture,
     host: Arc<Host>,
     format: usize,
@@ -205,7 +218,6 @@ impl ExportView {
         cx: &mut Context<Self>,
     ) -> Self {
         let target_value = capture
-            .data
             .target
             .as_ref()
             .map_or("table_name", |(_, t)| t)
@@ -215,13 +227,14 @@ impl ExportView {
         let status = format!(
             "{} captured rows. Retained values only{}. NULL token may equal real text; XLSX represents empty text as a blank cell.",
             capture.data.rows.len(),
-            if capture.data.partial {
+            if capture.data.truncated {
                 "; source is partial"
             } else {
                 ""
             }
         );
         let mut view = Self {
+            exchange: Exchange::new(&capture, window, cx),
             capture,
             host,
             format: 0,
@@ -232,7 +245,7 @@ impl ExportView {
             target,
             target_accessible,
             root: cx.focus_handle(),
-            buttons: (0..6).map(|_| cx.focus_handle()).collect(),
+            buttons: (0..14).map(|_| cx.focus_handle()).collect(),
             busy: false,
             cancellation: None,
             status,
@@ -356,7 +369,7 @@ impl ExportView {
         cx.notify();
     }
     pub fn focus(&self) -> FocusHandle {
-        self.buttons[0].clone()
+        self.buttons[6].clone()
     }
     pub fn contains_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.root.contains_focused(window, cx)
@@ -365,6 +378,11 @@ impl ExportView {
         match action {
             Action::Close => true,
             Action::Cancel => self.busy,
+            Action::Pin | Action::Preview => {
+                !self.busy && !self.capture.data.truncated && self.capture.data.rows.len() <= 10_000
+            }
+            Action::ClearPin => !self.busy && self.host.pinned_result.lock().unwrap().is_some(),
+            Action::Engine => !self.busy && self.exchange.artifact.is_none(),
             Action::Encoding => !self.busy && FORMATS[self.format].is_some(),
             _ => !self.busy,
         }
@@ -396,6 +414,7 @@ impl ExportView {
                 self.status="Cancellation requested; a file already admitted for publication may still finish".into();
             }
             Action::Save => self.save(window, cx),
+            other => self.exchange_action(other, window, cx),
         }
         cx.notify();
     }
@@ -406,6 +425,11 @@ impl ExportView {
             self.status = "Export field exceeds 8 KiB".into();
             return;
         }
+        let artifact = self.exchange.artifact.clone();
+        if self.exchange.mode != Mode::File && artifact.is_none() {
+            return;
+        }
+        let sql_target = self.capture.target.clone();
         let null = self.null.read(cx).text(cx);
         let target = self.target.read(cx).text(cx);
         let format = self.format;
@@ -420,6 +444,10 @@ impl ExportView {
             EXTENSIONS[format],
             if self.gzip { ".gz" } else { "" }
         );
+        let (name, compression) = match artifact.as_ref() {
+            Some(a) => (a.file.to_owned(), files::Compression::None),
+            None => (name, compression),
+        };
         let picker = cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some(&name));
         let token = files::Cancellation::default();
         self.cancellation = Some(token.clone());
@@ -438,7 +466,7 @@ impl ExportView {
                         let headings = data.columns.iter().map(String::as_str).collect::<Vec<_>>();
                         let rows = data.rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
                         let source = files::Source {
-                            completeness: if data.partial {
+                            completeness: if data.truncated {
                                 files::Completeness::Partial
                             } else {
                                 files::Completeness::Complete
@@ -446,12 +474,19 @@ impl ExportView {
                             scope: files::Scope::RetainedRows,
                             row_count: data.rows.len(),
                         };
-                        let prepared = if let Some(format) = FORMATS[format] {
+                        let prepared = if let Some(generated) = artifact {
+                            files::prepare_bytes(
+                                generated.content.as_bytes().to_owned(),
+                                compression,
+                                source,
+                                cancel,
+                            )
+                        } else if let Some(format) = FORMATS[format] {
                             let table = ExportTable {
                                 columns: &headings,
                                 rows: &rows,
                                 source_columns: None,
-                                completeness: if data.partial {
+                                completeness: if data.truncated {
                                     Completeness::Partial
                                 } else {
                                     Completeness::Complete
@@ -462,7 +497,7 @@ impl ExportView {
                             options.scope = Scope::RetainedRows;
                             options.null_as = &null;
                             options.sql_target = Some(SqlTarget {
-                                schema: data.target.as_ref().map(|(s, _)| s.as_str()),
+                                schema: sql_target.as_ref().map(|(s, _)| s.as_str()),
                                 table: &target,
                             });
                             let export = result_export::export(&table, &options)
@@ -531,7 +566,8 @@ impl ExportView {
             label,
             matches!(action, Action::Save).then_some("icons/download.svg"),
             enabled,
-            matches!(action, Action::Save),
+            matches!(action, Action::Save)
+                || matches!(action,Action::Panel(mode) if mode==self.exchange.mode),
         )
         .track_focus(&self.buttons[index])
         .tab_stop(enabled)
@@ -574,6 +610,14 @@ impl Render for ExportView {
                         return;
                     }
                 }
+                if this
+                    .exchange
+                    .fields()
+                    .iter()
+                    .any(|field| field.update(cx, |field, cx| field.composing(window, cx)))
+                {
+                    return;
+                }
                 let m = &event.keystroke.modifiers;
                 if m.control || m.alt || m.platform {
                     return;
@@ -586,21 +630,46 @@ impl Render for ExportView {
                 if event.keystroke.key != "tab" {
                     return;
                 }
-                let handles = this
-                    .buttons
-                    .iter()
-                    .zip([
-                        Action::Format,
-                        Action::Encoding,
-                        Action::Compression,
-                        Action::Save,
-                        Action::Cancel,
-                        Action::Close,
-                    ])
-                    .filter(|(_, a)| this.enabled(*a))
-                    .map(|(h, _)| h.clone())
-                    .chain([this.null.focus_handle(cx), this.target.focus_handle(cx)])
-                    .collect::<Vec<_>>();
+                let mode = this.exchange.mode;
+                let mut handles = vec![];
+                for (i, action) in [
+                    Action::Format,
+                    Action::Encoding,
+                    Action::Compression,
+                    Action::Save,
+                    Action::Cancel,
+                    Action::Close,
+                    Action::Panel(Mode::File),
+                    Action::Panel(Mode::Compare),
+                    Action::Panel(Mode::Insert),
+                    Action::Pin,
+                    Action::ClearPin,
+                    Action::Engine,
+                    Action::Preview,
+                    Action::Reset,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let visible = match action {
+                        Action::Format | Action::Compression | Action::Encoding => {
+                            mode == Mode::File
+                        }
+                        Action::Engine => mode == Mode::Insert,
+                        Action::Save => mode == Mode::File || this.exchange.artifact.is_some(),
+                        Action::Preview => mode != Mode::File && this.exchange.artifact.is_none(),
+                        Action::Reset => this.exchange.artifact.is_some(),
+                        _ => true,
+                    };
+                    if visible && this.enabled(action) {
+                        handles.push(this.buttons[i].clone());
+                    }
+                }
+                if mode == Mode::File {
+                    handles.extend([this.null.focus_handle(cx), this.target.focus_handle(cx)]);
+                } else {
+                    handles.extend(this.exchange.fields().iter().map(|f| f.focus_handle(cx)));
+                }
                 let current = handles.iter().position(|h| h.is_focused(window));
                 let next = if m.shift {
                     current.map_or(handles.len() - 1, |i| {
@@ -612,93 +681,99 @@ impl Render for ExportView {
                 window.focus(&handles[next], cx);
                 cx.stop_propagation();
             }))
-            .child(
-                crate::ui::toolbar()
-                    .child(self.button(
-                        0,
-                        format!("Format: {}", EXTENSIONS[self.format]),
-                        Action::Format,
-                        cx,
-                    ))
-                    .child(self.button(
-                        1,
-                        format!(
-                            "Encoding: {}",
-                            if self.encoding == Encoding::Utf8 {
-                                "UTF-8"
-                            } else {
-                                "UTF-16LE"
-                            }
-                        ),
-                        Action::Encoding,
-                        cx,
-                    ))
-                    .child(self.button(
-                        2,
-                        format!("Compression: {}", if self.gzip { "gzip" } else { "none" }),
-                        Action::Compression,
-                        cx,
-                    ))
-                    .child(crate::ui::separator())
-                    .child(self.button(3, "Save new file".into(), Action::Save, cx))
-                    .child(self.button(4, "Cancel export".into(), Action::Cancel, cx))
-                    .child(self.button(5, "Results".into(), Action::Close, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(gpui::px(crate::style::S2))
-                    .px(gpui::px(crate::style::S4))
-                    .py(gpui::px(crate::style::S4))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(gpui::px(crate::style::S4))
-                            .child(
-                                div()
-                                    .w(gpui::px(110.))
-                                    .text_color(crate::style::dim())
-                                    .child("NULL token"),
-                            )
-                            .child(
-                                crate::ui::field()
-                                    .flex_1()
-                                    .max_w(gpui::px(360.))
-                                    .font_family(crate::style::MONO)
-                                    .child(self.null_accessible.clone()),
+            .child(self.exchange_bar(cx))
+            .when(self.exchange.mode != Mode::File, |root| {
+                root.child(self.exchange_body(cx))
+            })
+            .when(self.exchange.mode == Mode::File, |root| {
+                root.child(
+                    crate::ui::toolbar()
+                        .child(self.button(
+                            0,
+                            format!("Format: {}", EXTENSIONS[self.format]),
+                            Action::Format,
+                            cx,
+                        ))
+                        .child(self.button(
+                            1,
+                            format!(
+                                "Encoding: {}",
+                                if self.encoding == Encoding::Utf8 {
+                                    "UTF-8"
+                                } else {
+                                    "UTF-16LE"
+                                }
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(gpui::px(crate::style::S4))
-                            .child(
-                                div()
-                                    .w(gpui::px(110.))
-                                    .text_color(crate::style::dim())
-                                    .child("SQL table name"),
-                            )
-                            .child(
-                                crate::ui::field()
-                                    .flex_1()
-                                    .max_w(gpui::px(360.))
-                                    .font_family(crate::style::MONO)
-                                    .child(self.target_accessible.clone()),
-                            ),
-                    )
-                    .children(self.field_notice.as_ref().map(|notice| {
-                        div()
-                            .id("export-field-notice")
-                            .role(Role::Label)
-                            .aria_label(notice.clone())
-                            .text_color(crate::style::warn())
-                            .child(notice.clone())
-                    })),
-            )
-            .child(crate::ui::grow())
+                            Action::Encoding,
+                            cx,
+                        ))
+                        .child(self.button(
+                            2,
+                            format!("Compression: {}", if self.gzip { "gzip" } else { "none" }),
+                            Action::Compression,
+                            cx,
+                        ))
+                        .child(crate::ui::separator())
+                        .child(self.button(3, "Save new file".into(), Action::Save, cx))
+                        .child(self.button(4, "Cancel export".into(), Action::Cancel, cx))
+                        .child(self.button(5, "Results".into(), Action::Close, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(gpui::px(crate::style::S2))
+                        .px(gpui::px(crate::style::S4))
+                        .py(gpui::px(crate::style::S4))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(gpui::px(crate::style::S4))
+                                .child(
+                                    div()
+                                        .w(gpui::px(110.))
+                                        .text_color(crate::style::dim())
+                                        .child("NULL token"),
+                                )
+                                .child(
+                                    crate::ui::field()
+                                        .flex_1()
+                                        .max_w(gpui::px(360.))
+                                        .font_family(crate::style::MONO)
+                                        .child(self.null_accessible.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(gpui::px(crate::style::S4))
+                                .child(
+                                    div()
+                                        .w(gpui::px(110.))
+                                        .text_color(crate::style::dim())
+                                        .child("SQL table name"),
+                                )
+                                .child(
+                                    crate::ui::field()
+                                        .flex_1()
+                                        .max_w(gpui::px(360.))
+                                        .font_family(crate::style::MONO)
+                                        .child(self.target_accessible.clone()),
+                                ),
+                        )
+                        .children(self.field_notice.as_ref().map(|notice| {
+                            div()
+                                .id("export-field-notice")
+                                .role(Role::Label)
+                                .aria_label(notice.clone())
+                                .text_color(crate::style::warn())
+                                .child(notice.clone())
+                        })),
+                )
+                .child(crate::ui::grow())
+            })
             .child(
                 crate::ui::status_line().child(
                     div()
@@ -748,16 +823,24 @@ mod tests {
             source_columns: Some(&[2, 1]),
             completeness: Completeness::Partial,
         };
-        let capture = Capture::new(&table, None, budget.clone()).unwrap();
+        assert!(Capture::new(&table, vec!["int".into()], None, budget.clone()).is_err());
+        let capture = Capture::new(
+            &table,
+            vec!["text".into(), "int".into()],
+            None,
+            budget.clone(),
+        )
+        .unwrap();
+        assert_eq!(capture.data.types, ["text", "int"]);
         assert_eq!(capture.data.rows[0], vec![Some("雪'\\n".into()), None]);
-        assert!(capture.data.partial);
+        assert!(capture.data.truncated);
         let lease = capture.lease.clone();
         drop(capture);
         assert_eq!(budget.get(), 19 + RESERVATION);
         drop(lease);
         assert_eq!(budget.get(), 19);
         budget.set(WORKSPACE_BYTES);
-        assert!(Capture::new(&table, None, budget.clone()).is_err());
+        assert!(Capture::new(&table, vec![], None, budget.clone()).is_err());
         assert_eq!(budget.get(), WORKSPACE_BYTES);
     }
 }

@@ -13,6 +13,14 @@ fn text(item: &ClipboardItem) -> Option<&str> {
     }
 }
 
+pub fn read_driver(cx: &App) -> Result<dbunk_lib::backend::connection_string::Imported, String> {
+    let item = cx
+        .read_from_clipboard()
+        .ok_or("Clipboard text is unavailable")?;
+    let source = text(&item).ok_or("Copy one connection string as plain text first")?;
+    dbunk_lib::backend::connection_string::parse(source)
+}
+
 pub fn read(cx: &App) -> Result<ParsedPostgresUri, String> {
     let item = cx
         .read_from_clipboard()
