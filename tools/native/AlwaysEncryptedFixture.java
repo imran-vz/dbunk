@@ -29,10 +29,13 @@ public final class AlwaysEncryptedFixture {
         int tag = in.read();
         if (tag == 'E') {
             String code = read(in);
-            if (code.matches("CONFIG|KEYSTORE|TLS|LOGIN|PARAMETER|QUERY|LIMIT|PROTOCOL|DRIVER"))
+            if (code.matches("CONFIG|KEYSTORE|TLS|LOGIN|PARAMETER|QUERY|LIMIT|PROTOCOL|DRIVER|VAULT|ENCLAVE"))
                 System.err.println("Always Encrypted fixture bridge failed at " + code);
         }
-        if (tag != expected) throw new IOException();
+        if (tag != expected) {
+            System.err.println("Unexpected fixture frame " + tag + ", expected " + expected);
+            throw new IOException();
+        }
     }
 
     private static void command(DataOutputStream out, DataInputStream in, String sql,
@@ -45,7 +48,7 @@ public final class AlwaysEncryptedFixture {
     }
 
     private static void provision(String helperPath) throws Exception {
-        String[] profile = new String[13];
+        String[] profile = new String[14];
         var source = new DataInputStream(System.in);
         for (int i = 0; i < profile.length; i++) profile[i] = read(source);
         if (!(profile[0].equals("127.0.0.1") || profile[0].equals("localhost"))
@@ -97,6 +100,84 @@ public final class AlwaysEncryptedFixture {
         } finally {
             if (process.isAlive()) process.destroyForcibly();
         }
+        vaultRoundTrip(helper, profile, provider, encrypted);
+    }
+
+    // Production JDBC driver and callback protocol, with a local keystore
+    // standing in for the cloud service. No Azure or CLI access in this process.
+    private static void vaultRoundTrip(ProcessBuilder helper, String[] profile,
+            SQLServerColumnEncryptionJavaKeyStoreProvider local, String encrypted) throws Exception {
+        String alias = profile[9];
+        String key = "https://fixture.vault.azure.net/keys/orders/0123456789abcdef0123456789abcdef";
+        profile[7] = "AZURE_KEY_VAULT";
+        profile[8] = "";
+        profile[9] = key;
+        Process process = helper.start();
+        try {
+            try (var out = new DataOutputStream(process.getOutputStream());
+                 var in = new DataInputStream(process.getInputStream())) {
+                for (String field : profile) send(out, field);
+                out.flush();
+                expect(in, 'K');
+                command(out, in, "CREATE COLUMN MASTER KEY fixture_vault_cmk WITH (" +
+                    "KEY_STORE_PROVIDER_NAME = N'AZURE_KEY_VAULT', KEY_PATH = N'" + key + "')");
+                command(out, in, "CREATE COLUMN ENCRYPTION KEY fixture_vault_cek WITH VALUES (" +
+                    "COLUMN_MASTER_KEY = fixture_vault_cmk, ALGORITHM = 'RSA_OAEP', ENCRYPTED_VALUE = 0x" +
+                    encrypted + ")");
+                command(out, in, """
+                    CREATE TABLE dbo.vault_probe (
+                        amount int ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = fixture_vault_cek,
+                            ENCRYPTION_TYPE = RANDOMIZED,
+                            ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256') NOT NULL)
+                    """);
+                send(out, "INSERT INTO dbo.vault_probe VALUES (?)");
+                out.writeInt(1);
+                send(out, "int");
+                send(out, "715");
+                out.flush();
+                byte[] expected = HexFormat.of().parseHex(encrypted);
+                int requests = 0;
+                boolean queried = false;
+                // A CEK request can precede a result header or follow it
+                // when the first encrypted column is actually read.
+                for (int frame : new int[] {'D', 'H', 'R', 'D'}) {
+                    int tag;
+                    while ((tag = in.read()) == 'V') {
+                        expect(in, 'U');
+                        if (++requests > 4 || in.readInt() != expected.length ||
+                                !Arrays.equals(expected, in.readNBytes(expected.length))) throw new IOException();
+                        byte[] cek = local.decryptColumnEncryptionKey(alias, "RSA_OAEP", expected);
+                        try {
+                            out.writeInt(cek.length);
+                            out.write(cek);
+                            out.flush();
+                        } finally {
+                            Arrays.fill(cek, (byte) 0);
+                        }
+                    }
+                    if (tag == 'E') {
+                        String reason = read(in);
+                        if (reason.matches("[A-Z_]{1,16}")) System.err.println("Vault fixture bridge failed at " + reason);
+                    }
+                    if (tag != frame) throw new IOException();
+                    if (frame == 'D' && requests == 0) throw new IOException();
+                    if (frame == 'D' && !queried) {
+                        send(out, "SELECT amount FROM dbo.vault_probe");
+                        out.writeInt(0);
+                        out.flush();
+                        queried = true;
+                    } else if (frame == 'H') {
+                        if (in.readInt() != 1 || !read(in).equals("amount")) throw new IOException();
+                        read(in);
+                    } else if (frame == 'R' && !read(in).equals("715")) {
+                        throw new IOException();
+                    }
+                }
+            }
+            if (!process.waitFor(10, TimeUnit.SECONDS) || process.exitValue() != 0) throw new IOException();
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
     }
 
     public static void main(String[] args) {
@@ -107,6 +188,12 @@ public final class AlwaysEncryptedFixture {
             System.out.flush();
         } catch (Throwable failure) {
             System.err.println("Unable to prepare disposable SQL Server encryption fixture");
+            for (StackTraceElement frame : failure.getStackTrace()) {
+                if (frame.getClassName().equals("AlwaysEncryptedFixture")) {
+                    System.err.println(failure.getClass().getSimpleName() + " in " + frame.getMethodName() + " at line " + frame.getLineNumber());
+                    break;
+                }
+            }
             System.exit(1);
         }
     }

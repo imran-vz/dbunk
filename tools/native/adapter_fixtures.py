@@ -580,7 +580,11 @@ client_encryption_options:
                     "-v",
                     "ON_ERROR_STOP=1",
                     "-c",
-                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2))",
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0); "
+                    "CREATE SCHEMA db_source; CREATE SCHEMA db_target; "
+                    "CREATE TABLE db_source.parent(id int PRIMARY KEY); CREATE TABLE db_target.parent(id int PRIMARY KEY); "
+                    "CREATE TABLE db_source.child(id int PRIMARY KEY, parent_id int, CONSTRAINT fk_parent FOREIGN KEY(parent_id) REFERENCES db_source.parent(id) ON DELETE RESTRICT); "
+                    "CREATE TABLE db_target.child(id int PRIMARY KEY, parent_id int)",
                 )
             if kind == "postgres-tls":
                 if mutual:

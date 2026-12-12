@@ -67,6 +67,7 @@ def prepare(directory, port, env, secret):
         "0",
         "dbunk-test",
         "ReadWrite",
+        "",
     ]
     frames = b"".join(struct.pack(">I", len(f)) + f for f in map(str.encode, fields))
     result = subprocess.run(
