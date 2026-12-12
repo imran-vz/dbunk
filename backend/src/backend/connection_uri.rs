@@ -1,5 +1,8 @@
-//! Bounded PostgreSQL URI prefill and secret-free export. These pure functions
-//! never resolve credentials, files, endpoints, profile authority or sockets.
+//! Bounded PostgreSQL prefill and secret-free URI export. Only the explicit
+//! service file reader performs I/O. Neither import opens a network connection.
+
+mod service;
+pub use service::{parse_postgres_service, read_postgres_service, ParsedPostgresService};
 
 use super::{DevelopmentPostgresConnection, DevelopmentTlsMode};
 use std::{fmt, net::Ipv6Addr};
