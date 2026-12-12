@@ -646,7 +646,7 @@ impl RedisWorkspace {
             let Some(index) = self.keys.iter().position(|tab| tab.edit.is_none()) else {
                 self.note(
                     Tone::Note,
-                    "Finish a JSON edit before opening another key".into(),
+                    "Finish an edit before opening another key".into(),
                 );
                 return;
             };
@@ -1217,8 +1217,22 @@ impl RedisWorkspace {
                     let rows: Rc<Vec<(String, String)>> =
                         Rc::new(redis_model::inspector_rows(inspection));
                     let count = rows.len();
+                    let series = inspection.kind == "TSDB-TYPE";
+                    let editable = series
+                        && connected
+                        && tab.generation == self.generation
+                        && tab.edit.is_none()
+                        && self.policy.is_some_and(|policy| !policy.read_only);
+                    let samples = editable.then(|| {
+                        (0..count)
+                            .map(|index| inspection.sample(index).map(|(time, _)| time))
+                            .collect::<Vec<_>>()
+                    });
                     let note = match &inspection.value {
                         RedisKeyValue::Missing => Some("The key no longer exists".to_owned()),
+                        _ if series && inspection.truncated => Some(format!(
+                            "Showing the latest {count} samples. Use TS.RANGE with COUNT for earlier values"
+                        )),
                         _ if inspection.truncated => Some(format!(
                             "Showing the first {} {}; use the console for the rest",
                             count,
@@ -1235,6 +1249,9 @@ impl RedisWorkspace {
                         .min_h_0()
                         .flex()
                         .flex_col()
+                        .when_some(tab.edit.as_ref(), |body, edit| {
+                            body.child(self.edit_controls(id, edit, cx))
+                        })
                         .when_some(note, |body, note| {
                             body.child(
                                 div()
@@ -1250,15 +1267,20 @@ impl RedisWorkspace {
                             uniform_list(
                                 ("redis-key-rows", id),
                                 count,
-                                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                                     range
                                         .map(|index| {
                                             let (label, value) = rows[index].clone();
+                                            let timestamp = samples.as_ref().and_then(|s| s[index]);
                                             div()
                                                 .id(("redis-key-row", index))
                                                 .role(Role::Row)
                                                 .aria_label(format!("{label} {value}"))
-                                                .h(px(style::GRID_ROW))
+                                                .h(px(if series {
+                                                    style::ROW
+                                                } else {
+                                                    style::GRID_ROW
+                                                }))
                                                 .px(px(style::INSET_BAR))
                                                 .flex()
                                                 .items_center()
@@ -1285,6 +1307,28 @@ impl RedisWorkspace {
                                                         .text_color(style::text())
                                                         .child(value),
                                                 )
+                                                .when_some(timestamp, |row, timestamp| {
+                                                    row.child(
+                                                        ui::tool_button(
+                                                            ("redis-sample-edit", index),
+                                                            "Edit",
+                                                            None,
+                                                            true,
+                                                            false,
+                                                        )
+                                                        .aria_label(format!(
+                                                            "Edit sample at {timestamp} ms"
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.edit_sample(
+                                                                    id, index, timestamp, window,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                    )
+                                                })
                                         })
                                         .collect()
                                 }),

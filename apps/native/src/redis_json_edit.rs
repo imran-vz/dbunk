@@ -1,12 +1,36 @@
-//! RedisJSON uses the same bounded field, review and apply controls as
+//! JSON and sample edits use the same bounded field, review and apply controls as
 //! grid changes. Keep replacement data out of the console and its history.
 use super::*;
 use crate::bounded_field::Field;
-use dbunk_lib::backend::{RedisJsonDocument, RedisJsonReview};
+use dbunk_lib::backend::{RedisJsonDocument, RedisJsonReview, RedisSampleReview};
+
+enum Target {
+    Json,
+    Sample {
+        index: usize,
+        timestamp: i64,
+        original: String,
+    },
+}
+
+enum Review {
+    Json(RedisJsonReview),
+    Sample(RedisSampleReview),
+}
+
+impl Review {
+    fn preview(&self) -> String {
+        match self {
+            Self::Json(review) => review.replacement().to_owned(),
+            Self::Sample(review) => review.command(),
+        }
+    }
+}
 
 pub(super) struct Draft {
     input: Entity<Field>,
-    review: Option<RedisJsonReview>,
+    target: Target,
+    review: Option<Review>,
     busy: bool,
     error: Option<String>,
 }
@@ -44,6 +68,7 @@ impl RedisWorkspace {
         });
         window.focus(&input.focus_handle(cx), cx);
         tab.edit = Some(Draft {
+            target: Target::Json,
             input,
             review: None,
             busy: false,
@@ -52,7 +77,50 @@ impl RedisWorkspace {
         cx.notify();
     }
 
-    fn review_json(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_sample(
+        &mut self,
+        id: u64,
+        index: usize,
+        timestamp: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.edit.is_some()
+            || tab.generation != self.generation
+            || self.policy.is_none_or(|policy| policy.read_only)
+        {
+            return;
+        }
+        let KeyState::Loaded(inspection) = &tab.state else {
+            return;
+        };
+        let Some((stamp, original)) = inspection.sample(index) else {
+            return;
+        };
+        if stamp != timestamp {
+            return;
+        }
+        let input =
+            cx.new(|cx| Field::new("Sample value", 128, false, original.to_owned(), window, cx));
+        window.focus(&input.focus_handle(cx), cx);
+        tab.edit = Some(Draft {
+            target: Target::Sample {
+                index,
+                timestamp,
+                original: original.to_owned(),
+            },
+            input,
+            review: None,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn review_edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -62,13 +130,12 @@ impl RedisWorkspace {
         let Some(edit) = tab.edit.as_mut() else {
             return;
         };
-        let KeyState::Loaded(RedisKeyInspection {
-            value: RedisKeyValue::Json(document),
-            ..
-        }) = &tab.state
-        else {
+        let KeyState::Loaded(inspection) = &tab.state else {
             return;
         };
+        if tab.generation != self.generation {
+            return;
+        }
         if edit.busy
             || edit.review.is_some()
             || edit
@@ -83,9 +150,16 @@ impl RedisWorkspace {
             .value(cx)
             .map_err(str::to_owned)
             .and_then(|value| {
-                session
-                    .review_json(document, value)
-                    .map_err(|e| e.to_string())
+                match (&edit.target, &inspection.value) {
+                    (Target::Json, RedisKeyValue::Json(document)) => {
+                        session.review_json(document, value).map(Review::Json)
+                    }
+                    (Target::Sample { index, .. }, RedisKeyValue::Module(_)) => session
+                        .review_sample(inspection, *index, value)
+                        .map(Review::Sample),
+                    _ => return Err("Refresh the key before editing".to_owned()),
+                }
+                .map_err(|e| e.to_string())
             });
         match result {
             Ok(review) => {
@@ -99,7 +173,7 @@ impl RedisWorkspace {
         cx.notify();
     }
 
-    fn apply_json(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn apply_edit(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -118,7 +192,12 @@ impl RedisWorkspace {
         edit.busy = true;
         self.spawn(
             cx,
-            move |session| async move { session.apply_json(review).await },
+            move |session| async move {
+                match review {
+                    Review::Json(review) => session.apply_json(review).await,
+                    Review::Sample(review) => session.apply_sample(review).await,
+                }
+            },
             move |this, result, cx| {
                 let Some(tab) = this.keys.iter_mut().find(|tab| tab.id == id) else {
                     if let Err(error) = result {
@@ -134,7 +213,7 @@ impl RedisWorkspace {
                     Err(RedisSessionError::Lost(_)) => {
                         tab.edit = None;
                         tab.state = KeyState::Failed(
-                            "Connection lost. Check the document and expiry before retrying".into(),
+                            "Connection lost. Check the key and expiry before retrying".into(),
                         );
                     }
                     Err(error) => {
@@ -151,6 +230,107 @@ impl RedisWorkspace {
         cx.notify();
     }
 
+    pub(super) fn edit_controls(&self, id: u64, edit: &Draft, cx: &Context<Self>) -> gpui::Div {
+        let (title, review_label, height) = match &edit.target {
+            Target::Json => (
+                if edit.busy {
+                    "Applying JSON.SET…"
+                } else if edit.review.is_some() {
+                    "JSON.SET · Keep current expiry"
+                } else {
+                    "Replacement JSON"
+                }
+                .to_owned(),
+                "Review JSON",
+                104.,
+            ),
+            Target::Sample {
+                timestamp,
+                original,
+                ..
+            } => (
+                if edit.busy {
+                    "Applying TS.ADD…".to_owned()
+                } else {
+                    format!("{timestamp} ms · Current value {original}")
+                },
+                "Review value",
+                style::FIELD,
+            ),
+        };
+        let mut body = div().flex_none().flex().flex_col();
+        let mut bar = ui::toolbar().child(title).child(ui::grow()).child(
+            ui::button(
+                "redis-json-discard",
+                "Discard",
+                ui::Variant::Ghost,
+                !edit.busy,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(tab) = this.keys.iter_mut().find(|tab| tab.id == id)
+                    && tab.edit.as_ref().is_some_and(|edit| !edit.busy)
+                {
+                    tab.edit = None;
+                    cx.notify();
+                }
+            })),
+        );
+        if let Some(review) = &edit.review {
+            bar = bar
+                .child(
+                    ui::tool_button("redis-json-revise", "Edit", None, true, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(edit) = this
+                                .keys
+                                .iter_mut()
+                                .find(|tab| tab.id == id)
+                                .and_then(|tab| tab.edit.as_mut())
+                                && !edit.busy
+                            {
+                                edit.review = None;
+                                edit.input
+                                    .update(cx, |field, cx| field.set_readonly(false, cx));
+                                window.focus(&edit.input.focus_handle(cx), cx);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    ui::tool_button_accent("redis-json-apply", "Apply changes", None, true)
+                        .on_click(cx.listener(move |this, _, _, cx| this.apply_edit(id, cx))),
+                );
+            body = body.child(
+                div()
+                    .id(("redis-json-preview", id))
+                    .max_h(px(160.))
+                    .overflow_scroll()
+                    .p(px(style::S4))
+                    .font_family(style::MONO)
+                    .text_size(px(style::FONT_DATA))
+                    .child(review.preview()),
+            );
+        } else {
+            bar = bar.child(
+                ui::tool_button_accent("redis-json-review", review_label, None, !edit.busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.review_edit(id, window, cx)),
+                    ),
+            );
+            body = body.child(
+                ui::field()
+                    .h(px(height))
+                    .m(px(style::S3))
+                    .font_family(style::MONO)
+                    .child(edit.input.clone()),
+            );
+        }
+        body.child(bar)
+            .when_some(edit.error.as_ref(), |body, error| {
+                body.child(ui::error_banner(("redis-json-error", id), error.clone()))
+            })
+    }
+
     pub(super) fn json_body(
         &self,
         tab: &KeyTab,
@@ -160,94 +340,12 @@ impl RedisWorkspace {
         let id = tab.id;
         let mut body = div().flex_1().min_h_0().flex().flex_col();
         if let Some(edit) = &tab.edit {
-            let mut bar = ui::toolbar()
-                .child(if edit.busy {
-                    "Applying JSON.SET…"
-                } else if edit.review.is_some() {
-                    "JSON.SET · Keep current expiry"
-                } else {
-                    "Replacement JSON"
-                })
-                .child(ui::grow())
-                .child(
-                    ui::button(
-                        "redis-json-discard",
-                        "Discard",
-                        ui::Variant::Ghost,
-                        !edit.busy,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(tab) = this.keys.iter_mut().find(|tab| tab.id == id)
-                            && tab.edit.as_ref().is_some_and(|edit| !edit.busy)
-                        {
-                            tab.edit = None;
-                            cx.notify();
-                        }
-                    })),
-                );
-            if let Some(review) = &edit.review {
-                bar = bar
-                    .child(
-                        ui::tool_button("redis-json-revise", "Edit", None, true, false).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(edit) = this
-                                    .keys
-                                    .iter_mut()
-                                    .find(|tab| tab.id == id)
-                                    .and_then(|tab| tab.edit.as_mut())
-                                    && !edit.busy
-                                {
-                                    edit.review = None;
-                                    edit.input
-                                        .update(cx, |field, cx| field.set_readonly(false, cx));
-                                    window.focus(&edit.input.focus_handle(cx), cx);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        ui::tool_button_accent("redis-json-apply", "Apply changes", None, true)
-                            .on_click(cx.listener(move |this, _, _, cx| this.apply_json(id, cx))),
-                    );
-                body = body.child(
-                    div()
-                        .id(("redis-json-preview", id))
-                        .max_h(px(160.))
-                        .overflow_scroll()
-                        .p(px(style::S4))
-                        .font_family(style::MONO)
-                        .text_size(px(style::FONT_DATA))
-                        .child(review.replacement().to_owned()),
-                );
-            } else {
-                bar = bar.child(
-                    ui::tool_button_accent("redis-json-review", "Review JSON", None, !edit.busy)
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.review_json(id, window, cx)
-                            }),
-                        ),
-                );
-                body = body.child(
-                    ui::field()
-                        .h(px(104.))
-                        .m(px(style::S3))
-                        .font_family(style::MONO)
-                        .child(edit.input.clone()),
-                );
-            }
-            body = body
-                .child(bar)
-                .when_some(edit.error.as_ref(), |body, error| {
-                    body.child(ui::error_banner(("redis-json-error", id), error.clone()))
-                })
-                .child(
-                    div()
-                        .p(px(style::S3))
-                        .text_color(style::dim())
-                        .child("Original JSON"),
-                );
+            body = body.child(self.edit_controls(id, edit, cx)).child(
+                div()
+                    .p(px(style::S3))
+                    .text_color(style::dim())
+                    .child("Original JSON"),
+            );
         } else if document.text().len() > document.edit_limit() {
             body = body.child(
                 div()

@@ -20,6 +20,9 @@ mod cluster_session;
 #[path = "redis_session_json.rs"]
 mod json;
 pub use json::{RedisJsonDocument, RedisJsonReview};
+#[path = "redis_session_sample.rs"]
+mod sample;
+pub use sample::RedisSampleReview;
 #[path = "redis_session_scatter.rs"]
 mod scatter;
 #[path = "redis_session_sentinel.rs"]
@@ -168,6 +171,9 @@ pub enum RedisKeyValue {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RedisKeyInspection {
+    // The public rows are display values. Reviews bind only to this immutable
+    // database, epoch, key and sample snapshot captured on the browse lane.
+    series: Option<std::sync::Arc<sample::Snapshot>>,
     pub kind: String,
     /// `-1` = no expiry, `-2` = missing.
     pub ttl_seconds: i64,
@@ -328,6 +334,35 @@ impl RedisSession {
 
     pub fn connection_id(&self) -> &str {
         &self.connection_id
+    }
+
+    /// Keep a reviewed inspector edit on the original primary and away
+    /// from command-lane state. The write lock also fences new console work.
+    async fn edit_guard(
+        &self,
+        epoch: uuid::Uuid,
+        stale: &'static str,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, Connections>, RedisSessionError> {
+        let failed = |reason: &str| RedisSessionError::Failed(reason.into());
+        let active = if self.sentinel {
+            self.checked_sentinel(true).await?
+        } else {
+            tokio::time::timeout(REDIS_COMMAND_TIMEOUT, self.active.write())
+                .await
+                .map_err(|_| failed("Redis is busy. No changes were sent"))?
+        };
+        active.check()?;
+        if epoch != active.epoch || active.stale.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(failed(stale));
+        }
+        // Never hide edits in the console's transaction, bypass an AUTH
+        // or invalidate the user's WATCH from the inspector.
+        if active.console.lock().await.portable_db().is_err() {
+            return Err(failed(
+                "Finish WATCH or MULTI, or reconnect after a client-specific command",
+            ));
+        }
+        Ok(active)
     }
 
     pub fn policy(&self) -> RedisPolicy {
@@ -1113,6 +1148,7 @@ async fn inspect_on(
     .await?;
     let items = u64::from(REDIS_INSPECT_ITEMS);
     let mut budget = Budget::default();
+    let mut series = None;
     let mut longer = metadata.element_count.is_some_and(|count| count > items);
     let value = match metadata.r#type.as_str() {
         "none" => RedisKeyValue::Missing,
@@ -1230,7 +1266,12 @@ async fn inspect_on(
             match inspect(connection, other, &key, REDIS_INSPECT_ITEMS).await? {
                 Preview::Rows { rows, truncated } => {
                     longer = truncated;
-                    RedisKeyValue::Module(bound_pairs(rows, &mut budget))
+                    let fields = bound_pairs(rows, &mut budget);
+                    if other == "TSDB-TYPE" {
+                        series = sample::Snapshot::capture(epoch, db, key, &fields)
+                            .map(std::sync::Arc::new);
+                    }
+                    RedisKeyValue::Module(fields)
                 }
                 Preview::Unavailable(command) => RedisKeyValue::Unsupported(format!(
                     "Could not read {command}. Check module availability, key type and access"
@@ -1242,6 +1283,7 @@ async fn inspect_on(
         }
     };
     Ok(RedisKeyInspection {
+        series,
         kind: metadata.r#type,
         ttl_seconds: metadata.ttl_seconds,
         encoding: metadata.encoding,

@@ -172,25 +172,7 @@ impl RedisSession {
     pub async fn apply_json(&self, review: RedisJsonReview) -> Result<(), RedisSessionError> {
         let document = &review.original;
         authorized(self.policy, &document.key, &review.replacement)?;
-        let active = if self.sentinel {
-            self.checked_sentinel(true).await?
-        } else {
-            tokio::time::timeout(REDIS_COMMAND_TIMEOUT, self.active.write())
-                .await
-                .map_err(|_| failed("Redis is busy. No changes were sent"))?
-        };
-        active.check()?;
-        if document.epoch != active.epoch || active.stale.load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(failed(STALE));
-        }
-        // Never hide edits in the console's transaction, bypass an AUTH
-        // or invalidate the user's WATCH from the inspector.
-        if active.console.lock().await.portable_db().is_err() {
-            return Err(failed(
-                "Finish WATCH or MULTI, or reconnect after a client-specific command",
-            ));
-        }
+        let active = self.edit_guard(document.epoch, STALE).await?;
         let node = active.routes.as_ref().map_or(0, |routes| {
             routes.owner(routing::slot(document.key.as_bytes()))
         });

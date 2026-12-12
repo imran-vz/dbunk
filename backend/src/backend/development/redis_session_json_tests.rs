@@ -261,3 +261,95 @@ async fn lost_exec_never_replays_or_allows_reuse() {
     ));
     peer.await.unwrap();
 }
+
+const SAMPLE_EDIT: &str = concat!(
+    "EVAL ",
+    include_str!("redis_session_sample.lua"),
+    " 1 metrics 11 3 4.5"
+);
+
+fn series_script() -> Vec<Exchange> {
+    vec![
+        ("TYPE metrics", "+TSDB-TYPE\r\n"),
+        ("TTL metrics", ":30\r\n"),
+        ("OBJECT ENCODING metrics", "+raw\r\n"),
+        (
+            "TS.REVRANGE metrics - + COUNT 201",
+            "*2\r\n*2\r\n:11\r\n$1\r\n3\r\n*2\r\n:10\r\n$1\r\n2\r\n",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn sample_review_binds_to_the_original_database_key_and_point() {
+    let mut script = vec![("SELECT 2", OK)];
+    script.extend(series_script());
+    script.push((SAMPLE_EDIT, ":1\r\n"));
+    let (session, peer) = fixture(script).await;
+    let mut inspection = session.inspect(2, "metrics".into()).await.unwrap();
+    assert_eq!(inspection.sample(0), Some((11, "3")));
+    assert_eq!(inspection.sample(1), Some((10, "2")));
+    for bad in ["nan", "inf", "1e500", "3.0", "4.5\nDEL metrics", ""] {
+        assert!(session.review_sample(&inspection, 0, bad.into()).is_err());
+    }
+    assert!(session.review_sample(&inspection, 2, "4".into()).is_err());
+    // Even if a caller reorders the public display rows, review uses only
+    // the backend snapshot and specifies the actual point and write.
+    let RedisKeyValue::Module(rows) = &mut inspection.value else {
+        panic!()
+    };
+    rows.reverse();
+    let review = session
+        .review_sample(&inspection, 0, "4.50".into())
+        .unwrap();
+    assert_eq!(review.timestamp(), 11);
+    assert_eq!(review.original(), "3");
+    assert_eq!(review.command(), "TS.ADD metrics 11 4.5 ON_DUPLICATE LAST");
+    session.apply_sample(review).await.unwrap();
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn sample_conflicts_and_access_denials_are_definite_but_post_write_failures_are_not() {
+    for (reply, unknown) in [
+        (":0\r\n", false),
+        (":-1\r\n", false),
+        (":-2\r\n", false),
+        (":-3\r\n", false),
+        (":-4\r\n", true),
+        ("", true),
+    ] {
+        let mut script = series_script();
+        script.push((SAMPLE_EDIT, reply));
+        let (session, peer) = fixture(script).await;
+        let inspected = session.inspect(0, "metrics".into()).await.unwrap();
+        let review = session.review_sample(&inspected, 0, "4.5".into()).unwrap();
+        let error = session.apply_sample(review).await.unwrap_err();
+        assert_eq!(matches!(error, RedisSessionError::Lost(_)), unknown);
+        assert_eq!(
+            session.review_sample(&inspected, 0, "4.5".into()).is_err(),
+            unknown
+        );
+        drop(session);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sample_edits_cannot_bypass_policy_or_move_to_another_session() {
+    let (mut session, peer) = fixture(series_script()).await;
+    let original = session.inspect(0, "metrics".into()).await.unwrap();
+    let review = || session.review_sample(&original, 0, "4.5".into()).unwrap();
+    let (other, other_peer) = fixture(vec![]).await;
+    assert!(other.review_sample(&original, 0, "4.5".into()).is_err());
+    assert!(other.apply_sample(review()).await.is_err());
+    let approved = review();
+    session.policy.read_only = true;
+    assert!(session.review_sample(&original, 0, "4.5".into()).is_err());
+    assert!(session.apply_sample(approved).await.is_err());
+    drop(session);
+    drop(other);
+    peer.await.unwrap();
+    other_peer.await.unwrap();
+}
