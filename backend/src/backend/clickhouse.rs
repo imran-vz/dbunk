@@ -2,6 +2,8 @@
 //! session owns its credentials, route, safety policy and driver. HTTP is
 //! stateless by default. Persistent sessions serialize calls and fail closed
 //! when a request is interrupted. No statement is retried.
+#[path = "clickhouse_grid.rs"]
+mod grid;
 #[path = "clickhouse_management.rs"]
 mod management;
 use crate::clickhouse::driver::Driver;
@@ -54,6 +56,7 @@ struct Session {
     id: String,
     connection: Driver,
     policy: ResolvedSafetyPolicy,
+    grid: grid::State,
     pool: sqlx::SqlitePool,
     backend: Weak<Inner>,
     route: std::sync::Mutex<Option<bastions::ProbeRoute>>,
@@ -310,6 +313,9 @@ impl Backend {
         let session = ClickHouseSession(Arc::new(Session {
             id,
             policy: resolve_policy(connection.policy()),
+            grid: grid::State::new(
+                matches!(&connection, crate::StoredConnection::ClickHouse(ch) if ch.options.clickhouse_native),
+            ),
             connection: Driver::new(connection)?,
             pool,
             backend: inner,
@@ -597,6 +603,9 @@ impl ClickHouseSession {
                 ))
             }
         }
+        let changes_session = !classes
+            .iter()
+            .all(|class| matches!(class, StatementClass::Read));
         let intent = WriteIntent::Statement { classes };
         let authorization = match assert_permitted(&self.0.policy, &intent, confirmed) {
             Ok(authorization) => authorization,
@@ -614,7 +623,19 @@ impl ClickHouseSession {
         };
         let running = Running::new(&self.0, query_id)?;
         let rows = running
-            .wait(connection.run(sql, Some(query_id), limits, true))
+            .wait(async {
+                let _guard = if changes_session {
+                    let guard = self.0.grid.write(QUERY_TIMEOUT).await?;
+                    self.admit()?;
+                    // Invalidate before dispatch: a lost response can still mean
+                    // that a schema, row or session setting was changed.
+                    self.invalidate_grid();
+                    Some(guard)
+                } else {
+                    None
+                };
+                connection.run(sql, Some(query_id), limits, true).await
+            })
             .await?;
         if authorization.audit_disposition() == AuditDisposition::RequiredAfterSuccess {
             gate::record_override(&self.0.pool, &self.0.id, AUDIT_COMMAND, &intent).await;
@@ -653,6 +674,7 @@ impl ClickHouseSession {
         let running = Running::new(&self.0, query_id)?;
         running
             .wait(async {
+                let _guard = self.0.grid.read(remaining(deadline)?).await?;
                 // Server-config dictionaries are not in system.tables.
                 let sorting_key = if database.is_empty() {
                     String::new()
@@ -668,6 +690,7 @@ impl ClickHouseSession {
                 };
                 let mut rows = bounded::run(connection, &sql, Some(query_id), limits).await?;
                 rows.approximate_order = order.is_none() && sorting_key.is_empty();
+                self.0.grid.remember(database, table, &rows);
                 Ok::<_, ClickHouseError>(rows)
             })
             .await
