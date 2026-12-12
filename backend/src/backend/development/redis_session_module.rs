@@ -7,11 +7,23 @@ use uuid::Uuid;
 
 const STALE: &str = "The key, item or session changed. Refresh the key before editing";
 const ACCESS: &str =
-    "Module edits require Redis 7 or later with EVAL_RO, EVAL, TYPE, PEXPIRETIME and module access";
+    "Key edits require Redis 7 or later with EVAL_RO, EVAL, TYPE, PEXPIRETIME and access to the type-specific commands";
 const UNKNOWN: &str =
     "Redis could not confirm the addition. Check the key and expiry before retrying";
 const MAX_EXACT: i64 = (1 << 53) - 1;
 const ITEM_BYTES: usize = 4096;
+pub(super) const STREAM_GUARD: &str = include_str!("redis_session_stream.lua");
+const STREAM_INPUT: &str =
+    r#"Enter 1 to 64 field and value pairs as JSON, such as [["kind","sale"]]"#;
+
+fn stream_id(id: &str) -> bool {
+    let part = |n: &str| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
+    };
+    id.split_once('-')
+        .is_some_and(|(ms, seq)| part(ms) && part(seq))
+        && id != "0-0"
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedisModuleEdit {
@@ -21,6 +33,7 @@ pub enum RedisModuleEdit {
     TopK,
     TDigest,
     TimeSeries,
+    Stream,
 }
 
 impl RedisModuleEdit {
@@ -31,6 +44,7 @@ impl RedisModuleEdit {
             Self::TopK => "k",
             Self::TDigest => "Observations",
             Self::TimeSeries => "lastTimestamp",
+            Self::Stream => "length",
         }
     }
 }
@@ -52,6 +66,37 @@ impl std::fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn stream(
+        epoch: Uuid,
+        db: u8,
+        key: &str,
+        length: Option<u64>,
+        entries: &[key_inspector::StreamEntry],
+    ) -> Option<Self> {
+        let length = length?;
+        if key.len() + STREAM_GUARD.len() + ITEM_BYTES + 512 > REDIS_COMMAND_BYTES
+            || length >= MAX_EXACT as u64
+            || entries.len() as u64 != length.min(u64::from(REDIS_INSPECT_ITEMS))
+            || entries.iter().any(|row| !stream_id(&row.id))
+        {
+            return None;
+        }
+        let first = entries.first().map_or("", |row| row.id.as_str());
+        let last = if entries.len() as u64 == length {
+            entries.last().map_or("", |row| row.id.as_str())
+        } else {
+            ""
+        };
+        Some(Self {
+            epoch,
+            db,
+            key: key.into(),
+            kind: RedisModuleEdit::Stream,
+            metric: length as i64,
+            latest_value: Some(format!("{first}/{last}")),
+        })
+    }
+
     pub(super) fn capture(
         epoch: Uuid,
         db: u8,
@@ -147,7 +192,10 @@ impl RedisModuleReview {
         {
             return Err(failed("Unexpected module edit options"));
         }
-        if value.is_empty() || value.len() > ITEM_BYTES || value.chars().any(char::is_control) {
+        if value.is_empty()
+            || value.len() > ITEM_BYTES
+            || (kind != Stream && value.chars().any(char::is_control))
+        {
             return Err(failed(
                 "Enter an item of 1 to 4096 bytes without control characters",
             ));
@@ -167,6 +215,18 @@ impl RedisModuleReview {
             })
         };
         let write = match kind {
+            Stream => {
+                let pairs: Vec<[String; 2]> =
+                    serde_json::from_str(&value).map_err(|_| failed(STREAM_INPUT))?;
+                if !(1..=64).contains(&pairs.len())
+                    || pairs.iter().any(|[field, _]| field.is_empty())
+                {
+                    return Err(failed(STREAM_INPUT));
+                }
+                let mut words = vec!["XADD".into(), key, "NOMKSTREAM".into(), "*".into()];
+                words.extend(pairs.into_iter().flatten());
+                words
+            }
             Bloom => vec![
                 "BF.INSERT".into(),
                 key,
@@ -234,7 +294,11 @@ impl RedisModuleReview {
         };
         let mut args = vec![
             eval.to_string(),
-            GUARD.into(),
+            if self.snapshot.kind == RedisModuleEdit::Stream {
+                STREAM_GUARD.into()
+            } else {
+                GUARD.into()
+            },
             "1".into(),
             self.snapshot.key.clone(),
             self.fingerprint.clone(),
@@ -242,7 +306,10 @@ impl RedisModuleReview {
             self.write[0].clone(),
         ];
         args.extend_from_slice(&self.write[2..]);
-        if self.snapshot.kind == RedisModuleEdit::TimeSeries {
+        if matches!(
+            self.snapshot.kind,
+            RedisModuleEdit::TimeSeries | RedisModuleEdit::Stream
+        ) {
             // Guard input only. The script removes this before ACL checks
             // and executes exactly the command displayed in the review.
             args.push(self.snapshot.latest_value.clone().unwrap_or_default());
@@ -269,7 +336,8 @@ fn failed(reason: &str) -> RedisSessionError {
 
 impl RedisSession {
     /// One new filter item, a positive count-min or ranked Top-K increment,
-    /// or a finite t-digest observation. The default increment is one.
+    /// a finite t-digest observation, or a stream entry represented by a JSON
+    /// array of ordered string pairs. The default increment is one.
     pub async fn review_module(
         &self,
         inspection: &RedisKeyInspection,
@@ -334,10 +402,21 @@ impl RedisSession {
     }
 
     pub async fn apply_module(&self, review: RedisModuleReview) -> Result<(), RedisSessionError> {
+        self.apply_module_with_id(review).await.map(|_| ())
+    }
+
+    /// Return the generated entry ID for XADD. Module additions have no ID.
+    pub async fn apply_module_with_id(
+        &self,
+        review: RedisModuleReview,
+    ) -> Result<Option<String>, RedisSessionError> {
         if review.fingerprint.is_empty() {
             return Err(failed(STALE));
         }
-        self.guard_addition(&review).await.map(|_| ())
+        match self.guard_addition(&review).await? {
+            Value::BulkString(id) => Ok(Some(String::from_utf8(id).map_err(|_| failed(UNKNOWN))?)),
+            _ => Ok(None),
+        }
     }
 
     async fn guard_addition(&self, review: &RedisModuleReview) -> Result<Value, RedisSessionError> {
@@ -365,7 +444,19 @@ impl RedisSession {
         // after redis.pcall(write) can promise a rollback or trigger a retry.
         match result {
             Ok(Ok(value @ Value::Array(_))) if checking => Ok(value),
-            Ok(Ok(Value::Int(1))) if !checking => Ok(Value::Int(1)),
+            Ok(Ok(Value::Int(1))) if !checking && m.kind != RedisModuleEdit::Stream => {
+                Ok(Value::Int(1))
+            }
+            Ok(Ok(Value::BulkString(id)))
+                if !checking
+                    && m.kind == RedisModuleEdit::Stream
+                    && std::str::from_utf8(&id).is_ok_and(stream_id) =>
+            {
+                Ok(Value::BulkString(id))
+            }
+            Ok(Ok(Value::Int(-11))) => Err(failed(
+                "The stream counters or endpoint entries exceed the review limit",
+            )),
             Ok(Ok(Value::Int(0))) => Err(failed(STALE)),
             Ok(Ok(Value::Int(-1))) => Err(failed(ACCESS)),
             Ok(Ok(Value::Int(-2))) => Err(failed(

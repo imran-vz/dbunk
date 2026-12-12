@@ -44,6 +44,11 @@ async fn fixture(script: Vec<Exchange>) -> (RedisSession, tokio::task::JoinHandl
                     .is_some_and(|v| v == super::super::module_edit::GUARD)
                 {
                     args[1] = "<guard>".into();
+                } else if args
+                    .get(1)
+                    .is_some_and(|v| v == super::super::module_edit::STREAM_GUARD)
+                {
+                    args[1] = "<stream>".into();
                 }
                 assert_eq!(args.join(" "), expected);
                 reply
@@ -581,4 +586,107 @@ async fn topk_increments_require_membership_and_bound_the_requested_work() {
     session.apply_module(review).await.unwrap();
     drop(session);
     peer.await.unwrap();
+}
+
+fn stream_script() -> Vec<Exchange> {
+    vec![
+        ("TYPE events", "+stream\r\n"),
+        ("TTL events", ":30\r\n"),
+        ("OBJECT ENCODING events", "+stream\r\n"),
+        ("XLEN events", ":1\r\n"),
+        (
+            "XRANGE events - + COUNT 200",
+            "*1\r\n*2\r\n$4\r\n10-0\r\n*2\r\n$1\r\nk\r\n$4\r\nseed\r\n",
+        ),
+    ]
+}
+
+const STREAM_DATA: &str = r#"[["tag","first"],["tag","two words"],["MAXLEN","0"]]"#;
+const STREAM_CHECK: &str =
+    "EVAL_RO <stream> 1 events  1 XADD NOMKSTREAM * tag first tag two words MAXLEN 0 10-0/10-0";
+const STREAM_APPLY:&str = "EVAL <stream> 1 events 0123456789012345678901234567890123456789 1 XADD NOMKSTREAM * tag first tag two words MAXLEN 0 10-0/10-0";
+const STREAM_RECEIPT: &str = "*2\r\n$40\r\n0123456789012345678901234567890123456789\r\n:-1\r\n";
+
+#[tokio::test]
+async fn stream_reviews_preserve_pairs_and_require_a_generated_id_without_replay() {
+    for (reply, ok, lost) in [
+        ("$4\r\n11-0\r\n", true, false),
+        (":0\r\n", false, false),
+        (":1\r\n", false, true),
+        ("$3\r\nbad\r\n", false, true),
+        ("", false, true),
+    ] {
+        let mut script = stream_script();
+        script.extend([(STREAM_CHECK, STREAM_RECEIPT), (STREAM_APPLY, reply)]);
+        let (session, peer) = fixture(script).await;
+        let mut inspection = session.inspect(0, "events".into()).await.unwrap();
+        assert_eq!(inspection.module_edit(), Some(RedisModuleEdit::Stream));
+        inspection.value = RedisKeyValue::Missing;
+        inspection.length = Some(67);
+        let review = session
+            .review_module(&inspection, STREAM_DATA.into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            review.command(),
+            r#"XADD events NOMKSTREAM * tag first tag "two words" MAXLEN 0"#
+        );
+        let result = session.apply_module_with_id(review).await;
+        assert_eq!(result.is_ok(), ok);
+        if ok {
+            assert_eq!(result.unwrap().as_deref(), Some("11-0"));
+        } else {
+            assert_eq!(matches!(result, Err(RedisSessionError::Lost(_))), lost);
+        }
+        drop(session);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stream_inspection_rejects_invalid_pairs_stale_sessions_and_policy_changes() {
+    let mut script = stream_script();
+    script.extend([(STREAM_CHECK, ":-1\r\n"), (STREAM_CHECK, STREAM_RECEIPT)]);
+    let (mut session, peer) = fixture(script).await;
+    let inspected = session.inspect(0, "events".into()).await.unwrap();
+    for invalid in [
+        "[]",
+        r#"{"field":"value"}"#,
+        r#"[["k",3]]"#,
+        r#"[["k","v","x"]]"#,
+        r#"[["","v"]]"#,
+    ] {
+        assert!(session
+            .review_module(&inspected, invalid.into(), None)
+            .await
+            .is_err());
+    }
+    let oversized = serde_json::to_string(&vec![["k", "v"]; 65]).unwrap();
+    assert!(session
+        .review_module(&inspected, oversized, None)
+        .await
+        .is_err());
+    assert!(session
+        .review_module(&inspected, STREAM_DATA.into(), Some(2))
+        .await
+        .is_err());
+    let (other, other_peer) = fixture(vec![]).await;
+    assert!(other
+        .review_module(&inspected, STREAM_DATA.into(), None)
+        .await
+        .is_err());
+    assert!(session
+        .review_module(&inspected, STREAM_DATA.into(), None)
+        .await
+        .is_err());
+    let review = session
+        .review_module(&inspected, STREAM_DATA.into(), None)
+        .await
+        .unwrap();
+    session.policy.read_only = true;
+    assert!(session.apply_module(review).await.is_err());
+    drop(session);
+    drop(other);
+    peer.await.unwrap();
+    other_peer.await.unwrap();
 }

@@ -48,6 +48,7 @@ pub(super) fn module_action(kind: RedisModuleEdit) -> &'static str {
         RedisModuleEdit::TopK => "Increment ranked item",
         RedisModuleEdit::TDigest => "Add observation",
         RedisModuleEdit::TimeSeries => "Add sample",
+        RedisModuleEdit::Stream => "Append entry",
     }
 }
 
@@ -114,11 +115,22 @@ impl RedisWorkspace {
         };
         let (label, limit) = match kind {
             RedisModuleEdit::TimeSeries => ("Sample value", 128),
+            RedisModuleEdit::Stream => ("Field and value pairs (JSON)", 4096),
             RedisModuleEdit::TDigest => ("Observation", 128),
             RedisModuleEdit::TopK => ("Ranked item", 4096),
             _ => ("Item", 4096),
         };
-        let input = cx.new(|cx| Field::new(label, limit, false, String::new(), window, cx));
+        let input = cx.new(|cx| {
+            Field::new(
+                label,
+                limit,
+                kind == RedisModuleEdit::Stream,
+                String::new(),
+                window,
+                cx,
+            )
+        });
+        tab.appended_id = None;
         let extra = match kind {
             RedisModuleEdit::CountMin | RedisModuleEdit::TopK => Some(("Increment", "1", 7)),
             RedisModuleEdit::TimeSeries => Some(("Timestamp (ms)", "", 16)),
@@ -354,9 +366,9 @@ impl RedisWorkspace {
             cx,
             move |session| async move {
                 match review {
-                    Review::Json(review) => session.apply_json(review).await,
-                    Review::Module(review) => session.apply_module(review).await,
-                    Review::Sample(review) => session.apply_sample(review).await,
+                    Review::Json(review) => session.apply_json(review).await.map(|_| None),
+                    Review::Module(review) => session.apply_module_with_id(review).await,
+                    Review::Sample(review) => session.apply_sample(review).await.map(|_| None),
                 }
             },
             move |this, result, cx| {
@@ -367,9 +379,9 @@ impl RedisWorkspace {
                     return;
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(entry_id) => {
                         tab.edit = None;
-                        this.load_key(id, cx);
+                        this.load_key_after_edit(id, entry_id, cx);
                     }
                     Err(RedisSessionError::Lost(_)) => {
                         tab.edit = None;
@@ -407,10 +419,16 @@ impl RedisWorkspace {
                         RedisModuleEdit::TopK => "Ranked item",
                         RedisModuleEdit::TDigest => "Observation",
                         RedisModuleEdit::TimeSeries => "Sample value",
+                        RedisModuleEdit::Stream => r#"Pairs as JSON · [["kind","sale"]]"#,
                     }
                     .to_owned()
                 };
-                (title, "Review change", style::FIELD)
+                let height = if *kind == RedisModuleEdit::Stream {
+                    88.
+                } else {
+                    style::FIELD
+                };
+                (title, "Review change", height)
             }
 
             Target::Json => (

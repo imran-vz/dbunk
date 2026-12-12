@@ -43,6 +43,7 @@ struct KeyTab {
     state: KeyState,
     generation: u64,
     edit: Option<json_edit::Draft>,
+    appended_id: Option<String>,
 }
 
 enum KeyState {
@@ -664,12 +665,22 @@ impl RedisWorkspace {
             state: KeyState::Loading,
             generation: self.generation,
             edit: None,
+            appended_id: None,
         });
         self.select_tab(Some(id), window, cx);
         self.load_key(id, cx);
     }
 
     fn load_key(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.load_key_after_edit(id, None, cx);
+    }
+
+    fn load_key_after_edit(
+        &mut self,
+        id: u64,
+        appended_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
@@ -678,6 +689,7 @@ impl RedisWorkspace {
         }
         tab.generation = self.generation;
         tab.state = KeyState::Loading;
+        tab.appended_id = appended_id;
         let (db, key) = (tab.db, tab.key.clone());
         let started = self.spawn(
             cx,
@@ -1241,8 +1253,16 @@ impl RedisWorkspace {
                             .map(|index| inspection.sample(index).map(|(time, _)| time))
                             .collect::<Vec<_>>()
                     });
-                    let note = match &inspection.value {
-                        RedisKeyValue::Missing => Some("The key no longer exists".to_owned()),
+                    let note = match (&inspection.value, &tab.appended_id) {
+                        (RedisKeyValue::Stream(_), Some(id)) => {
+                            let suffix = if inspection.truncated {
+                                format!(" · Showing the first {count} entries")
+                            } else {
+                                String::new()
+                            };
+                            Some(format!("Appended {id}{suffix}"))
+                        }
+                        (RedisKeyValue::Missing, _) => Some("The key no longer exists".to_owned()),
                         _ if series && inspection.truncated => Some(format!(
                             "Showing the latest {count} samples. Use TS.RANGE with COUNT for earlier values"
                         )),

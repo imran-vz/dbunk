@@ -1248,7 +1248,7 @@ async fn inspect_on(
                 connection,
                 &FetchStreamPayload {
                     connection_id: id(),
-                    key,
+                    key: key.clone(),
                     start: "-".into(),
                     end: "+".into(),
                     count: REDIS_INSPECT_ITEMS,
@@ -1256,6 +1256,14 @@ async fn inspect_on(
                 },
             )
             .await?;
+            module = module_edit::Snapshot::stream(
+                epoch,
+                db,
+                &key,
+                metadata.element_count,
+                &reply.entries,
+            )
+            .map(std::sync::Arc::new);
             RedisKeyValue::Stream(
                 reply
                     .entries
