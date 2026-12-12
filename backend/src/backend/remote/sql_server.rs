@@ -1,6 +1,7 @@
 //! SQL Server over TDS. A connection is reusable only after a complete response.
-//! Cancellation, truncation or a partial stream must never leave unread tokens
-//! on a socket that might later run another statement.
+//! Cancellation or a partial stream must never leave unread tokens on a
+//! socket that might later run another statement.
+mod browser;
 mod values;
 
 use std::{io::Write, panic::AssertUnwindSafe};
@@ -48,10 +49,15 @@ fn ca_snapshot(path: &str) -> Result<tempfile::NamedTempFile, String> {
 }
 
 pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
+    validated_target(endpoint).map(|_| ())
+}
+
+fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String> {
     if endpoint.ca_path.is_some() && !(endpoint.tls && endpoint.verify) {
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
-    let server = endpoint.server_name.as_deref().unwrap_or(&endpoint.host);
+    let target = browser::target(&endpoint.host, endpoint.port)?;
+    let server = endpoint.server_name.as_deref().unwrap_or(target.0);
     if server.trim().is_empty() || server == "." {
         return Err("A SQL Server hostname is required".into());
     }
@@ -69,15 +75,14 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
     } else if endpoint.password.encode_utf16().count() > 128 {
         return Err("SQL Server password exceeds 128 UTF-16 units".into());
     }
-    Ok(())
+    Ok(target)
 }
 
-fn config(endpoint: &Endpoint) -> Result<Config, String> {
-    validate(endpoint)?;
+fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     let mut config = Config::new();
     // The socket can be a local SSH forward. TDS login and TLS verification
     // must still use the logical server name.
-    config.host(endpoint.server_name.as_deref().unwrap_or(&endpoint.host));
+    config.host(endpoint.server_name.as_deref().unwrap_or(host));
     config.port(endpoint.port);
     config.application_name("dbunk");
     // ApplicationIntent is a routing hint. The session policy enforces read-only.
@@ -107,7 +112,8 @@ fn config(endpoint: &Endpoint) -> Result<Config, String> {
 
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        let mut config = config(endpoint)?;
+        let (host, instance) = validated_target(endpoint)?;
+        let mut config = config(endpoint, host)?;
         let snapshot = match endpoint.ca_path.clone() {
             Some(path) => Some(
                 tokio::task::spawn_blocking(move || ca_snapshot(&path))
@@ -123,9 +129,15 @@ impl Client {
                     .ok_or("Invalid temporary certificate path")?,
             );
         }
-        let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
-            .await
-            .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
+        let tcp = match instance {
+            Some(instance) => {
+                let address = browser::resolve(host, instance).await?;
+                config.port(address.port());
+                TcpStream::connect(address).await
+            }
+            None => TcpStream::connect((host, endpoint.port)).await,
+        }
+        .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
         tcp.set_nodelay(true).map_err(|error| error.to_string())?;
 
         // The driver's native trust-store loader can panic on an empty store.
@@ -172,6 +184,9 @@ impl Client {
 
 fn connection_error(error: Error) -> String {
     match error {
+        Error::Server(e) if e.code() == 18456 => {
+            "SQL Server authentication failed (error 18456)".into()
+        }
         Error::Server(e) => format!("SQL Server login failed (error {})", e.code()),
         Error::Routing { .. } => {
             "SQL Server requested redirection. Connect to the target server directly".into()
