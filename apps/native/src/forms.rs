@@ -399,6 +399,7 @@ impl Form {
                 String::new(),
             ),
             ("attachments", "Attachments (JSON)", String::new()),
+            ("attachment-keys", "Attachment keys (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
             ("mysql-socket", "Unix socket", String::new()),
             ("mysql-charset", "Character set", String::new()),
@@ -539,7 +540,10 @@ impl Form {
                 key,
                 label,
                 value,
-                matches!(key, "password" | "sentinel-password" | "sql-key-password"),
+                matches!(
+                    key,
+                    "password" | "sentinel-password" | "sql-key-password" | "attachment-keys"
+                ),
                 window,
                 cx,
             );
@@ -635,6 +639,7 @@ impl Form {
     }
     fn secondary_password(&self, cx: &App) -> String {
         match self.engine {
+            engine::Engine::Sqlite => self.value("attachment-keys", cx),
             engine::Engine::SqlServer if self.toggles.always_encrypted => {
                 self.value("sql-key-password", cx)
             }
@@ -775,6 +780,7 @@ impl Form {
             "sql-keystore",
             "sql-key-alias",
             "sql-key-password",
+            "attachment-keys",
             "sentinel-password",
             "root-cert",
             "client-cert",
@@ -1208,7 +1214,11 @@ impl Form {
                     if create
                         && let DevelopmentEngineConnection::SQLite(sqlite) = &form
                         && let Err(error) = backend
-                            .create_sqlite_database(sqlite.clone(), password.clone())
+                            .create_sqlite_with_keys(
+                                sqlite.clone(),
+                                password.clone(),
+                                secondary.clone(),
+                            )
                             .await
                     {
                         return (None, Err(error));

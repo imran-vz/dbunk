@@ -14,9 +14,9 @@ pub(in crate::backend) mod engine_connections;
 mod redis_session;
 pub use redis_session::{
     RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
-    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisScanPage, RedisSession,
-    RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS,
-    REDIS_SCAN_COUNT,
+    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisSampleReview,
+    RedisScanPage, RedisSession, RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS,
+    REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -404,6 +404,7 @@ impl Backend {
                                 }
                             }
                             match &mut connection {
+                                StoredConnection::SQLite(c)=>crate::backend::sqlite_files::set_attachment_keys(&mut c.options,&secondary_password)?,
                                 StoredConnection::Redis(c) if c.options.redis_sentinel.is_some()=>c.sentinel_password=secondary_password,
                                 StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some()=>c.sql_keystore_password=secondary_password,
                                 _=>{}
@@ -824,7 +825,17 @@ async fn prepare_engine_probe(
     let mode = crate::app::current_credential_mode(state).await?;
     // read_all also checks interrupted native credential journals.
     let secrets = credentials::read_all(&state.credentials, mode).await?;
-    if secondary_password.is_empty() {
+    if let StoredConnection::SQLite(c) = &mut connection {
+        if secondary_password.is_empty() {
+            credentials::sqlite_attachments::hydrate(
+                &c.id,
+                &mut c.options.sqlite_attachments,
+                &secrets,
+            )?;
+        } else {
+            crate::backend::sqlite_files::set_attachment_keys(&mut c.options, &secondary_password)?;
+        }
+    } else if secondary_password.is_empty() {
         if previous.is_some_and(|old| credentials::destination_matches(&connection, old)) {
             credentials::hydrate_sentinel(&mut connection, &secrets);
             credentials::hydrate_keystore(&mut connection, &secrets);

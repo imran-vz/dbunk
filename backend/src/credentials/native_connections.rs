@@ -119,6 +119,14 @@ pub(crate) async fn mutate(
             if changed && !remove && password.is_empty() && secrets.contains_key(connection.id()) {
                 return Err("Enter the password again after changing the connection endpoint or transport security settings.".into());
             }
+            if let StoredConnection::SQLite(c) = connection {
+                sqlite_attachments::save(
+                    &c.id,
+                    copy_from.as_deref(),
+                    &c.options.sqlite_attachments,
+                    &mut secrets,
+                )?;
+            }
             if let StoredConnection::SqlServer(sql) = connection {
                 let key = keystore_secret_id(&sql.id);
                 if sql.options.sql_keystore.is_none() {
@@ -172,6 +180,7 @@ pub(crate) async fn mutate(
             secrets.remove(id);
             secrets.remove(&sentinel_secret_id(id));
             secrets.remove(&keystore_secret_id(id));
+            sqlite_attachments::remove(id, &mut secrets);
         }
         Change::SaveBastion { bastion, patch } => {
             secrets = apply_bastion_secret_patch(secrets, patch);
@@ -289,6 +298,11 @@ pub(crate) async fn mutate(
     Ok(match change {
         Change::Save { mut connection, .. } => {
             connection.set_password(String::new());
+            if let StoredConnection::SQLite(c) = &mut connection {
+                for file in &mut c.options.sqlite_attachments {
+                    file.secret.clear();
+                }
+            }
             if let StoredConnection::SqlServer(c) = &mut connection {
                 c.sql_keystore_password.clear();
             }

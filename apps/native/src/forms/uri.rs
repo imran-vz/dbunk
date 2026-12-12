@@ -220,7 +220,13 @@ impl Form {
                         };
                         if !value.is_empty()
                             || !self.value(key, cx).is_empty()
-                            || matches!(key, "password" | "sentinel-password" | "sql-key-password")
+                            || matches!(
+                                key,
+                                "password"
+                                    | "sentinel-password"
+                                    | "sql-key-password"
+                                    | "attachment-keys"
+                            )
                         {
                             self.replace_field(key, value, window, cx);
                         }
@@ -338,7 +344,10 @@ impl Form {
             .editor
             .focus_handle(cx)
             .is_focused(window);
-        let secret = matches!(key, "password" | "sentinel-password" | "sql-key-password");
+        let secret = matches!(
+            key,
+            "password" | "sentinel-password" | "sql-key-password" | "attachment-keys"
+        );
         let editor = self.field_editor(value, secret, window, cx);
         let field = &mut self.fields[index];
         if focused {

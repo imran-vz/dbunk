@@ -442,30 +442,40 @@ impl Backend {
                             "Stored connection options are unsupported or unreadable".into(),
                         );
                     }
-                    let StoredConnection::SQLite(sqlite) = &connection else {
+                    let policy = crate::safety::gate::resolved_policy(&connection);
+                    let StoredConnection::SQLite(mut sqlite) = connection else {
                         return Err("Connection is not a SQLite database".into());
                     };
-                    let passphrase = if sqlite.options.sqlcipher {
+                    if sqlite.options.sqlcipher
+                        || sqlite
+                            .options
+                            .sqlite_attachments
+                            .iter()
+                            .any(crate::SqliteAttachment::needs_key)
+                    {
                         let _guard = crate::credentials::mutation_guard(&state.credentials).await;
                         let mode = crate::app::current_credential_mode(&state).await?;
-                        crate::credentials::read_all_cached(&state.credentials, mode)
-                            .await?
-                            .get(&id)
-                            .cloned()
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
+                        let secrets =
+                            crate::credentials::read_all_cached(&state.credentials, mode).await?;
+                        crate::credentials::sqlite_attachments::hydrate(
+                            &id,
+                            &mut sqlite.options.sqlite_attachments,
+                            &secrets,
+                        )?;
+                        if sqlite.options.sqlcipher {
+                            sqlite.password = secrets.get(&id).cloned().unwrap_or_default();
+                        }
+                    }
                     Ok((
                         SqliteSessionConfig {
                             connection_id: sqlite.id.clone(),
                             path: sqlite.database.clone(),
                             read_only: sqlite.read_only,
-                            policy: crate::safety::gate::resolved_policy(&connection),
+                            policy,
                             audit: Some(state.pool.clone()),
                         },
-                        sqlite.options.clone(),
-                        passphrase,
+                        sqlite.options,
+                        sqlite.password,
                     ))
                 }
                 .await)

@@ -427,7 +427,8 @@ impl Engine {
             | "cipher-iter"
             | "cipher-kdf"
             | "cipher-hmac"
-            | "attachments" => self == Self::Sqlite,
+            | "attachments"
+            | "attachment-keys" => self == Self::Sqlite,
             "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => {
                 self == Self::MySql
             }
@@ -770,7 +771,8 @@ pub(super) fn input(
             .transpose()?,
         sqlite_attachments: optional("attachments")
             .map(|v| {
-                serde_json::from_str(&v).map_err(|_| "Enter a JSON array of schema and path pairs")
+                serde_json::from_str(&v)
+                    .map_err(|_| "Enter attachments with schema, path and optional key mode")
             })
             .transpose()?
             .unwrap_or_default(),

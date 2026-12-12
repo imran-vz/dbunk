@@ -704,6 +704,7 @@ impl Form {
                 "cipher-kdf",
                 "cipher-hmac",
                 "attachments",
+                "attachment-keys",
             ],
             Engine::MySql => &[
                 "mysql-socket",
@@ -795,7 +796,7 @@ impl Form {
                 driver=driver.child(hint(if self.toggles.redis_cluster{"Use database 0 and comma-separated cluster seeds. The client connects to discovered primary nodes."}else{"For Sentinel, enter its service, hosts and port. The main login is for the primary."}).col_span_full());
             }
             if engine == Engine::Sqlite {
-                driver=driver.child(hint(r#"Attachments use [{"schema":"archive","path":"/data/archive.db"}]. Encrypted files share one key."#).col_span_full());
+                driver=driver.child(hint(r#"Use [{"schema":"archive","path":"/data/archive.db","key":"passphrase"}]. Keys use {"archive":"…"}. Choose main (default), plain, passphrase or raw."#).col_span_full());
             }
             content = content.child(ui::section("Driver options").child(driver));
         }

@@ -445,11 +445,41 @@ pub enum MySqlTlsMode {
     VerifyIdentity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKey {
+    #[default]
+    Main,
+    Plain,
+    Passphrase,
+    Raw,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqliteAttachment {
     pub schema: String,
     pub path: String,
+    #[serde(default)]
+    pub key: AttachmentKey,
+    #[serde(skip)]
+    pub(crate) secret: String,
+}
+
+impl std::fmt::Debug for SqliteAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteAttachment")
+            .field("schema", &self.schema)
+            .field("path", &self.path)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SqliteAttachment {
+    pub(crate) fn needs_key(&self) -> bool {
+        matches!(self.key, AttachmentKey::Passphrase | AttachmentKey::Raw)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

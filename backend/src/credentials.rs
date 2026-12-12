@@ -62,6 +62,7 @@ mod native;
 #[cfg(feature = "isolated-profile")]
 pub(crate) mod native_connections;
 mod sqlite;
+pub(crate) mod sqlite_attachments;
 
 const SETTING_ONBOARDING_COMPLETED: &str = "onboardingCompleted";
 const SETTING_CREDENTIAL_STORAGE_MODE: &str = "credentialStorageMode";
@@ -491,9 +492,12 @@ pub async fn delete(
     // (backend written, cache not yet updated) must still be
     // reversible by id — the managed-server rollback relies on it.
     let mut all = read_all(context, mode).await?;
-    let sentinel = all.remove(&sentinel_secret_id(connection_id));
-    let keystore = all.remove(&keystore_secret_id(connection_id));
-    if all.remove(connection_id).is_none() && sentinel.is_none() && keystore.is_none() {
+    let before = all.len();
+    sqlite_attachments::remove(connection_id, &mut all);
+    all.remove(&sentinel_secret_id(connection_id));
+    all.remove(&keystore_secret_id(connection_id));
+    all.remove(connection_id);
+    if all.len() == before {
         return Ok(());
     }
     write_all(context, mode, &all).await
@@ -628,12 +632,20 @@ pub async fn hydrate(
     mode: CredentialStorageMode,
     connection: &mut StoredConnection,
 ) -> Result<(), String> {
-    if matches!(connection, StoredConnection::SQLite(c) if !c.options.sqlcipher) {
+    if matches!(connection, StoredConnection::SQLite(c) if !c.options.sqlcipher && !c.options.sqlite_attachments.iter().any(crate::SqliteAttachment::needs_key))
+    {
         connection.set_password(String::new());
         return Ok(());
     }
     let all = read_all_cached(context, mode).await?;
     let id = connection.id().to_string();
+    if let StoredConnection::SQLite(c) = connection {
+        sqlite_attachments::hydrate(&id, &mut c.options.sqlite_attachments, &all)?;
+        if !c.options.sqlcipher {
+            c.password.clear();
+            return Ok(());
+        }
+    }
     connection.set_password(all.get(&id).cloned().unwrap_or_default());
     hydrate_keystore(connection, &all);
     hydrate_sentinel(connection, &all);

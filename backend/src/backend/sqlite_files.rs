@@ -3,7 +3,7 @@
 use super::development::connections::engine_connections::{
     check_sqlite_file, validate_sqlite_path,
 };
-use crate::{AdapterOptions, SqliteStoredConnection};
+use crate::{AdapterOptions, AttachmentKey, SqliteStoredConnection};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::Path;
@@ -68,8 +68,39 @@ pub(super) fn validate_raw_key(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn key_text(settings: &AdapterOptions, secret: &str) -> Result<String, String> {
-    if settings.cipher_raw_key {
+/// Values are entered separately from the JSON that is saved as metadata.
+/// A nonempty submission replaces the entire set so key changes are explicit.
+pub(super) fn set_attachment_keys(
+    settings: &mut AdapterOptions,
+    input: &str,
+) -> Result<(), String> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    if input.len() > 256 * 1024 {
+        return Err("Attachment key input exceeds 256 KiB".into());
+    }
+    let mut keys: std::collections::HashMap<String, String> = serde_json::from_str(input)
+        .map_err(|_| "Enter attachment keys as a JSON object indexed by schema")?;
+    for file in settings
+        .sqlite_attachments
+        .iter_mut()
+        .filter(|f| f.needs_key())
+    {
+        let value = keys
+            .remove(&file.schema)
+            .ok_or_else(|| format!("Enter the attachment key for schema '{}'", file.schema))?;
+        key_text(file.key == AttachmentKey::Raw, &value)?;
+        file.secret = value;
+    }
+    if !keys.is_empty() {
+        return Err("Only passphrase and raw attachments accept separate keys".into());
+    }
+    Ok(())
+}
+
+fn key_text(raw: bool, secret: &str) -> Result<String, String> {
+    if raw {
         validate_raw_key(secret)?;
         Ok(format!("x'{secret}'"))
     } else if secret.is_empty() || secret.contains('\0') || secret.len() > 4096 {
@@ -87,7 +118,7 @@ fn configured(
     validate(settings)?;
     let mut config = crate::dispatch::transport::sqlite_options(config, settings)?;
     if settings.sqlcipher {
-        let key = key_text(settings, secret)?;
+        let key = key_text(settings.cipher_raw_key, secret)?;
         // SQLx normally emits kdf_iter before cipher_compatibility. Apply the
         // preset immediately after the key so it cannot erase explicit overrides.
         let mut first = format!("'{}'", key.replace('\'', "''"));
@@ -136,7 +167,12 @@ pub(super) async fn open(
             format!("Could not open the SQLite database: {e}")
         }
     })?;
-    if settings.sqlcipher {
+    if settings.sqlcipher
+        || settings
+            .sqlite_attachments
+            .iter()
+            .any(crate::SqliteAttachment::needs_key)
+    {
         sqlx::query_scalar::<_, String>("PRAGMA cipher_version")
             .fetch_one(&mut conn)
             .await
@@ -152,9 +188,20 @@ pub(super) async fn open(
             .map_err(|_| "Invalid attachment path")?;
         uri.query_pairs_mut()
             .append_pair("mode", if read_only { "ro" } else { "rw" });
-        // No implicit create. A keyed main connection may attach a database
-        // using the same key. Plain sessions never receive a file secret.
-        let statement = if settings.sqlcipher {
+        // KEY '' explicitly opts a plaintext attachment out of inheritance
+        // from an encrypted main database. A wrong key never triggers a retry.
+        let key = match attachment.key {
+            AttachmentKey::Main if settings.sqlcipher => {
+                Some(key_text(settings.cipher_raw_key, secret)?)
+            }
+            AttachmentKey::Plain if settings.sqlcipher => Some(String::new()),
+            AttachmentKey::Main | AttachmentKey::Plain => None,
+            AttachmentKey::Raw | AttachmentKey::Passphrase => Some(key_text(
+                attachment.key == AttachmentKey::Raw,
+                &attachment.secret,
+            )?),
+        };
+        let statement = if key.is_some() {
             "ATTACH DATABASE ? AS ? KEY ?"
         } else {
             "ATTACH DATABASE ? AS ?"
@@ -162,8 +209,8 @@ pub(super) async fn open(
         let mut query = sqlx::query(statement)
             .bind(uri.as_str())
             .bind(&attachment.schema);
-        if settings.sqlcipher {
-            query = query.bind(key_text(settings, secret)?);
+        if let Some(key) = key {
+            query = query.bind(key);
         }
         query.execute(&mut conn).await.map_err(|_| {
             format!(
@@ -225,6 +272,17 @@ impl super::Backend {
         form: super::DevelopmentSqliteConnection,
         password: String,
     ) -> Result<(), String> {
+        self.create_sqlite_with_keys(form, password, String::new())
+            .await
+    }
+
+    pub async fn create_sqlite_with_keys(
+        &self,
+        mut form: super::DevelopmentSqliteConnection,
+        password: String,
+        keys: String,
+    ) -> Result<(), String> {
+        set_attachment_keys(&mut form.options, &keys)?;
         if self.development()?.kind() != super::NativeProfileKind::GeneralPostgres || form.read_only
         {
             return Err("Creating a database needs a writable local profile".into());
@@ -346,6 +404,7 @@ mod tests {
         settings.sqlite_attachments.push(crate::SqliteAttachment {
             schema: "archive".into(),
             path: extra.to_str().unwrap().into(),
+            ..Default::default()
         });
         let config = || SqliteConnectOptions::new().filename(&main);
         let mut conn = open(config(), &settings, "test passphrase", false)
@@ -370,6 +429,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn separate_raw_and_plain_files_open_with_an_encrypted_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.db");
+        let plain = dir.path().join("plain.db");
+        let raw = dir.path().join("private.db");
+        let mut settings = AdapterOptions {
+            sqlcipher: true,
+            ..Default::default()
+        };
+        create(&main, &settings, "main password").await.unwrap();
+        create(&plain, &AdapterOptions::default(), "")
+            .await
+            .unwrap();
+        let raw_key = "a1".repeat(32);
+        create(
+            &raw,
+            &AdapterOptions {
+                cipher_raw_key: true,
+                ..settings.clone()
+            },
+            &raw_key,
+        )
+        .await
+        .unwrap();
+        settings.sqlite_attachments = vec![
+            crate::SqliteAttachment {
+                schema: "private".into(),
+                path: raw.to_string_lossy().into_owned(),
+                key: AttachmentKey::Raw,
+                ..Default::default()
+            },
+            crate::SqliteAttachment {
+                schema: "public".into(),
+                path: plain.to_string_lossy().into_owned(),
+                key: AttachmentKey::Plain,
+                ..Default::default()
+            },
+        ];
+        let config = || SqliteConnectOptions::new().filename(&main);
+        assert!(set_attachment_keys(&mut settings, r#"{"private":"short"}"#).is_err());
+        let keys = |key: &str| serde_json::json!({"private":key}).to_string();
+        set_attachment_keys(&mut settings, &keys(&"11".repeat(32))).unwrap();
+        assert!(open(config(), &settings, "main password", false)
+            .await
+            .is_err());
+        set_attachment_keys(&mut settings, &keys(&raw_key)).unwrap();
+        let mut conn = open(config(), &settings, "main password", false)
+            .await
+            .unwrap();
+        for schema in ["private", "public"] {
+            sqlx::query(&format!("CREATE TABLE {schema}.entries(id INTEGER)"))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        conn.close().await.unwrap();
+        let mut conn = open(config(), &settings, "main password", true)
+            .await
+            .unwrap();
+        assert!(sqlx::query("INSERT INTO private.entries VALUES(1)")
+            .execute(&mut conn)
+            .await
+            .is_err());
+        sqlx::query("SELECT * FROM public.entries JOIN private.entries USING(id)")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn attachments_are_existing_files_with_read_only_enforced() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("a.db");
@@ -379,6 +508,7 @@ mod tests {
         options.sqlite_attachments.push(crate::SqliteAttachment {
             schema: "archive".into(),
             path: second.to_str().unwrap().into(),
+            ..Default::default()
         });
         let config = || SqliteConnectOptions::new().filename(&main).read_only(true);
         assert!(open(config(), &options, "", true).await.is_err());

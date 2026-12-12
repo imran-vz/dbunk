@@ -14,7 +14,7 @@ pub mod clickhouse;
 pub mod remote;
 pub mod server_tools;
 mod session_settings;
-pub use crate::types::{AdapterOptions, CipherHash, MySqlTlsMode, SqliteAttachment};
+pub use crate::types::{AdapterOptions, AttachmentKey, CipherHash, MySqlTlsMode, SqliteAttachment};
 pub mod completion;
 pub mod connection_diagnosis;
 pub mod connection_string;
@@ -117,9 +117,9 @@ pub use development::{
 };
 pub use development::{
     RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
-    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisScanPage, RedisSession,
-    RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS,
-    REDIS_SCAN_COUNT,
+    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisSampleReview,
+    RedisScanPage, RedisSession, RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS,
+    REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
 };
 pub use development::{WorkspaceObjectDdl, WORKSPACE_OBJECT_DDL_MAX_BYTES};
 pub use development::{
