@@ -1,6 +1,5 @@
-//! Scylla passes socket IPs to rustls and does not send DNS SNI. Resolve the
-//! contact points once, use the same addresses for the pool and verifier, and
-//! require an IP SAN for discovered peers unless the user pins a cluster name.
+//! Resolve contact points once and send the selected name as SNI. Discovered
+//! peers require an IP SAN unless the user pins a shared cluster name.
 use super::Endpoint;
 use crate::postgres::tls::{native, ResolvedTls};
 use crate::PgTlsMode;
@@ -9,7 +8,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
+use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use scylla::client::session::TlsContext;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -78,7 +78,7 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
 
 pub(super) async fn resolve(
     endpoint: &Endpoint,
-) -> Result<(Vec<SocketAddr>, Option<Arc<ClientConfig>>), String> {
+) -> Result<(Vec<SocketAddr>, Option<TlsContext>), String> {
     let points = contact_points(&endpoint.host, endpoint.port)?;
     let mut addresses = HashSet::new();
     let mut names = PeerNames {
@@ -100,7 +100,7 @@ pub(super) async fn resolve(
     // A failed DNS lookup must not prevent another seed from bootstrapping.
     for (name, resolved) in resolutions {
         for address in resolved {
-            if endpoint.tls && endpoint.verify && names.configured.is_none() {
+            if endpoint.tls && names.configured.is_none() {
                 names.register(address.ip(), &name)?;
             }
             addresses.insert(address);
@@ -121,11 +121,13 @@ pub(super) async fn resolve(
             client_cert_path: endpoint.client_cert.as_deref().map(Into::into),
             client_key_path: endpoint.client_key.as_deref().map(Into::into),
         };
-        Some(
-            tokio::task::spawn_blocking(move || client_config(tls, names))
-                .await
-                .map_err(|_| "Could not prepare Cassandra TLS")??,
-        )
+        let config = tokio::task::spawn_blocking(move || client_config(tls))
+            .await
+            .map_err(|_| "Could not prepare Cassandra TLS")??;
+        Some(TlsContext::Rustls023Routed(
+            config,
+            Arc::new(move |address, _| Ok((address, names.expected(address.ip())))),
+        ))
     } else {
         None
     };
@@ -150,69 +152,65 @@ impl PeerNames {
         Ok(())
     }
 
-    fn expected<'a>(&'a self, peer: &'a ServerName<'a>) -> &'a ServerName<'a> {
-        if let Some(name) = &self.configured {
-            return name;
-        }
-        if let ServerName::IpAddress(ip) = peer {
-            if let Some(name) = self.seeds.get(&IpAddr::from(*ip)) {
-                return name;
-            }
-        }
-        peer
+    fn expected(&self, ip: IpAddr) -> Name {
+        self.configured
+            .as_ref()
+            .or_else(|| self.seeds.get(&ip))
+            .cloned()
+            .unwrap_or_else(|| Name::from(ip))
     }
 }
 
-fn client_config(tls: ResolvedTls, names: PeerNames) -> Result<Arc<ClientConfig>, String> {
-    let (identity, roots) = native::material(&tls).map_err(|e| e.to_string())?;
+fn client_config(tls: ResolvedTls) -> Result<Arc<ClientConfig>, String> {
+    if tls.mode.verifies_chain() {
+        return native::client_config(&tls)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Cassandra TLS is unavailable".into());
+    }
     let provider = Arc::new(ring::default_provider());
-    let verifier = if tls.mode.verifies_chain() {
-        let roots = roots.ok_or("No Cassandra TLS trust store")?;
-        Some(
-            WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
-                .build()
-                .map_err(|_| "Invalid Cassandra TLS trust store")?,
-        )
-    } else {
-        None
-    };
-    let builder = ClientConfig::builder_with_provider(provider)
+    let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| "Cassandra TLS is unavailable")?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Verifier { names, verifier }));
-    let config = match identity {
-        Some((chain, key)) => builder
-            .with_client_auth_cert(chain, key)
-            .map_err(|_| "Invalid Cassandra client certificate or private key")?,
-        None => builder.with_no_client_auth(),
-    };
+        .with_custom_certificate_verifier(Arc::new(Verifier(None)))
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
-#[derive(Debug)]
-struct Verifier {
-    names: PeerNames,
-    verifier: Option<Arc<WebPkiServerVerifier>>,
+/// Astra uses the node UUID for SNI routing but authenticates the hostname
+/// from config.json. Only the bundle CA may authorize that hostname.
+pub(super) fn pin_proxy_name(
+    config: &mut ClientConfig,
+    roots: Arc<RootCertStore>,
+    name: Name,
+) -> Result<(), String> {
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(roots, config.crypto_provider().clone())
+            .build()
+            .map_err(|_| "Invalid Astra trust store")?;
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+        .dangerous()
+        .set_certificate_verifier(Arc::new(Verifier(Some((name, verifier)))));
+    Ok(())
 }
+
+#[derive(Debug)]
+struct Verifier(Option<(Name, Arc<WebPkiServerVerifier>)>);
 
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        peer: &ServerName<'_>,
+        _peer: &ServerName<'_>,
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        match &self.verifier {
-            Some(verifier) => verifier.verify_server_cert(
-                end_entity,
-                intermediates,
-                self.names.expected(peer),
-                ocsp,
-                now,
-            ),
+        match &self.0 {
+            Some((name, verifier)) => {
+                verifier.verify_server_cert(end_entity, intermediates, name, ocsp, now)
+            }
             // Explicit trust-server-certificate mode still requires TLS and
             // proof of key ownership in both handshake signature callbacks.
             None => Ok(ServerCertVerified::assertion()),
@@ -282,14 +280,14 @@ mod tests {
         let mut names = PeerNames::default();
         let seed = server_name("db.example").unwrap();
         let address = "192.0.2.1".parse::<IpAddr>().unwrap();
-        let peer = server_name("192.0.2.2").unwrap();
+        let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
         names.register(address, &seed).unwrap();
-        assert_eq!(names.expected(&Name::from(address)), &seed);
-        assert_eq!(names.expected(&peer), &peer);
+        assert_eq!(names.expected(address), seed);
+        assert_eq!(names.expected(peer), Name::from(peer));
         assert!(names
             .register(address, &server_name("wrong.example").unwrap())
             .is_err());
         names.configured = Some(seed.clone());
-        assert_eq!(names.expected(&peer), &seed);
+        assert_eq!(names.expected(peer), seed);
     }
 }

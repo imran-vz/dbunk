@@ -1,5 +1,6 @@
 //! A cluster-aware CQL session. The remote session owns timeouts and cancellation.
 //! Fetch one page at a time so stopping a query also stops page requests.
+mod bundle;
 mod paging;
 mod tls;
 mod topology;
@@ -71,8 +72,21 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
     configuration(endpoint).map(drop)
 }
 
+pub(super) fn read_bundle(path: &str) -> Result<Vec<u8>, String> {
+    bundle::validate_path(path)?;
+    crate::postgres::tls::native::read_regular(path.as_ref())
+        .map_err(|_| "Choose a readable Astra secure connect ZIP file of at most 1 MiB".into())
+}
+
 fn configuration(endpoint: &Endpoint) -> Result<topology::Routing, String> {
-    tls::contact_points(&endpoint.host, endpoint.port)?;
+    if endpoint.cassandra_bundle.is_some() {
+        bundle::validate(endpoint)?;
+    } else {
+        if endpoint.cassandra_bundle_sha256.is_some() {
+            return Err("Missing the pinned Astra secure connect bundle".into());
+        }
+        tls::contact_points(&endpoint.host, endpoint.port)?;
+    }
     tls::validate(endpoint)?;
     consistency(endpoint.consistency.as_deref())?;
     serial_consistency(endpoint.serial_consistency.as_deref())?;
@@ -94,7 +108,12 @@ fn configuration(endpoint: &Endpoint) -> Result<topology::Routing, String> {
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         let routing = configuration(endpoint)?;
-        let (addresses, config) = tls::resolve(endpoint).await?;
+        let builder = if let Some(path) = &endpoint.cassandra_bundle {
+            bundle::connect(endpoint, path, routing).await?
+        } else {
+            let (addresses, config) = tls::resolve(endpoint).await?;
+            routing.builder(endpoint, &addresses)?.tls_context(config)
+        };
         let profile = ExecutionProfile::builder()
             .consistency(consistency(endpoint.consistency.as_deref())?)
             .serial_consistency(Some(serial_consistency(
@@ -103,13 +122,11 @@ impl Client {
             .retry_policy(Arc::new(FallthroughRetryPolicy))
             .request_timeout(None)
             .build();
-        let mut builder = routing
-            .builder(endpoint, &addresses)?
+        let mut builder = builder
             .default_execution_profile_handle(profile.into_handle())
             .driver_config_reporting(false)
             .pool_size(PoolSize::PerHost(NonZeroUsize::MIN))
             .fetch_schema_metadata(false)
-            .tls_context(config)
             .compression(compression(endpoint.compression.as_deref())?);
         if !endpoint.user.is_empty() {
             builder = builder.user(&endpoint.user, &endpoint.password);
