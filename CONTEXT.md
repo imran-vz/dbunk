@@ -20,8 +20,9 @@ kept until the native equivalents are documented.
   come from the selected credential store when the connection opens.
   PostgreSQL keeps its legacy `ssl` mirror, with `tlsOptions` taking precedence.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
-  ClickHouse uses HTTPS, Redis, SQL Server and Cassandra have explicit TLS
-  and verification switches, and SQLite uses a local file. Certificate fields
+  ClickHouse supports HTTP and native TCP, both with optional verified TLS.
+  Redis, SQL Server and Cassandra have explicit TLS and verification switches.
+  SQLite supports private in-memory sessions and local files with optional SQLCipher encryption. Certificate fields
   contain file paths. See [native coverage](docs/adapter-coverage.html).
 - **Managed Server** — a local database server that dbunk itself
   provisioned and whose lifecycle dbunk owns (create, start, stop,
@@ -53,13 +54,15 @@ kept until the native equivalents are documented.
   database credential on a Connection.
 - **Driver Options** are non-secret per-connection settings in the
   `driver_options` column. PostgreSQL uses `PgDriverOptions`, including
-  timeouts, application name, time zone, search path and default role.
+  alternate hosts, channel binding, timeouts, application name, time zone,
+  search path and default role.
   Other engines use the validated subset of `AdapterOptions`. The backend
   rejects unsupported combinations before connecting. A PostgreSQL
   `defaultRole` is the target of SET ROLE, distinct from the app's role label.
 - **SSH Tunnel** forwards one database endpoint through a Bastion Server.
-  SQL Server needs a fixed port over SSH. Cassandra and Redis Sentinel need
-  direct access to discovered nodes. SQLite has no network endpoint.
+  SQL Server needs a fixed port over SSH. Redis Cluster and Sentinel require
+  direct access to discovered nodes. Cassandra accepts explicit peer mappings
+  for translated addresses. SQLite has no network endpoint.
 - **Active Connection** — the one currently selected in the sidebar; drives
   the schema explorer (relational engines) or keyspace browser (Redis), the
   overview / server tab, and any newly opened tab.
@@ -99,6 +102,8 @@ kept until the native equivalents are documented.
   the source text and session generation. Any intervening user query
   invalidates that review. An interrupted stream retires the session.
   Stopping a request cannot guarantee that the server rolled a write back.
+  A grid edit targets one cell of a base table. It checks key metadata and
+  compares the original value at write time. The server must confirm success.
 
 ## Schema model (relational class only)
 

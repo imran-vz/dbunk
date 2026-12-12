@@ -21,3 +21,16 @@ Use the owned fixtures and native verification commands in `justfile` for change
 
 Record the commands run and their results in the pull request. State any skipped
 checks, unavailable fixtures, or untested platforms explicitly.
+
+## Disposable adapter checks
+
+These checks create new databases. Use them only with explicit permission to run local fixtures. They require local Docker, Python 3.10 or newer and OpenSSL. The driver probe creates a temporary profile for each case. It never opens the app or accepts a saved database URL.
+
+```bash
+cargo build --manifest-path backend/Cargo.toml --features isolated-profile --example adapter_probe
+python3 tools/native/adapter_fixtures.py
+```
+
+Pass fixture names to narrow the run, for example `postgres-tls redis-tls clickhouse-tls`. SQL Server Developer is opt-in. After accepting [Microsoft’s license terms](https://go.microsoft.com/fwlink/?linkid=857698), include `--accept-sql-server-eula` to enable it. Its Linux image uses amd64 and needs emulation on Apple Silicon.
+
+Each fixture publishes random ports on IPv4 loopback and uses new container storage. The runner removes its containers and anonymous volumes on exit. Downloaded images stay in Docker's cache. After a forced termination, inspect `docker ps -a --filter label=dbunk.adapter-test` and confirm ownership before removing anything. The Redis Cluster fixtures check one and three primaries. The latter checks key placement on separate servers. Synthetic protocol tests cover redirects. The SQLite and SQLCipher tests use temporary files in the backend test suite.
