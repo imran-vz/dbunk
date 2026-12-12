@@ -321,6 +321,13 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
             let version: u32 = if strict_ack { 0x08000000 } else { 0x74000004 };
             ack.extend(version.to_be_bytes());
             ack.extend([0, 16, 0, 0, 1]);
+            // ENVCHANGE carries the negotiated size first, then the old
+            // size. Neither is the value requested in LOGIN7.
+            ack.extend([0xe3, 19, 0, 4]);
+            for bytes in ["8170", "4096"] {
+                ack.push(4);
+                ack.extend(bytes.encode_utf16().flat_map(u16::to_le_bytes));
+            }
             let mut done = [0; 13];
             done[0] = 0xfd;
             ack.extend(done);
@@ -335,6 +342,12 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
                 .collect();
             assert_eq!(&login[host_offset..host_offset + host_units * 2], expected);
             if strict_ack {
+                let mut header = [0; 8];
+                tls.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..2], &[0x01, 0]); // SQL batch, more follows.
+                assert_eq!(u16::from_be_bytes([header[2], header[3]]), 8170);
+                let mut payload = vec![0; 8170 - 8];
+                tls.read_exact(&mut payload).await.unwrap();
                 let mut reply = vec![
                     0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, b'n', 0, 0xd1, 42, 0, 0, 0,
                 ];
@@ -349,7 +362,8 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
                 return;
             }
             let mut client = result.unwrap();
-            let result = client.simple_query("SELECT 42 AS n").await.unwrap();
+            let sql = format!("SELECT 42 AS n --{}", "x".repeat(4500));
+            let result = client.simple_query(sql).await.unwrap();
             let row = result.into_row().await.unwrap().unwrap();
             assert_eq!(row.get::<i32, _>(0), Some(42));
         };

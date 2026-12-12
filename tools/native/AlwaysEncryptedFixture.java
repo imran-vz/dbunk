@@ -48,9 +48,12 @@ public final class AlwaysEncryptedFixture {
     }
 
     private static void provision(String helperPath) throws Exception {
-        String[] profile = new String[15];
+        String[] profile = new String[18];
         var source = new DataInputStream(System.in);
         for (int i = 0; i < profile.length; i++) profile[i] = read(source);
+        // The fixture supplies one complete login and closes stdin. Catch
+        // drift before a helper waits for fields we forgot to forward.
+        if (source.read() != -1) throw new IOException("Unexpected login fields");
         if (!(profile[0].equals("127.0.0.1") || profile[0].equals("localhost"))
                 || !profile[9].matches("[a-zA-Z0-9._-]{1,128}")) throw new IOException();
         var provider = new SQLServerColumnEncryptionJavaKeyStoreProvider(

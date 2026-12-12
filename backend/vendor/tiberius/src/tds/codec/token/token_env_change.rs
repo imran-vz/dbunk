@@ -87,7 +87,7 @@ impl fmt::Display for TokenEnvChange {
             Self::Database(ref old, ref new) => {
                 write!(f, "Database change from '{}' to '{}'", old, new)
             }
-            Self::PacketSize(old, new) => {
+            Self::PacketSize(new, old) => {
                 write!(f, "Packet size change from '{}' to '{}'", old, new)
             }
             Self::SqlCollation { old, new } => match (old, new) {
@@ -170,7 +170,13 @@ impl TokenEnvChange {
 
                 let old_value = String::from_utf16(&bytes[..])?;
 
-                TokenEnvChange::PacketSize(new_value.parse()?, old_value.parse()?)
+                // Senders subtract the header size when splitting the next
+                // batch. Reject unusable sizes before updating the context.
+                let size = new_value.parse::<u32>()?;
+                if !(512..=32_767).contains(&size) {
+                    return Err(Error::Protocol("Invalid negotiated packet size".into()));
+                }
+                TokenEnvChange::PacketSize(size, old_value.parse()?)
             }
             EnvChangeTy::SqlCollation => {
                 let len = buf.read_u8()? as usize;
