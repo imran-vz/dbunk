@@ -17,6 +17,9 @@ use crate::redis::topology::{
 };
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
+#[path = "redis_session_json.rs"]
+mod json;
+pub use json::{RedisJsonDocument, RedisJsonReview};
 #[path = "redis_session_scatter.rs"]
 mod scatter;
 #[path = "redis_session_sentinel.rs"]
@@ -154,6 +157,7 @@ pub enum RedisKeyValue {
     Set(Vec<RedisValue>),
     SortedSet(Vec<(RedisValue, f64)>),
     Stream(Vec<(String, Vec<(RedisValue, RedisValue)>)>),
+    Json(RedisJsonDocument),
     Unsupported(String),
 }
 
@@ -698,6 +702,8 @@ impl Connections {
             inspect_on(
                 &mut attempt.wire(&mut lane.connection),
                 &self.connection_id,
+                self.epoch,
+                db,
                 key.into(),
             ),
         )
@@ -1087,6 +1093,8 @@ pub(crate) fn quote_arg(bytes: &[u8]) -> String {
 async fn inspect_on(
     connection: &mut (impl redis::aio::ConnectionLike + Send),
     connection_id: &str,
+    epoch: uuid::Uuid,
+    db: u8,
     key: String,
 ) -> Result<RedisKeyInspection, String> {
     let id = || connection_id.to_owned();
@@ -1211,6 +1219,7 @@ async fn inspect_on(
                     .collect(),
             )
         }
+        other if json::is_json(other) => json::read(connection, epoch, db, key).await?,
         other => RedisKeyValue::Unsupported(format!(
             "The {other} type has no viewer yet; use the console"
         )),

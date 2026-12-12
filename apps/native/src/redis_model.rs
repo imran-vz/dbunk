@@ -22,7 +22,7 @@ pub const HISTORY: usize = 100;
 pub const INSPECTORS: usize = 8;
 
 /// Display order of the type groups; anything else (module types) is "other".
-pub const KINDS: [&str; 6] = ["string", "hash", "list", "set", "zset", "stream"];
+pub const KINDS: [&str; 7] = ["string", "hash", "list", "set", "zset", "stream", "json"];
 
 /// Splits console input like `redis-cli`: whitespace separates arguments;
 /// double quotes take `\n \r \t \a \b \" \\ \xHH` escapes; single quotes are
@@ -255,11 +255,77 @@ impl DbNode {
 }
 
 fn group_of(kind: &str) -> String {
-    if KINDS.contains(&kind) {
+    if ["ReJSON-RL", "ReJSON", "json"]
+        .iter()
+        .any(|name| kind.eq_ignore_ascii_case(name))
+    {
+        "json".into()
+    } else if KINDS.contains(&kind) {
         kind.to_owned()
     } else {
         "other".to_owned()
     }
+}
+
+/// Format the read-only inspector without parsing numbers as floating
+/// point or changing object order. Editing always starts from the raw text.
+pub fn json_display(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut chars = raw.chars().peekable();
+    let newline = |output: &mut String, depth: usize| {
+        output.push('\n');
+        for _ in 0..depth.min(16) {
+            output.push_str("  ");
+        }
+    };
+    while let Some(c) = chars.next() {
+        if output.len() >= 512 * 1024 {
+            return raw.to_string();
+        }
+        if quoted {
+            output.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                quoted = true;
+                output.push(c);
+            }
+            '{' | '[' => {
+                output.push(c);
+                let close = if c == '{' { '}' } else { ']' };
+                if chars.next_if_eq(&close).is_some() {
+                    output.push(close);
+                } else {
+                    depth += 1;
+                    newline(&mut output, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut output, depth);
+                output.push(c);
+            }
+            ',' => {
+                output.push(c);
+                newline(&mut output, depth);
+            }
+            ':' => output.push_str(": "),
+            c if c.is_ascii_whitespace() => {}
+            _ => output.push(c),
+        }
+    }
+    output
 }
 
 pub struct Group<'a> {
@@ -632,7 +698,7 @@ pub fn cell(value: &RedisValue) -> String {
 /// Inspector rows: (label, value) pairs for the value table.
 pub fn inspector_rows(inspection: &RedisKeyInspection) -> Vec<(String, String)> {
     match &inspection.value {
-        RedisKeyValue::Missing => Vec::new(),
+        RedisKeyValue::Missing | RedisKeyValue::Json(_) => Vec::new(),
         RedisKeyValue::String { value, .. } => vec![("value".into(), cell(value))],
         RedisKeyValue::Hash(entries) => entries
             .iter()
@@ -681,6 +747,18 @@ pub fn ttl_label(ttl: i64) -> String {
 mod tests {
     use super::*;
     use dbunk_lib::backend::RedisKey;
+
+    #[test]
+    fn json_display_preserves_number_spelling_property_order_and_string_escapes() {
+        let display =
+            json_display(r#"{"z":"x, [\"y\"]","amount":9007199254740993.0100,"empty":[]}"#);
+        assert!(display.starts_with("{\n  \"z\": "));
+        assert!(display.contains(r#""x, [\"y\"]""#));
+        assert!(display.contains("9007199254740993.0100"));
+        assert!(display.ends_with("\"empty\": []\n}"));
+        assert_eq!(json_display("null"), "null");
+        assert_eq!(group_of("unrecognized-module"), "other");
+    }
 
     fn page(keys: &[(&str, &str)], next: Option<&str>) -> RedisScanPage {
         RedisScanPage {
@@ -812,7 +890,7 @@ mod tests {
         assert_eq!(db.sampled(), 3);
         let groups = db.groups();
         let kinds: Vec<&str> = groups.iter().map(|group| group.kind.as_str()).collect();
-        assert_eq!(kinds, ["string", "hash", "other"]);
+        assert_eq!(kinds, ["string", "hash", "json"]);
         // 1 of 3 sampled keys, scaled to 100.
         assert_eq!(groups[0].count, Count::Estimate(33));
         assert_eq!(groups[0].count.label(), "~33");

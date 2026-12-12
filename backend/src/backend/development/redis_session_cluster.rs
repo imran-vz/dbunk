@@ -202,7 +202,7 @@ impl Connections {
 
 /// Dropping the caller after dispatch must not leave the next command on
 /// a socket with an unknown MULTI, WATCH, SELECT or write outcome.
-struct InFlight<'a>(Option<&'a Connections>);
+pub(super) struct InFlight<'a>(pub(super) Option<&'a Connections>);
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if let Some(session) = self.0 {

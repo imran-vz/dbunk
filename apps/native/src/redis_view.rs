@@ -7,6 +7,8 @@
 //! Contracts: one tree page per database and one console command at a time;
 //! jobs are aborted and their late results dropped (by generation) on
 //! disconnect, loss or close; a lost session is reported, never reopened.
+#[path = "redis_json_edit.rs"]
+mod json_edit;
 use crate::{
     accessible_editor::AccessibleEditor,
     controller::Host,
@@ -39,6 +41,8 @@ struct KeyTab {
     db: u8,
     key: String,
     state: KeyState,
+    generation: u64,
+    edit: Option<json_edit::Draft>,
 }
 
 enum KeyState {
@@ -278,6 +282,9 @@ impl RedisWorkspace {
         self.keyspace = Keyspace::default();
         self.console.running = false;
         self.console.pending = None;
+        for tab in &mut self.keys {
+            tab.edit = None;
+        }
         session
     }
 
@@ -636,7 +643,14 @@ impl RedisWorkspace {
         }
         if self.keys.len() == redis_model::INSPECTORS {
             // Replace the oldest inspector rather than grow without bound.
-            let oldest = self.keys.remove(0);
+            let Some(index) = self.keys.iter().position(|tab| tab.edit.is_none()) else {
+                self.note(
+                    Tone::Note,
+                    "Finish a JSON edit before opening another key".into(),
+                );
+                return;
+            };
+            let oldest = self.keys.remove(index);
             if self.active == Some(oldest.id) {
                 self.active = None;
             }
@@ -648,6 +662,8 @@ impl RedisWorkspace {
             db,
             key,
             state: KeyState::Loading,
+            generation: self.generation,
+            edit: None,
         });
         self.select_tab(Some(id), window, cx);
         self.load_key(id, cx);
@@ -657,6 +673,10 @@ impl RedisWorkspace {
         let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
+        if tab.edit.is_some() {
+            return;
+        }
+        tab.generation = self.generation;
         tab.state = KeyState::Loading;
         let (db, key) = (tab.db, tab.key.clone());
         let started = self.spawn(
@@ -1137,7 +1157,11 @@ impl RedisWorkspace {
             return div().into_any_element();
         };
         let connected = self.session.is_some();
-        let title = format!("{} · db{}", tab.key, tab.db);
+        let title = format!(
+            "{} · db{}",
+            redis_model::display_key(tab.key.as_bytes()),
+            tab.db
+        );
         let mut toolbar = ui::toolbar()
             .child(
                 div()
@@ -1173,94 +1197,113 @@ impl RedisWorkspace {
                             format!("{length} items")
                         })
                     });
-                let rows: Rc<Vec<(String, String)>> =
-                    Rc::new(redis_model::inspector_rows(inspection));
-                let count = rows.len();
-                let note = match &inspection.value {
-                    RedisKeyValue::Missing => Some("The key no longer exists".to_owned()),
-                    _ if inspection.truncated => Some(format!(
-                        "Showing the first {} {}; use the console for the rest",
-                        count,
-                        if inspection.kind == "string" {
-                            "bytes"
-                        } else {
-                            "items"
-                        }
-                    )),
-                    _ => None,
-                };
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .when_some(note, |body, note| {
-                        body.child(
-                            div()
-                                .flex_none()
-                                .px(px(style::INSET_BAR))
-                                .py(px(style::S2))
-                                .text_size(px(style::FONT_SMALL))
-                                .text_color(style::dim())
-                                .child(note),
-                        )
-                    })
-                    .child(
-                        uniform_list(
-                            ("redis-key-rows", id),
+                if let RedisKeyValue::Json(document) = &inspection.value {
+                    toolbar = toolbar.child(format!("{} bytes", document.text().len()));
+                    if connected
+                        && tab.generation == self.generation
+                        && tab.edit.is_none()
+                        && document.text().len() <= document.edit_limit()
+                        && self.policy.is_some_and(|policy| !policy.read_only)
+                    {
+                        toolbar = toolbar.child(
+                            ui::tool_button("redis-edit-json", "Edit JSON", None, true, false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit_json(id, window, cx)
+                                })),
+                        );
+                    }
+                    self.json_body(tab, document, cx)
+                } else {
+                    let rows: Rc<Vec<(String, String)>> =
+                        Rc::new(redis_model::inspector_rows(inspection));
+                    let count = rows.len();
+                    let note = match &inspection.value {
+                        RedisKeyValue::Missing => Some("The key no longer exists".to_owned()),
+                        _ if inspection.truncated => Some(format!(
+                            "Showing the first {} {}; use the console for the rest",
                             count,
-                            cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
-                                range
-                                    .map(|index| {
-                                        let (label, value) = rows[index].clone();
-                                        div()
-                                            .id(("redis-key-row", index))
-                                            .role(Role::Row)
-                                            .aria_label(format!("{label} {value}"))
-                                            .h(px(style::GRID_ROW))
-                                            .px(px(style::INSET_BAR))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(style::S5))
-                                            .border_b_1()
-                                            .border_color(style::line_soft())
-                                            .font_family(style::MONO)
-                                            .text_size(px(style::FONT_DATA))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .w(px(KEY_LABEL_WIDTH))
-                                                    .flex_none()
-                                                    .overflow_hidden()
-                                                    .text_color(style::dim())
-                                                    .child(label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_color(style::text())
-                                                    .child(value),
-                                            )
-                                    })
-                                    .collect()
-                            }),
+                            if inspection.kind == "string" {
+                                "bytes"
+                            } else {
+                                "items"
+                            }
+                        )),
+                        _ => None,
+                    };
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .when_some(note, |body, note| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(style::INSET_BAR))
+                                    .py(px(style::S2))
+                                    .text_size(px(style::FONT_SMALL))
+                                    .text_color(style::dim())
+                                    .child(note),
+                            )
+                        })
+                        .child(
+                            uniform_list(
+                                ("redis-key-rows", id),
+                                count,
+                                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                                    range
+                                        .map(|index| {
+                                            let (label, value) = rows[index].clone();
+                                            div()
+                                                .id(("redis-key-row", index))
+                                                .role(Role::Row)
+                                                .aria_label(format!("{label} {value}"))
+                                                .h(px(style::GRID_ROW))
+                                                .px(px(style::INSET_BAR))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(style::S5))
+                                                .border_b_1()
+                                                .border_color(style::line_soft())
+                                                .font_family(style::MONO)
+                                                .text_size(px(style::FONT_DATA))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .w(px(KEY_LABEL_WIDTH))
+                                                        .flex_none()
+                                                        .overflow_hidden()
+                                                        .text_color(style::dim())
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .text_color(style::text())
+                                                        .child(value),
+                                                )
+                                        })
+                                        .collect()
+                                }),
+                            )
+                            .flex_1(),
                         )
-                        .flex_1(),
-                    )
-                    .into_any_element()
+                        .into_any_element()
+                }
             }
         };
+        let refresh = connected && !matches!(tab.state, KeyState::Loading) && tab.edit.is_none();
         let toolbar = toolbar.child(
             ui::icon_button(
                 ("redis-key-refresh", id),
                 "Refresh",
                 "icons/rotate_cw.svg",
-                connected && !matches!(tab.state, KeyState::Loading),
+                refresh,
             )
-            .when(connected, |button| {
+            .when(refresh, |button| {
                 button.on_click(cx.listener(move |this, _, _, cx| this.load_key(id, cx)))
             }),
         );
