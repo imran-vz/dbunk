@@ -33,15 +33,17 @@ fn pin(bytes: &[u8]) -> String {
 fn changed_archives_and_unsafe_metadata_locations_fail_without_echoing_data() {
     let valid = fixture(br#"{"host":"db.example","port":"30443"}"#, "db-example.pem");
     let digest = pin(&valid);
-    let bundle = Bundle::open(&valid, &digest).unwrap();
+    let bundle = Bundle::open(&valid, &digest, rustls::DEFAULT_VERSIONS).unwrap();
     assert_eq!(
         bundle.metadata_url.as_str(),
         "https://db.example:30443/metadata"
     );
-    assert!(Bundle::open(b"not the original", &digest)
-        .err()
-        .unwrap()
-        .contains("changed"));
+    assert!(
+        Bundle::open(b"not the original", &digest, rustls::DEFAULT_VERSIONS)
+            .err()
+            .unwrap()
+            .contains("changed")
+    );
     for invalid in [
         fixture(
             br#"{"host":"db.example@SECRET","port":443}"#,
@@ -50,7 +52,9 @@ fn changed_archives_and_unsafe_metadata_locations_fail_without_echoing_data() {
         fixture(br#"{"host":"db.example","port":0}"#, "db-example.pem"),
         fixture(&vec![b'a'; MAX_JSON + 1], "db-example.pem"),
     ] {
-        let error = Bundle::open(&invalid, &pin(&invalid)).err().unwrap();
+        let error = Bundle::open(&invalid, &pin(&invalid), rustls::DEFAULT_VERSIONS)
+            .err()
+            .unwrap();
         assert!(!error.contains("SECRET"));
     }
 }
@@ -86,7 +90,8 @@ async fn handshake(host: &str, root: &str) -> Option<String> {
         format!(r#"{{"host":"{host}","port":30443}}"#).as_bytes(),
         root,
     );
-    let bundle = Bundle::open(&bytes, &pin(&bytes)).unwrap();
+    let versions = tls_versions(None, Some(crate::TlsVersion::V12)).unwrap();
+    let bundle = Bundle::open(&bytes, &pin(&bytes), versions).unwrap();
     let target = "192.0.2.9:9042".parse().unwrap();
     let proxy = Proxy::new(vec![target], &[NODE.into()]).unwrap();
     let TlsContext::Rustls023Routed(config, route) = bundle.cql(proxy).unwrap() else {
@@ -115,7 +120,10 @@ async fn handshake(host: &str, root: &str) -> Option<String> {
     let (client, server) = tokio::io::duplex(65536);
     let (connected, accepted) =
         tokio::join!(connector.connect(name, client), acceptor.accept(server));
-    connected.ok()?;
+    assert_eq!(
+        connected.ok()?.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_2)
+    );
     accepted.ok()?.get_ref().1.server_name().map(str::to_owned)
 }
 

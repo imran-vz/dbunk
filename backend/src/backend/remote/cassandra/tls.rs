@@ -1,6 +1,7 @@
 //! Resolve contact points once and send the selected name as SNI. Discovered
 //! peers can pin a translated address to a DNS identity or share a cluster name.
 use super::{topology::Routing, Endpoint};
+use crate::dispatch::transport::tls_versions;
 use crate::postgres::tls::{native, ResolvedTls};
 use crate::PgTlsMode;
 use futures_util::future::join_all;
@@ -123,7 +124,8 @@ pub(super) async fn resolve(
             client_cert_path: endpoint.client_cert.as_deref().map(Into::into),
             client_key_path: endpoint.client_key.as_deref().map(Into::into),
         };
-        let config = tokio::task::spawn_blocking(move || client_config(tls))
+        let versions = tls_versions(endpoint.tls_min_version, endpoint.tls_max_version)?;
+        let config = tokio::task::spawn_blocking(move || client_config(tls, versions))
             .await
             .map_err(|_| "Could not prepare Cassandra TLS")??;
         Some(TlsContext::Rustls023Routed(
@@ -206,15 +208,18 @@ impl PeerNames {
     }
 }
 
-fn client_config(tls: ResolvedTls) -> Result<Arc<ClientConfig>, String> {
+fn client_config(
+    tls: ResolvedTls,
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+) -> Result<Arc<ClientConfig>, String> {
     if tls.mode.verifies_chain() {
-        return native::client_config(&tls)
+        return native::client_config_with_versions(&tls, versions)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Cassandra TLS is unavailable".into());
     }
     let provider = Arc::new(ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|_| "Cassandra TLS is unavailable")?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier(None)))
@@ -340,6 +345,7 @@ mod tests {
         let stored=connection("10.0.0.1=127.0.0.1:19042@db.example,10.0.0.2=127.0.0.1:29042@wrong.example,10.0.0.3=127.0.0.1:39042");
         let mut endpoint = Endpoint::from_connection(&stored).unwrap();
         endpoint.server_name = Some("cluster.example".into());
+        endpoint.tls_min_version = Some(crate::TlsVersion::V13);
         let routing = Routing::from_endpoint(&endpoint).unwrap();
         let (seeds, context) = resolve(&endpoint, &routing).await.unwrap();
         let Some(TlsContext::Rustls023Routed(config, route)) = context else {
@@ -357,17 +363,18 @@ mod tests {
         );
         assert!(route("127.0.0.1:49042".parse().unwrap(), id).is_err());
 
-        let server =
+        let server = |versions: &[&'static rustls::SupportedProtocolVersion]| {
             rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap()],
                     PrivateKeyDer::from_pem_file(testdata("client-key.pem")).unwrap(),
                 )
-                .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(server));
+                .unwrap()
+        };
+        let acceptor = TlsAcceptor::from(Arc::new(server(rustls::DEFAULT_VERSIONS)));
         let connector = TlsConnector::from(config);
         for addr in [seed, "127.0.0.1:29042".parse().unwrap()] {
             let (target, name) = route(addr, id).unwrap();
@@ -385,6 +392,12 @@ mod tests {
                 assert!(connected.is_err());
             }
         }
+        let old_peer = TlsAcceptor::from(Arc::new(server(&[&rustls::version::TLS12])));
+        let (_, name) = route(seed, id).unwrap();
+        let (client, peer) = tokio::io::duplex(65536);
+        let (connected, accepted) =
+            tokio::join!(connector.connect(name, client), old_peer.accept(peer));
+        assert!(connected.is_err() && accepted.is_err());
     }
 
     #[test]

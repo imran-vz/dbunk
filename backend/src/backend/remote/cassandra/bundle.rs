@@ -2,6 +2,7 @@
 //! use mTLS. The former receives no database credentials. Each CQL handshake
 //! sends its node UUID as SNI while verifying the hostname from config.json.
 use super::{read_bundle, tls, topology::Routing, Endpoint};
+use crate::dispatch::transport::tls_versions;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use scylla::client::session::TlsContext;
@@ -89,9 +90,13 @@ pub(super) async fn connect(
         .cassandra_bundle_sha256
         .clone()
         .ok_or("Missing Astra bundle identity")?;
-    let bundle = tokio::task::spawn_blocking(move || Bundle::open(&read_bundle(&path)?, &pin))
-        .await
-        .map_err(|_| "Could not open the Astra secure connect bundle")??;
+    // Discovery clones this config. CQL changes the identity verifier for
+    // node SNI and keeps the same protocol policy.
+    let versions = tls_versions(endpoint.tls_min_version, endpoint.tls_max_version)?;
+    let bundle =
+        tokio::task::spawn_blocking(move || Bundle::open(&read_bundle(&path)?, &pin, versions))
+            .await
+            .map_err(|_| "Could not open the Astra secure connect bundle")??;
     let info = bundle.discover().await?;
     let (proxy, port) = info.proxy()?;
     let addresses = tokio::net::lookup_host((proxy, port))
@@ -133,7 +138,11 @@ struct Bundle {
 }
 
 impl Bundle {
-    fn open(bytes: &[u8], pin: &str) -> Result<Self, String> {
+    fn open(
+        bytes: &[u8],
+        pin: &str,
+        versions: &'static [&'static rustls::SupportedProtocolVersion],
+    ) -> Result<Self, String> {
         // Never reopen the file after checking its digest, including for
         // certificates. ZIP members are decoded in memory and never extracted.
         if format!("{:x}", Sha256::digest(bytes)) != pin {
@@ -176,7 +185,7 @@ impl Bundle {
         }
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
+                .with_protocol_versions(versions)
                 .map_err(|_| INVALID_CERT)?
                 .with_root_certificates(roots.clone())
                 .with_client_auth_cert(chain, key)
