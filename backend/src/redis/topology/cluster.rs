@@ -160,6 +160,9 @@ impl Routes {
 }
 
 pub(super) fn seeds(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
+    if super::socket_path(stored)?.is_some() {
+        return Err("Redis Cluster requires TCP endpoints".into());
+    }
     if stored.options.redis_sentinel.is_some()
         || stored.options.redis_sentinel_user.is_some()
         || !stored.sentinel_password.is_empty()

@@ -3,7 +3,7 @@
 //! before operations. Only a verified replacement may supersede both lanes.
 pub(crate) mod cluster;
 
-use super::client::{Driver, VerifiedTls};
+use super::client::{Connector, Driver};
 use super::connection;
 use crate::RedisStoredConnection;
 use redis::{aio::MultiplexedConnection, Value};
@@ -60,7 +60,66 @@ impl Endpoint {
     }
 }
 
+/// An absolute filename chooses local transport. This check is pure so
+/// saving a connection does not require Redis to already be running.
+pub(super) fn socket_path(
+    stored: &RedisStoredConnection,
+) -> Result<Option<&std::path::Path>, String> {
+    let host = stored.host.as_str();
+    if !host.contains('/') {
+        return Ok(None);
+    }
+    if !cfg!(unix) {
+        return Err("This platform does not support Redis Unix sockets".into());
+    }
+    // Reserve the NUL terminator in sockaddr_un.sun_path.
+    let capacity = if cfg!(any(target_os = "linux", target_os = "android")) {
+        108
+    } else {
+        104
+    };
+    if !host.starts_with('/')
+        || host.trim() != host
+        || host.chars().any(char::is_control)
+        || host
+            .split('/')
+            .skip(1)
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(
+            "Enter an absolute Redis socket filename without relative path components".into(),
+        );
+    }
+    if host.len() >= capacity {
+        return Err(format!(
+            "Redis socket paths must fit {} UTF-8 bytes",
+            capacity - 1
+        ));
+    }
+    let options = &stored.options;
+    if stored.use_tls
+        || options.server_name.is_some()
+        || crate::dispatch::transport::has_material(options)
+    {
+        return Err("Disable TLS and remove TLS settings for a Redis Unix socket".into());
+    }
+    if stored.ssh_tunnel.enabled || options.tunnel_server_name.is_some() {
+        return Err("Redis Unix sockets require a local connection without SSH".into());
+    }
+    if options.redis_cluster
+        || options.redis_sentinel.is_some()
+        || options.redis_sentinel_user.is_some()
+        || !stored.sentinel_password.is_empty()
+    {
+        return Err("Redis Unix sockets support standalone connections only. Remove Cluster and Sentinel settings".into());
+    }
+    Ok(Some(std::path::Path::new(host)))
+}
+
 fn sentinels(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
+    if socket_path(stored)?.is_some() {
+        return Ok(Vec::new());
+    }
     let Some(service) = &stored.options.redis_sentinel else {
         if stored.options.redis_sentinel_user.is_some() || !stored.sentinel_password.is_empty() {
             return Err("Sentinel credentials require a Redis Sentinel service".into());
@@ -137,8 +196,8 @@ async fn discover(
         if !probe.user.is_empty() && probe.password.is_empty() {
             return Err("Provide the password for the Redis Sentinel user".into());
         }
-        let tls = VerifiedTls::prepare(&probe).await?;
-        connection::open_oneshot(&probe, tls.as_ref()).await?
+        let prepared = Connector::prepare(&probe).await?;
+        connection::open_oneshot(&probe, prepared.as_ref()).await?
     };
     let target: Option<(String, String)> = redis::cmd("SENTINEL")
         .arg("get-master-addr-by-name")
@@ -207,10 +266,10 @@ async fn connect<const N: usize>(
     stored: &RedisStoredConnection,
     check_role: bool,
 ) -> Result<[Socket; N], String> {
-    let tls = VerifiedTls::prepare(stored).await?;
+    let prepared = Connector::prepare(stored).await?;
     let mut sockets = Vec::with_capacity(N);
     for _ in 0..N {
-        let mut socket = connection::open_oneshot(stored, tls.as_ref()).await?;
+        let mut socket = connection::open_oneshot(stored, prepared.as_ref()).await?;
         if check_role {
             let role: Value = redis::cmd("ROLE")
                 .query_async(&mut socket.0)

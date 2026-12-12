@@ -229,6 +229,7 @@ pub async fn scan_keys(
     connection: &RedisStoredConnection,
     payload: &ScanKeysPayload,
 ) -> Result<ScanKeysResult, String> {
+    super::topology::socket_path(connection)?;
     let session_conn = payload.session_id.as_deref().and_then(cached_session_conn);
 
     let cursor: String = payload

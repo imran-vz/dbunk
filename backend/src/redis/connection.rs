@@ -17,8 +17,8 @@
 //! identical to "TLS required on server" look identical to "auth
 //! rejected mid-handshake".
 //!
-//! The verified TLS path reports socket and handshake failures separately.
-//! Other paths run a **pre-flight TCP check** via `tokio::net::TcpStream::connect` with a short timeout
+//! Verified TLS and Unix connections report socket errors directly.
+//! Other TCP paths run a **pre-flight TCP check** via `tokio::net::TcpStream::connect` with a short timeout
 //! before handing off to redis-rs. If the TCP connect fails we
 //! surface a tight, OS-error-aware message; if TCP succeeds but
 //! redis-rs still fails, we suggest TLS / auth / protocol as the
@@ -60,6 +60,7 @@ static REPLICA_ROLE_CACHE: Lazy<Mutex<HashMap<String, bool>>> =
 /// Returns a clone of the cached `ConnectionManager` for this
 /// connection, opening and caching one if necessary.
 pub async fn manager_for(connection: &RedisStoredConnection) -> Result<ConnectionManager, String> {
+    super::topology::socket_path(connection)?;
     if let Some(manager) = lookup(&connection.id) {
         log::debug!("manager_for: cache hit for connection_id={}", connection.id);
         return Ok(manager);
@@ -118,22 +119,19 @@ fn insert(connection_id: String, manager: ConnectionManager) {
 /// manager hanging around in the cache (the saved connection may differ).
 pub async fn open_oneshot(
     connection: &RedisStoredConnection,
-    tls: Option<&client::VerifiedTls>,
+    prepared: Option<&client::Connector>,
 ) -> Result<(redis::aio::MultiplexedConnection, Option<client::Driver>), String> {
+    super::topology::socket_path(connection)?;
     log_connect_attempt("open_oneshot", connection);
-    if let Some(tls) = tls {
-        let (conn, driver) = tls.connect().await?;
+    if let Some(prepared) = prepared {
+        let (conn, driver) = prepared.connect().await?;
         return Ok((conn, Some(driver)));
     }
     let client = client::open(connection).await?;
     preflight_tcp(connection).await?;
     match client.get_multiplexed_async_connection().await {
         Ok(conn) => {
-            log::info!(
-                "open_oneshot: success for {}:{}",
-                connection.host,
-                effective_port(connection)
-            );
+            log::info!("open_oneshot: success for connection_id={}", connection.id);
             Ok((conn, None))
         }
         Err(err) => {
@@ -150,11 +148,7 @@ async fn open_manager(connection: &RedisStoredConnection) -> Result<ConnectionMa
     preflight_tcp(connection).await?;
     match ConnectionManager::new(client).await {
         Ok(manager) => {
-            log::info!(
-                "open_manager: success for {}:{}",
-                connection.host,
-                effective_port(connection)
-            );
+            log::info!("open_manager: success for connection_id={}", connection.id);
             Ok(manager)
         }
         Err(err) => {
@@ -174,6 +168,10 @@ pub(super) fn effective_port(connection: &RedisStoredConnection) -> u16 {
 }
 
 fn log_connect_attempt(site: &str, connection: &RedisStoredConnection) {
+    if connection.host.starts_with('/') {
+        log::info!("{site}: Redis Unix socket, db={}", connection.db_number);
+        return;
+    }
     log::info!(
         "{}: host={} port={} db={} tls={} verify_cert={} user_present={} password_present={}",
         site,
@@ -192,6 +190,9 @@ fn log_connect_attempt(site: &str, connection: &RedisStoredConnection) {
 /// opaque "multiplexed driver terminated" message redis-rs returns
 /// for everything below the protocol layer.
 async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String> {
+    if super::topology::socket_path(connection)?.is_some() {
+        return Ok(());
+    }
     let host = client::host(connection);
     let port = effective_port(connection);
     let target = format!("{host}:{port}");
@@ -261,6 +262,20 @@ fn tcp_io_error(host: &str, port: u16, err: &std::io::Error) -> String {
     }
 }
 
+pub(super) fn unix_handshake_error(error: RedisError) -> String {
+    let code = error.code().unwrap_or_default();
+    if error.kind() == redis::ErrorKind::AuthenticationFailed
+        || matches!(code, "NOAUTH" | "WRONGPASS")
+    {
+        "Redis Unix socket authentication failed. Check the ACL username and password".into()
+    } else if error.kind() == redis::ErrorKind::IoError {
+        "Could not connect to the Redis Unix socket. Check access and whether Redis is running"
+            .into()
+    } else {
+        "Redis Unix socket setup failed. Check the protocol and database number".into()
+    }
+}
+
 /// Build the user-facing error for a redis-rs failure that happened
 /// AFTER the TCP probe succeeded. By construction this is no longer
 /// "host unreachable" — it's protocol-layer (TLS mismatch, AUTH
@@ -278,6 +293,9 @@ fn tcp_io_error(host: &str, port: u16, err: &std::io::Error) -> String {
 /// three-cause hint.
 fn handshake_err(connection: &RedisStoredConnection, error: RedisError) -> String {
     use redis::ErrorKind;
+    if connection.host.starts_with('/') {
+        return unix_handshake_error(error);
+    }
 
     let host = connection.host.as_str();
     let port = effective_port(connection);
@@ -396,7 +414,7 @@ pub fn redis_err(error: RedisError) -> String {
 
     match error.kind() {
         ErrorKind::IoError => format!(
-            "Could not reach the Redis server: {}. Check that the host is reachable and the port is open.",
+            "Could not reach the Redis server: {}. Check the connection and server availability.",
             error
         ),
         ErrorKind::AuthenticationFailed => {

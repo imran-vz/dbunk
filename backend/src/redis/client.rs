@@ -1,5 +1,5 @@
 //! Use redis-rs's typed endpoint, keeping credentials out of URLs and
-//! preserving non-ASCII ACL names, passwords and IPv6 addresses verbatim.
+//! preserving non-ASCII ACL names, passwords, IPv6 and Unix socket paths.
 use crate::dispatch::transport;
 use crate::RedisStoredConnection;
 use redis::aio::MultiplexedConnection;
@@ -31,7 +31,9 @@ pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo,
         connection.verify_tls_cert,
     )?;
     let port = effective_port(connection);
-    let addr = if connection.use_tls {
+    let addr = if let Some(path) = super::topology::socket_path(connection)? {
+        ConnectionAddr::Unix(path.to_owned())
+    } else if connection.use_tls {
         ConnectionAddr::TcpTls {
             host: host.into(),
             port,
@@ -59,7 +61,7 @@ pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo,
     })
 }
 
-/// redis-rs owns the usual driver. When supplying a custom TLS stream
+/// redis-rs owns the usual driver. When supplying a TLS or Unix stream
 /// we must abort its task on session drop, even with a pending command.
 pub(crate) struct Driver(tokio::task::JoinHandle<()>);
 
@@ -69,19 +71,58 @@ impl Drop for Driver {
     }
 }
 
-/// The bastion changes the socket address, never the server identity.
-/// Build one verifier and identity snapshot for both session connections.
-pub(crate) struct VerifiedTls {
-    connector: tokio_rustls::TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
-    host: String,
-    port: u16,
-    auth: redis::RedisConnectionInfo,
+/// The two native session lanes use one snapshot of the TLS identity or
+/// local listener. A changed local endpoint must not receive credentials.
+pub(crate) struct Connector {
+    transport: Transport,
+    auth: RedisConnectionInfo,
 }
 
-impl VerifiedTls {
+enum Transport {
+    Tls {
+        connector: tokio_rustls::TlsConnector,
+        server_name: rustls::pki_types::ServerName<'static>,
+        host: String,
+        port: u16,
+    },
+    #[cfg(unix)]
+    Unix {
+        path: std::path::PathBuf,
+        identity: (u64, u64),
+    },
+}
+
+#[cfg(unix)]
+async fn socket_identity(path: &std::path::Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Redis Unix socket not found. Check the socket path and whether Redis is running"
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Permission denied opening the Redis Unix socket"
+            }
+            _ => "Could not inspect the Redis Unix socket",
+        })?;
+    if !metadata.file_type().is_socket() {
+        return Err("Choose a Redis Unix socket file directly, without a symbolic link".into());
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+impl Connector {
     pub(crate) async fn prepare(stored: &RedisStoredConnection) -> Result<Option<Self>, String> {
         let info = info(stored)?;
+        #[cfg(unix)]
+        if let ConnectionAddr::Unix(path) = info.addr {
+            let identity = socket_identity(&path).await?;
+            return Ok(Some(Self {
+                transport: Transport::Unix { path, identity },
+                auth: info.redis,
+            }));
+        }
         let redis::ConnectionAddr::TcpTls {
             host,
             port,
@@ -113,27 +154,60 @@ impl VerifiedTls {
         .await
         .map_err(|_| "Loading Redis TLS material failed".to_string())??;
         Ok(Some(Self {
-            connector: config.into(),
-            server_name,
-            host,
-            port,
+            transport: Transport::Tls {
+                connector: config.into(),
+                server_name,
+                host,
+                port,
+            },
             auth: info.redis,
         }))
     }
 
     pub(super) async fn connect(&self) -> Result<(MultiplexedConnection, Driver), String> {
-        let socket = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
-            .await
-            .map_err(|error| format!("Redis connection failed: {error}"))?;
-        let stream = self
-            .connector
-            .connect(self.server_name.clone(), socket)
-            .await
-            .map_err(|error| format!("Redis TLS handshake failed: {error}"))?;
-        let (connection, driver) = MultiplexedConnection::new(&self.auth, stream)
-            .await
-            .map_err(redis_err)?;
-        Ok((connection, Driver(tokio::spawn(driver))))
+        match &self.transport {
+            Transport::Tls {
+                connector,
+                server_name,
+                host,
+                port,
+            } => {
+                let socket = tokio::net::TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .map_err(|error| format!("Redis connection failed: {error}"))?;
+                let stream = connector
+                    .connect(server_name.clone(), socket)
+                    .await
+                    .map_err(|error| format!("Redis TLS handshake failed: {error}"))?;
+                let (connection, driver) = MultiplexedConnection::new(&self.auth, stream)
+                    .await
+                    .map_err(redis_err)?;
+                Ok((connection, Driver(tokio::spawn(driver))))
+            }
+            #[cfg(unix)]
+            Transport::Unix { path, identity } => {
+                let stream = tokio::net::UnixStream::connect(path)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        std::io::ErrorKind::PermissionDenied => {
+                            "Permission denied opening the Redis Unix socket"
+                        }
+                        std::io::ErrorKind::ConnectionRefused => {
+                            "Redis Unix socket refused the connection. Check whether Redis is running"
+                        }
+                        _ => "Could not open the Redis Unix socket",
+                    })?;
+                if socket_identity(path).await? != *identity {
+                    return Err(
+                        "Redis Unix socket changed during connection. Reconnect to continue".into(),
+                    );
+                }
+                let (connection, driver) = MultiplexedConnection::new(&self.auth, stream)
+                    .await
+                    .map_err(super::connection::unix_handshake_error)?;
+                Ok((connection, Driver(tokio::spawn(driver))))
+            }
+        }
     }
 }
 
@@ -141,6 +215,10 @@ impl VerifiedTls {
 /// also owns a TLS stream for connections requiring a distinct SNI name.
 pub(super) async fn open(connection: &RedisStoredConnection) -> Result<Client, String> {
     let info = info(connection)?;
+    #[cfg(unix)]
+    if let ConnectionAddr::Unix(path) = &info.addr {
+        socket_identity(path).await?;
+    }
     let options = &connection.options;
     if connection.use_tls
         && connection.verify_tls_cert
@@ -180,11 +258,14 @@ pub(super) async fn open(connection: &RedisStoredConnection) -> Result<Client, S
     .map_err(|_| "Loading Redis TLS material failed".to_string())?
 }
 
+#[cfg(all(test, unix))]
+mod unix_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn base() -> RedisStoredConnection {
+    pub(super) fn base() -> RedisStoredConnection {
         RedisStoredConnection {
             sentinel_password: String::new(),
             options: Default::default(),

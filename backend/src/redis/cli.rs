@@ -59,6 +59,7 @@ async fn session_connection_for(
     connection: &RedisStoredConnection,
     session_id: &str,
 ) -> Result<Arc<CliConn>, String> {
+    super::topology::socket_path(connection)?;
     if let Some(existing) = cached_session(session_id) {
         return Ok(existing);
     }
