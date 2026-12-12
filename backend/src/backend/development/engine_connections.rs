@@ -520,6 +520,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     }
     if (engine != E::Redis
         && (o.redis_sentinel.is_some()
+            || o.redis_peers.is_some()
             || o.redis_connect_timeout_ms.is_some()
             || o.redis_command_timeout_ms.is_some()
             || o.redis_client_name.is_some()
@@ -559,6 +560,9 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
             && (o.mysql_hosts.is_some()
                 || o.mysql_balance_hosts
                 || o.mysql_clear_password
+                || o.mysql_no_key_retrieval
+                || o.mysql_server_key.is_some()
+                || o.mysql_server_key_sha256.is_some()
                 || o.mysql_target.is_some()
                 || o.mysql_tls.is_some()
                 || o.mysql_socket.is_some()

@@ -708,12 +708,16 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.mysql_socket != b.mysql_socket
             || a.mysql_tls != b.mysql_tls
             || a.mysql_clear_password != b.mysql_clear_password
+            || a.mysql_no_key_retrieval != b.mysql_no_key_retrieval
+            || a.mysql_server_key != b.mysql_server_key
+            || a.mysql_server_key_sha256 != b.mysql_server_key_sha256
             || a.aad_token != b.aad_token
             || a.sql_kerberos != b.sql_kerberos
             || a.sql_azure_cli != b.sql_azure_cli
             || a.sql_managed_identity != b.sql_managed_identity
             || a.sql_azure_redirect != b.sql_azure_redirect
             || a.redis_sentinel != b.redis_sentinel
+            || a.redis_peers != b.redis_peers
         {
             return false;
         }

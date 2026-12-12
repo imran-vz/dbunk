@@ -192,12 +192,29 @@ impl Endpoint {
     }
 }
 
-/// Never trust a client-provided digest. Keep the path and digest in metadata,
-/// and leave the archive's private key in the selected file.
+/// Bind saved credentials to the selected file contents. Recompute the
+/// digest locally and retain only the path and digest in profile metadata.
 pub(super) async fn pin_material(
     form: &mut super::DevelopmentEngineConnection,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
+    if let super::DevelopmentEngineConnection::MySQL(c) = form {
+        c.options.mysql_server_key_sha256 = if let Some(path) = c.options.mysql_server_key.clone() {
+            let hash = tokio::task::spawn_blocking(move || {
+                super::mysql_sessions::configure_server_key(
+                    sqlx::mysql::MySqlConnectOptions::new(),
+                    &path,
+                )
+                .map(|(_, digest)| digest)
+            })
+            .await
+            .map_err(|_| "Could not open the MySQL RSA public key")??;
+            Some(hash)
+        } else {
+            None
+        };
+        return Ok(());
+    }
     if let super::DevelopmentEngineConnection::SqlServer(c) = form {
         c.options.sql_keystore_sha256 = if let Some(path) = c.options.sql_keystore.clone() {
             sql_server::validate_key_path(&path)?;

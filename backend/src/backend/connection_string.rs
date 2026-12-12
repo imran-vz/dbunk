@@ -515,6 +515,13 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                         value
                     }
                 });
+            options.mysql_no_key_retrieval =
+                params.flag(&["allowpublickeyretrieval", "getserverpublickey"])? == Some(false);
+            options.mysql_server_key = params.take(&[
+                "serverrsapublickeyfile",
+                "serverpublickeypath",
+                "serverrsapublickey",
+            ])?;
             options.mysql_collation = params.take(&["collation", "connectioncollation"])?;
             options.mysql_time_zone = params.take(&["timezone", "connectiontimezone"])?;
             options.mysql_sql_mode = params.take(&["sqlmode"])?;
@@ -573,6 +580,7 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             if scheme.ends_with("+cluster") && !options.redis_cluster {
                 return Err(CONFLICT.into());
             }
+            options.redis_peers = params.take(&["redispeers", "addressmap", "natmap"])?;
             options.redis_sentinel = params.take(&["sentinel", "servicename", "mastername"])?;
             if scheme.ends_with("+sentinel") && options.redis_sentinel.is_none() {
                 return Err("Include the Sentinel service name".into());
@@ -994,6 +1002,26 @@ mod tests {
     }
 
     #[test]
+    fn mysql_rsa_options_import_without_reading_files() {
+        for uri in [
+            "jdbc:mysql://db/app?allowPublicKeyRetrieval=false&serverRSAPublicKeyFile=%2Ftrusted%2Fserver.pem",
+            "mysql://db/app?get-server-public-key=0&server-public-key-path=%2Ftrusted%2Fserver.pem"
+        ] {
+            let Form::MySQL(c) = parse(uri).unwrap().settings else {panic!()};
+            assert!(c.options.mysql_no_key_retrieval);
+            assert_eq!(c.options.mysql_server_key.as_deref(), Some("/trusted/server.pem"));
+            assert!(c.options.mysql_server_key_sha256.is_none());
+        }
+        for uri in [
+            "mysql://db/app?serverRSAPublicKeyFile=relative.pem",
+            "mysql://db/app?allowPublicKeyRetrieval=false&getServerPublicKey=true",
+            "redis://db/0?allowPublicKeyRetrieval=1",
+        ] {
+            assert!(parse(uri).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
     fn mysql_import_preserves_selection_without_changing_access_policy() {
         let Form::MySQL(form) = parse(
             "mysql://db1,db2:3307/app?load_balance_hosts=random&target_session_attrs=read-only",
@@ -1090,6 +1118,22 @@ mod tests {
             (true, 8443, Some(4))
         );
     }
+    #[test]
+    fn redis_address_mapping_requires_discovery_and_verified_names() {
+        let Form::Redis(c) = parse("rediss+cluster://node.example/0?addressMap=10.0.0.2%3A6379%3D127.0.0.1%3A36000%40node.example").unwrap().settings else {panic!()};
+        assert_eq!(
+            c.options.redis_peers.as_deref(),
+            Some("10.0.0.2:6379=127.0.0.1:36000@node.example")
+        );
+        for uri in [
+            "redis://node/0?redisPeers=a:1=b:2",
+            "redis+cluster://node/0?natMap=a:1=b:2@db.example",
+            "rediss+cluster://node/0?natMap=a:1=b:2,a:1=c:3",
+        ] {
+            assert!(parse(uri).is_err(), "{uri}");
+        }
+    }
+
     #[test]
     fn redis_socket_import_preserves_paths_and_rejects_mixed_transports() {
         let parsed =

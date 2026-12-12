@@ -762,6 +762,7 @@ impl Form {
             ],
             Engine::MySql => &[
                 "mysql-socket",
+                "mysql-server-key",
                 "mysql-hosts",
                 "mysql-target",
                 "mysql-charset",
@@ -791,6 +792,7 @@ impl Form {
                 "redis-command",
                 "redis-client",
                 "redis-sentinel",
+                "redis-peers",
                 "sentinel-user",
                 "sentinel-password",
             ],
@@ -846,6 +848,13 @@ impl Form {
                         self.toggles.mysql_balance,
                         cx,
                     ))
+                    .child(self.button(
+                        "Block RSA key retrieval",
+                        FormAction::EngineToggle(engine::Toggle::NoKeyRetrieval),
+                        self.toggles.mysql_no_key_retrieval,
+                        cx,
+                    ))
+                    .child(hint("A local public key takes priority for password exchange without TLS."))
                     .child(hint("Target selects a server. Read-only controls writes."))
                     .child(hint("Legacy character sets apply to SQL expressions. Client and results stay UTF-8. Use strict SQL mode."));
                 if self.toggles.mysql_mode() == MySqlTlsMode::VerifyIdentity {
@@ -867,13 +876,13 @@ impl Form {
                     cx,
                 ));
             }
+            if engine == Engine::Redis {
+                driver = driver.child(hint("Map each primary as host:port=address:port or host:port=address:port@TLSname. Separate entries with commas.").col_span_full());
+            }
             for key in driver_fields {
-                if *key == "pg-passfile" && self.shows_field(key) {
-                    let pick =
-                        self.button("Choose file", FormAction::Pick("pg-passfile"), false, cx);
-                    if let Some(path) =
-                        self.text_field_with("pg-passfile", errors, false, Some(pick))
-                    {
+                if matches!(*key, "pg-passfile" | "mysql-server-key") && self.shows_field(key) {
+                    let pick = self.button("Choose file", FormAction::Pick(key), false, cx);
+                    if let Some(path) = self.text_field_with(key, errors, false, Some(pick)) {
                         driver = driver.child(path.col_span_full());
                     }
                     continue;

@@ -244,6 +244,16 @@ pub(crate) fn mysql_hosts(connection: &MySqlStoredConnection) -> Result<Vec<(&st
     Ok(targets)
 }
 
+pub(crate) fn validate_mysql_key_path(path: &str) -> Result<(), String> {
+    if path.len() > 4096
+        || !std::path::Path::new(path).is_absolute()
+        || path.chars().any(char::is_control)
+    {
+        return Err("Choose an absolute path to a MySQL RSA public key".into());
+    }
+    Ok(())
+}
+
 /// SQLx accepts underscore spellings on URLs. Both the native driver and
 /// the legacy catalog path parse this same value.
 pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static str, String> {
@@ -258,6 +268,17 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
             || path.chars().any(char::is_control)
         {
             return Err("Enter an absolute MySQL socket path".into());
+        }
+    }
+    if let Some(path) = &options.mysql_server_key {
+        validate_mysql_key_path(path)?;
+    }
+    if let Some(hash) = &options.mysql_server_key_sha256 {
+        if options.mysql_server_key.is_none()
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Invalid MySQL public key fingerprint".into());
         }
     }
     mysql_encoding(options)?;

@@ -213,6 +213,9 @@ pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> 
             if c.options.tls_min_version.is_some() || c.options.tls_max_version.is_some() {
                 return Err("Use the native MySQL session for TLS version bounds".into());
             }
+            if c.options.mysql_server_key.is_some() || c.options.mysql_no_key_retrieval {
+                return Err("Use the native MySQL session for RSA key options".into());
+            }
             if c.options.mysql_clear_password {
                 return Err("Use the native MySQL session for mysql_clear_password".into());
             }

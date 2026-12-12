@@ -1390,3 +1390,36 @@ async fn seed_routing_refuses_a_different_address_without_dialling_it() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn cleartext_greeting_cannot_bypass_explicit_login_policy() {
+    use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
+    use sqlx::ConnectOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(listener.local_addr().unwrap().port())
+        .ssl_mode(MySqlSslMode::Disabled)
+        .username("test")
+        .password("placeholder");
+    let peer = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let greeting = b"\n8.0.36\0\x01\0\0\0abcdefgh\0\xff\xf7\x2d\x02\0\xff\xc7\x15\0\0\0\0\0\0\0\0\0\0ijklmnopqrst\0mysql_clear_password\0";
+        stream
+            .write_all(&(greeting.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        stream.write_all(greeting).await.unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    };
+    let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(peer, options.connect())
+    })
+    .await
+    .unwrap();
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("mysql_cleartext_plugin disabled"));
+}

@@ -20,7 +20,10 @@ pub(crate) fn parse_server_key(pem: &[u8]) -> Result<RsaPublicKey, crate::Error>
     let pem = std::str::from_utf8(pem)
         .map_err(|_| invalid())?
         .trim_ascii();
-    if pem.matches("-----BEGIN ").count() != 1 {
+    // MySQL 8.4 writes the terminating NUL into public_key.pem. Accept
+    // one terminator on disk or the wire, never a second payload.
+    let pem = pem.strip_suffix('\0').unwrap_or(pem).trim_ascii_end();
+    if pem.contains('\0') || pem.matches("-----BEGIN ").count() != 1 {
         return Err(invalid());
     }
     let key = if pem.starts_with("-----BEGIN PUBLIC KEY-----") {

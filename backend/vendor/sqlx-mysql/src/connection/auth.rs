@@ -82,7 +82,7 @@ impl<'a> Authentication<'a> {
             (Next::CachingStatus, [0x01, 0x03]) => Ok(None),
             (Next::CachingStatus, [0x01, 0x04]) => self.full_auth(0x02).map(Some),
             (Next::PublicKey, [0x01, pem @ ..]) => {
-                let key = parse_server_key(pem.strip_suffix(&[0]).unwrap_or(pem))?;
+                let key = parse_server_key(pem)?;
                 self.encrypt_password(&key).map(Some)
             }
             _ => Err(err_protocol!("unexpected MySQL authentication data")),
@@ -282,7 +282,10 @@ mod tests {
         let pem = public.to_public_key_pem(LineEnding::LF).unwrap();
         let rsa_pem = public.to_pkcs1_pem(LineEnding::CRLF).unwrap();
         let plain = MySqlConnectOptions::new().password("fixture");
-        for configured in [&pem, &rsa_pem] {
+        let terminated = format!("{pem}\0");
+        assert!(parse_server_key(format!("{terminated}\0").as_bytes()).is_err());
+        assert!(parse_server_key(format!("{terminated}{pem}").as_bytes()).is_err());
+        for configured in [&pem, &rsa_pem, &terminated] {
             let opts = plain
                 .clone()
                 .server_public_key_pem(configured.as_bytes())

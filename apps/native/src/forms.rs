@@ -503,6 +503,11 @@ impl Form {
             ("attachment-keys", "Attachment keys (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
             ("mysql-socket", "Unix socket", String::new()),
+            (
+                "mysql-server-key",
+                "Server RSA public key (PEM)",
+                String::new(),
+            ),
             ("mysql-charset", "Character set", String::new()),
             ("mysql-collation", "Collation", String::new()),
             ("mysql-time-zone", "Time zone", String::new()),
@@ -513,6 +518,11 @@ impl Form {
             ("ch-time", "Max execution time (s)", String::new()),
             ("ch-memory", "Max memory (bytes)", String::new()),
             ("redis-sentinel", "Sentinel service", String::new()),
+            (
+                "redis-peers",
+                "Cluster or Sentinel address map",
+                String::new(),
+            ),
             ("database", "Database", data.database),
             ("local-dc", "Local datacenter", String::new()),
             ("url-path", "URL path", String::new()),
@@ -945,6 +955,7 @@ impl Form {
             "server-name",
             "tls-min-version",
             "tls-max-version",
+            "mysql-server-key",
         ] {
             if key == "password" || !self.value(key, cx).is_empty() {
                 self.replace_field(key, String::new(), window, cx);

@@ -30,6 +30,7 @@ pub(super) enum Toggle {
     PgPassfile,
     BalanceMySql,
     ClearPasswordMySql,
+    NoKeyRetrieval,
     SqlStrict,
     AlwaysEncrypted,
     CqlBundle,
@@ -56,6 +57,7 @@ pub(super) enum Toggle {
 pub(super) struct Toggles {
     pub(super) mysql_balance: bool,
     pub(super) mysql_clear_password: bool,
+    pub(super) mysql_no_key_retrieval: bool,
     pub(super) mysql_tls: Option<MySqlTlsMode>,
     mysql_ssl: bool,
     pub(super) https: bool,
@@ -92,6 +94,7 @@ impl Default for Toggles {
         Self {
             mysql_balance: false,
             mysql_clear_password: false,
+            mysql_no_key_retrieval: false,
             mysql_tls: None,
             mysql_ssl: true,
             https: false,
@@ -132,6 +135,7 @@ impl Toggles {
             DevelopmentEngineConnection::MySQL(c) => {
                 toggles.mysql_balance = c.options.mysql_balance_hosts;
                 toggles.mysql_clear_password = c.options.mysql_clear_password;
+                toggles.mysql_no_key_retrieval = c.options.mysql_no_key_retrieval;
                 toggles.mysql_tls = c.options.mysql_tls;
                 toggles.mysql_ssl = c.ssl;
             }
@@ -202,6 +206,7 @@ impl Toggles {
             Toggle::RedisResp3 => self.redis_resp3,
             Toggle::BalanceMySql => self.mysql_balance,
             Toggle::ClearPasswordMySql => self.mysql_clear_password,
+            Toggle::NoKeyRetrieval => self.mysql_no_key_retrieval,
             Toggle::PgTicket => self.pg_ticket,
             Toggle::PgGssEncryption => self.pg_gss_encryption,
             Toggle::PgPassfile => self.pg_passfile,
@@ -236,6 +241,7 @@ impl Toggles {
             Toggle::RedisVerify => self.redis_verify = value,
             Toggle::RedisResp3 => self.redis_resp3 = value,
             Toggle::BalanceMySql => self.mysql_balance = value,
+            Toggle::NoKeyRetrieval => self.mysql_no_key_retrieval = value,
             Toggle::ClearPasswordMySql => {
                 self.mysql_clear_password =
                     value && self.mysql_mode() == MySqlTlsMode::VerifyIdentity
@@ -522,9 +528,8 @@ impl Engine {
             "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" | "sqlite-pragmas" => {
                 self == Self::Sqlite
             }
-            "mysql-socket" | "mysql-charset" | "mysql-collation" | "mysql-time-zone" => {
-                self == Self::MySql
-            }
+            "mysql-socket" | "mysql-server-key" | "mysql-charset" | "mysql-collation"
+            | "mysql-time-zone" => self == Self::MySql,
             "ch-threads" | "ch-time" | "ch-memory" => self == Self::ClickHouse,
             "cql-bundle" | "local-dc" | "peers" | "rack" | "cql-page-size" | "cql-keepalive"
             | "cql-pool" | "cql-connect" | "cql-request" | "cql-agreement" | "cql-metadata"
@@ -543,9 +548,8 @@ impl Engine {
                     | Self::ClickHouse
             ),
             "url-path" => self == Self::ClickHouse,
-            "redis-connect" | "redis-command" | "redis-client" | "db-number" | "redis-sentinel" => {
-                self == Self::Redis
-            }
+            "redis-peers" | "redis-connect" | "redis-command" | "redis-client" | "db-number"
+            | "redis-sentinel" => self == Self::Redis,
             _ => true,
         }
     }
@@ -730,6 +734,7 @@ pub(super) fn initial_values(
         ("client-key", &options.client_key),
         ("server-name", &options.server_name),
         ("redis-sentinel", &options.redis_sentinel),
+        ("redis-peers", &options.redis_peers),
         ("cql-metadata", &options.cassandra_schema_metadata),
         ("cql-routing", &options.cassandra_routing),
         ("cql-read-policy", &options.cassandra_read_policy),
@@ -752,6 +757,7 @@ pub(super) fn initial_values(
         ("sql-workstation", &options.sql_workstation_id),
         ("ch-settings", &options.clickhouse_settings),
         ("mysql-socket", &options.mysql_socket),
+        ("mysql-server-key", &options.mysql_server_key),
         ("mysql-charset", &options.mysql_charset),
         ("mysql-collation", &options.mysql_collation),
         ("mysql-time-zone", &options.mysql_time_zone),
@@ -967,6 +973,8 @@ pub(super) fn input(
             .transpose()?
             .unwrap_or_default(),
         mysql_socket: optional("mysql-socket"),
+        mysql_no_key_retrieval: engine == Engine::MySql && toggles.mysql_no_key_retrieval,
+        mysql_server_key: optional("mysql-server-key"),
         mysql_charset: optional("mysql-charset"),
         mysql_collation: optional("mysql-collation"),
         mysql_time_zone: optional("mysql-time-zone"),
@@ -992,6 +1000,7 @@ pub(super) fn input(
         client_key: optional("client-key"),
         server_name: optional("server-name"),
         redis_sentinel: optional("redis-sentinel"),
+        redis_peers: optional("redis-peers"),
         redis_resp3: engine == Engine::Redis && toggles.redis_resp3,
         local_dc: optional("local-dc"),
         cassandra_bundle: optional("cql-bundle"),
@@ -1299,6 +1308,7 @@ mod tests {
             redis_tls: true,
             mysql_tls: Some(MySqlTlsMode::VerifyIdentity),
             mysql_clear_password: true,
+            mysql_no_key_retrieval: true,
             foreign_keys: Some(true),
             ..Toggles::default()
         };
@@ -1306,6 +1316,7 @@ mod tests {
             ("name", "Example"),
             ("path", "/tmp/f.db"),
             ("host", "db.example"),
+            ("mysql-server-key", "/tmp/public.pem"),
             ("database", "inventory"),
             ("user", "reader"),
             ("db-number", "12"),
@@ -1328,6 +1339,7 @@ mod tests {
             ("mysql-time-zone", "+00:00"),
             ("mysql-collation", "utf8mb4_bin"),
             ("redis-sentinel", "orders"),
+            ("redis-peers", "db:6379=localhost:8000"),
             ("redis-connect", "20000"),
             ("redis-command", "12345"),
             ("redis-client", "studio"),
@@ -1380,7 +1392,16 @@ mod tests {
                 (engine == Engine::Sqlite).then_some(0)
             );
             assert_eq!(options.mysql_tls.is_some(), engine == Engine::MySql);
+            assert_eq!(
+                options.redis_peers.as_deref(),
+                (engine == Engine::Redis).then_some("db:6379=localhost:8000")
+            );
             assert_eq!(options.mysql_clear_password, engine == Engine::MySql);
+            assert_eq!(options.mysql_no_key_retrieval, engine == Engine::MySql);
+            assert_eq!(
+                options.mysql_server_key.as_deref(),
+                (engine == Engine::MySql).then_some("/tmp/public.pem")
+            );
             assert_eq!(options.mysql_charset.is_some(), engine == Engine::MySql);
             assert_eq!(
                 options.max_memory_usage.is_some(),

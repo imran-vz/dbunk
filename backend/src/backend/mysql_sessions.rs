@@ -787,6 +787,21 @@ impl Registry {
     }
 }
 
+/// Parse a snapshot of the selected key, then use the same bytes for the
+/// session, cancellation handle and every connection cloned from it.
+pub(super) fn configure_server_key(
+    options: MySqlConnectOptions,
+    path: &str,
+) -> Result<(MySqlConnectOptions, String), String> {
+    use sha2::{Digest, Sha256};
+    crate::dispatch::transport::validate_mysql_key_path(path)?;
+    let pem = crate::dispatch::transport::read_pem(path)?;
+    let options = options
+        .server_public_key_pem(&pem)
+        .map_err(|_| "Choose a PEM-encoded RSA public key of 2048 to 4096 bits".to_owned())?;
+    Ok((options, format!("{:x}", Sha256::digest(&pem))))
+}
+
 /// Connect options from a resolved record (secret set, route applied).
 /// Preserve server defaults unless the connection explicitly overrides them.
 async fn connect_options(
@@ -810,6 +825,10 @@ async fn connect_options(
                 .map_err(|error| error.to_string())?,
         )
         .enable_cleartext_plugin(connection.options.mysql_clear_password)
+        .allow_public_key_retrieval(
+            !connection.options.mysql_no_key_retrieval
+                && connection.options.mysql_server_key.is_none(),
+        )
         .timezone(connection.options.mysql_time_zone.clone())
         .pipes_as_concat(false)
         .no_engine_substitution(false)
@@ -837,12 +856,21 @@ async fn connect_options(
     if !connection.database.trim().is_empty() {
         options = options.database(&connection.database);
     }
-    if crate::dispatch::transport::has_material(&connection.options) {
+    if crate::dispatch::transport::has_material(&connection.options)
+        || connection.options.mysql_server_key.is_some()
+    {
         let files = connection.options.clone();
         // Load once so cancellation and schema operations use exactly the
         // identity selected when the session opened, even after file rotation.
         return tokio::task::spawn_blocking(move || {
             use crate::dispatch::transport::{read_certificates, read_pem};
+            if let Some(path) = files.mysql_server_key {
+                let (configured, hash) = configure_server_key(options, &path)?;
+                if files.mysql_server_key_sha256.as_deref() != Some(&hash) {
+                    return Err("The MySQL RSA public key changed. Verify the file and save the connection again.".into());
+                }
+                options = configured;
+            }
             if let Some(ca) = files.ca_path {
                 options = options.ssl_ca_from_pem(read_certificates(&ca)?);
             }
@@ -854,7 +882,7 @@ async fn connect_options(
             Ok(options)
         })
         .await
-        .map_err(|_| "Loading MySQL TLS material failed".to_string())?;
+        .map_err(|_| "Loading MySQL certificate or key material failed".to_string())?;
     }
     Ok(options)
 }

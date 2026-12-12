@@ -601,6 +601,12 @@ pub struct AdapterOptions {
     pub mysql_hosts: Option<String>,
     pub mysql_balance_hosts: bool,
     pub mysql_clear_password: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub mysql_no_key_retrieval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mysql_server_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mysql_server_key_sha256: Option<String>,
     pub mysql_target: Option<String>,
     pub mysql_sql_mode: Option<String>,
     pub mysql_lock_wait_secs: Option<u32>,
@@ -625,6 +631,8 @@ pub struct AdapterOptions {
     pub redis_command_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redis_client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis_peers: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clickhouse_connect_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
