@@ -274,7 +274,7 @@ fn describe<'a>(
     let allow_add = same && unambiguous && source.allow_add && target.allow_add;
     let mut summary = Summary::default();
     let mut differences = Vec::new();
-    let mut additions = Vec::new();
+    let mut suggestions = Vec::new();
     let mut migration_bytes = 0usize;
     let mut folded = BTreeMap::new();
     if allow_add && folds_names(source.endpoint.engine) {
@@ -303,25 +303,8 @@ fn describe<'a>(
             let mut manual = true;
             let action = match (from, to) {
                 (Some(a), Some(b)) if a.data == b.data => continue,
-                (Some(item), None) => {
+                (Some(_), None) => {
                     summary.added += 1;
-                    if allow_add
-                        && kind == Kind::Column
-                        && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&1))
-                    {
-                        if let Some((position, sql)) = item
-                            .add_type
-                            .as_ref()
-                            .and_then(|ty| ty.statement(target, name))
-                        {
-                            migration_bytes += sql.len() + 1;
-                            if migration_bytes > migration_limit {
-                                return Err(OUTPUT_LIMIT.into());
-                            }
-                            additions.push((position, sql));
-                            manual = false;
-                        }
-                    }
                     "add"
                 }
                 (None, Some(_)) => {
@@ -334,6 +317,27 @@ fn describe<'a>(
                 }
                 (None, None) => unreachable!("name from union"),
             };
+            let occurrences = if to.is_some() { 2 } else { 1 };
+            if allow_add
+                && kind == Kind::Column
+                && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&occurrences))
+            {
+                let candidate = from.and_then(|item| item.add_type.as_ref()).and_then(|ty| {
+                    let old = match to {
+                        Some(current) => Some(current.add_type.as_ref()?),
+                        None => None,
+                    };
+                    ty.statement(target, name, old)
+                });
+                if let Some((position, sql)) = candidate {
+                    migration_bytes += sql.len() + 1;
+                    if migration_bytes > migration_limit {
+                        return Err(OUTPUT_LIMIT.into());
+                    }
+                    suggestions.push((position, sql));
+                    manual = false;
+                }
+            }
             summary.manual += usize::from(manual);
             differences.push(Difference {
                 component: kind,
@@ -345,9 +349,9 @@ fn describe<'a>(
             });
         }
     }
-    additions.sort_by_key(|(position, _)| *position);
+    suggestions.sort_by_key(|(position, _)| *position);
     let mut migration = String::with_capacity(migration_bytes);
-    for (_, sql) in additions {
+    for (_, sql) in suggestions {
         migration.push_str(&sql);
         migration.push('\n');
     }
@@ -397,7 +401,7 @@ fn describe<'a>(
         },
         definition_status,
         definitions: "Fingerprints include object names and formatting. The report excludes row counts, storage sizes and PostgreSQL catalog IDs.",
-        review: "Suggestions append plain nullable columns. Verify object kind, permissions, dependencies, column order and collation before use. No renames are inferred.",
+        review: "Suggestions add or widen eligible nullable columns. Verify object kind, permissions, dependencies, column order and collation before use. No renames are inferred.",
         summary,
         differences,
     };

@@ -141,6 +141,21 @@ fn data_type(tds: bool, spec: &str) -> Result<String, String> {
     Err("Choose a scalar type or write the full DDL in the query editor".into())
 }
 
+pub(in crate::backend) fn alter_nullable(
+    namespace: &str,
+    table: &str,
+    column: &str,
+    spec: &str,
+) -> Result<String, String> {
+    Ok(format!(
+        "ALTER TABLE {}.{} ALTER COLUMN {} {} NULL;",
+        checked(namespace, true)?,
+        checked(table, true)?,
+        checked(column, true)?,
+        data_type(true, spec)?
+    ))
+}
+
 /// For CreateIndex, provide the index name then one column. For AddColumn,
 /// provide a column name and type. All names are individual unquoted parts.
 pub fn statement(

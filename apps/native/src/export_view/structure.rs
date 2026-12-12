@@ -259,7 +259,7 @@ impl ExportView {
                     (
                         "migration.sql",
                         diff.migration.ok_or(
-                            "No automatic ADD COLUMN suggestions. Review the structure report.",
+                            "No eligible additions or widening changes. Review the structure report.",
                         )?,
                     )
                 } else {

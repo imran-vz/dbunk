@@ -188,6 +188,34 @@ fn sql_server_preserves_check_and_index_metadata_while_excluding_computed_identi
 }
 
 #[test]
+fn sql_server_widens_matching_binary_and_decimal_types_only() {
+    let snapshot = |size, precision, scale| {
+        let data = ClickHouseStructure {
+            engine: "USER TABLE".into(),
+            columns: vec![
+                column("id", "int NOT NULL"),
+                column("body]", &format!("varbinary({size}) NULL")),
+                column("amount", &format!("decimal({precision},{scale}) NULL")),
+                column("title", &format!("nvarchar({size}) NULL")),
+            ],
+            sorting_key: vec!["id".into()],
+            ..Default::default()
+        };
+        Snapshot::tabular("SQL Server", "dbo", "t", &data).unwrap()
+    };
+    let source = snapshot(200, 18, 4);
+    let target = snapshot(100, 12, 4);
+    let diff = compare(&source, &target).unwrap();
+    assert_eq!((diff.changed, diff.manual), (3, 1));
+    assert_eq!(diff.migration.unwrap(),"ALTER TABLE [dbo].[t] ALTER COLUMN [body]]] varbinary(200) NULL;\nALTER TABLE [dbo].[t] ALTER COLUMN [amount] decimal(18,4) NULL;\n");
+    assert!(compare(&target, &source).unwrap().migration.is_none());
+    assert!(compare(&snapshot(100, 18, 3), &target)
+        .unwrap()
+        .migration
+        .is_none());
+}
+
+#[test]
 fn cassandra_distinguishes_partition_and_clustering_keys_and_rejects_static_or_counter_changes() {
     let base = ClickHouseStructure {
         engine: "Cassandra".into(),
@@ -346,6 +374,20 @@ fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
             .changed,
         0
     );
+    let mut extended = shape.clone();
+    extended.columns[0].data_type = "character varying(128)".into();
+    let larger = Snapshot::postgres("public", "t", &extended).unwrap();
+    extended.columns[0].data_type = "character varying(64)".into();
+    let smaller = Snapshot::postgres("public", "t", &extended).unwrap();
+    assert_eq!(
+        compare(&larger, &smaller).unwrap().migration.unwrap(),
+        r#"ALTER TABLE ONLY "public"."t" ALTER COLUMN "id" TYPE pg_catalog.varchar(128);
+"#
+    );
+    assert!(compare(&smaller, &larger).unwrap().migration.is_none());
+    extended.columns[0].default_expression = Some("'active'".into());
+    let constrained = Snapshot::postgres("public", "t", &extended).unwrap();
+    assert!(compare(&larger, &constrained).unwrap().migration.is_none());
     shape.columns.push(col("qty", 3));
     shape.row_security.enabled = true;
     let diff = compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target).unwrap();

@@ -45,7 +45,40 @@ impl Scalar {
         self.spec.len()
     }
 
-    pub(super) fn statement(&self, target: &Snapshot, column: &str) -> Option<(usize, String)> {
+    // Limit previews to widening within one type family. An ALTER can
+    // still take locks or require dependency changes on the target server.
+    fn widens(&self, old: &Self, engine: Dialect) -> Option<()> {
+        if self.position != old.position {
+            return None;
+        }
+        let (new_type, new_args) = parameters(&self.spec)?;
+        let (old_type, old_args) = parameters(&old.spec)?;
+        if old_type != new_type {
+            return None;
+        }
+        let (before, after) = match (engine, new_type) {
+            (Dialect::Postgres, "varchar") | (Dialect::SqlServer, "varbinary") => {
+                (integer(old_args)?, integer(new_args)?)
+            }
+            (Dialect::Postgres, "numeric") | (Dialect::SqlServer, "decimal" | "numeric") => {
+                let (p, s) = old_args.split_once(',')?;
+                let (new_p, new_s) = new_args.split_once(',')?;
+                if integer(s)? != integer(new_s)? {
+                    return None;
+                }
+                (integer(p)?, integer(new_p)?)
+            }
+            _ => return None,
+        };
+        (after > before).then_some(())
+    }
+
+    pub(super) fn statement(
+        &self,
+        target: &Snapshot,
+        column: &str,
+        old: Option<&Self>,
+    ) -> Option<(usize, String)> {
         let meta = &target.endpoint;
         let ns = meta.namespace.as_str();
         let table = meta.table.as_str();
@@ -73,6 +106,20 @@ impl Scalar {
             return None;
         }
         let spec = &self.spec;
+        if let Some(old) = old {
+            self.widens(old, meta.engine)?;
+            let sql = match meta.engine {
+                Dialect::Postgres => format!(
+                    "ALTER TABLE ONLY {}.{} ALTER COLUMN {} TYPE pg_catalog.{spec};",
+                    quote_double(ns),
+                    quote_double(table),
+                    quote_double(column)
+                ),
+                Dialect::SqlServer => schema::alter_nullable(ns, table, column, spec).ok()?,
+                _ => return None,
+            };
+            return Some((self.position, sql));
+        }
         let sql = match meta.engine {
             Dialect::Cassandra | Dialect::SqlServer => {
                 let engine = if meta.engine == Dialect::Cassandra {

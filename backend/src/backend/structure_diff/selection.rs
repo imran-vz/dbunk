@@ -166,7 +166,7 @@ pub fn compare_selection(source: &Selection, target: &Selection) -> Result<Diff,
     let report = SelectionReport {
         direction: DIRECTION,
         scope: "Only selected tables are compared. An unmatched name does not establish absence in a database.",
-        review: "Review unmatched tables manually. Suggestions only add eligible columns to exact name matches. Check case variants, dependencies and the current target schema before use.",
+        review: "Review unmatched tables manually. Suggestions add or widen eligible columns on exact name matches. Check case variants, dependencies and the current target schema before use.",
         source_tables: source.len(),
         target_tables: target.len(),
         summary,
