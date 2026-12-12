@@ -275,6 +275,8 @@ fn describe<'a>(
 ) -> Result<(Report<'a>, String), String> {
     let same = source.endpoint.engine == target.endpoint.engine;
     let allow_add = same && unambiguous && source.allow_add && target.allow_add;
+    let compatible_keys =
+        source.endpoint.engine != Dialect::Cassandra || (allow_add && source.same_cql_keys(target));
     let mut summary = Summary::default();
     let mut differences = Vec::new();
     let mut suggestions = Vec::new();
@@ -326,6 +328,9 @@ fn describe<'a>(
                 && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&occurrences))
             {
                 let candidate = from.and_then(|item| item.add_type.as_ref()).and_then(|ty| {
+                    if !compatible_keys && ty.is_collection() {
+                        return None;
+                    }
                     let old = match to {
                         Some(current) => Some(current.add_type.as_ref()?),
                         None => None,
@@ -422,7 +427,7 @@ fn describe<'a>(
         },
         definition_status,
         definitions: "Fingerprints include object names and formatting. The report excludes row counts, storage sizes and PostgreSQL catalog IDs.",
-        review: "Suggestions cover eligible nullable columns, indexes and constraints. Check existing rows, schema-wide names, locks, permissions, dependencies and collations before use. No renames are inferred.",
+        review: "Suggestions cover eligible nullable columns, literal defaults, indexes and constraints. Defaults on new columns may populate existing rows. Check existing rows, schema-wide names, locks, permissions, dependencies and collations before use. No renames are inferred.",
         summary,
         differences,
     };

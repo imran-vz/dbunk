@@ -384,3 +384,42 @@ fn postgres_self_reference_tracks_the_explicit_destination_and_counts_the_constr
     shape.outbound[0].validated = false;
     assert!(preview(&shape).migration.is_none());
 }
+
+#[test]
+fn pg_non_btree_and_partial_indexes_must_match_both_catalog_representations() {
+    let mut shape = postgres_shape();
+    let target = Snapshot::postgres("public", "t", &shape).unwrap();
+    let mut preview = |index| {
+        shape.indexes = vec![index];
+        compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target)
+            .unwrap()
+            .migration
+    };
+    let mut index = StructureIndex {
+        method: "hash".into(),
+        definition: "CREATE INDEX ix ON public.t USING hash (id) WHERE (id > 0)".into(),
+        predicate: Some("id > 0".into()),
+        ..pg_index()
+    };
+    assert_eq!(
+        preview(index.clone()).unwrap(),
+        "CREATE INDEX \"ix\" ON \"public\".\"t\" USING hash (\"id\") WHERE \"id\" > 0;\n"
+    );
+    index.unique = true;
+    assert!(preview(index.clone()).is_none());
+    index.unique = false;
+    index.predicate = Some("id >= 0".into());
+    assert!(preview(index.clone()).is_none());
+    index.predicate = Some("id > 0; DROP TABLE public.t".into());
+    assert!(preview(index.clone()).is_none());
+    index.predicate = None;
+    index.method = "brin".into();
+    assert!(preview(index.clone()).is_none());
+    index.definition = "CREATE INDEX ix ON public.t USING brin (id DESC)".into();
+    assert!(preview(index.clone()).is_none());
+    index.definition = "CREATE INDEX ix ON public.t USING brin (id)".into();
+    assert_eq!(
+        preview(index).unwrap(),
+        "CREATE INDEX \"ix\" ON \"public\".\"t\" USING brin (\"id\");\n"
+    );
+}

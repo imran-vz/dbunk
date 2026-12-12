@@ -598,4 +598,5 @@ fn selection_limits_apply_to_each_side_and_the_combined_report() {
     );
 }
 
+mod defaults;
 mod objects;

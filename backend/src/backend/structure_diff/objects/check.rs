@@ -45,7 +45,7 @@ impl Plan<'_> {
 
     // Recognize one column and one integer or null test. Rebuild the test
     // from typed pieces, discarding all original syntax and whitespace.
-    fn predicate(&self, mut expr: Tokens<'_>) -> Option<String> {
+    pub(super) fn predicate(&self, mut expr: Tokens<'_>) -> Option<String> {
         let mut depth = 0usize;
         while expr.take("(") {
             depth += 1;

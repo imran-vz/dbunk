@@ -71,13 +71,17 @@ impl Snapshot {
             && self.allow_add
             && column.nullable == Some(true)
             && !column.key_member
-            && column.default_expression.is_none()
             && column.generated.is_none()
             && column.identity.is_none()
             && column.comment.is_none()
             && column.hidden.unwrap_or(0) == 0;
         let add_type = if plain {
-            Scalar::parse(self.endpoint.engine, column.data_type, ordinal)
+            Scalar::parse(
+                self.endpoint.engine,
+                column.data_type,
+                ordinal,
+                column.default_expression,
+            )
         } else {
             None
         };
@@ -346,6 +350,26 @@ impl Snapshot {
             )?;
         }
         snapshot.complete()
+    }
+
+    // Collection suggestions require matching partition and clustering
+    // definitions, including the member types. A shared name isn't enough.
+    pub(super) fn same_cql_keys(&self, other: &Self) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Membership {
+            key_member: bool,
+        }
+        let key = |kind, name: &str| {
+            let left = self.items.get(&kind).and_then(|items| items.get(name));
+            let right = other.items.get(&kind).and_then(|items| items.get(name));
+            left.map(|fact| &fact.data) == right.map(|fact| &fact.data)
+        };
+        key(Kind::PartitionKey, "partition")
+            && key(Kind::ClusteringKey, "clustering")
+            && self.items[&Kind::Column].iter().all(|(name, fact)| {
+                serde_json::from_slice::<Membership>(&fact.data)
+                    .is_ok_and(|member| !member.key_member || key(Kind::Column, name))
+            })
     }
 
     pub fn tabular(

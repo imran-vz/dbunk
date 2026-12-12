@@ -1,6 +1,12 @@
 use super::{quote, tokens::Tokens, Dialect, Kind, Plan, Value, MAX_PARTS};
 use std::collections::BTreeSet;
 
+struct PgIndex {
+    method: &'static str,
+    unique: bool,
+    predicate: Option<String>,
+}
+
 #[derive(Default)]
 struct Keys {
     names: BTreeSet<String>,
@@ -66,10 +72,15 @@ impl Plan<'_> {
                 if data.get("constraint_backed")?.as_bool()? {
                     return None;
                 }
-                let unique = self.pg_keys(name, data, &mut keys)?;
-                let prefix = if unique { "UNIQUE " } else { "" };
+                let index = self.pg_keys(name, data, &mut keys)?;
+                let prefix = if index.unique { "UNIQUE " } else { "" };
+                let method = index.method;
+                let predicate = index
+                    .predicate
+                    .map(|s| format!(" WHERE {s}"))
+                    .unwrap_or_default();
                 Some(format!(
-                    "CREATE {prefix}INDEX {ident} ON {table} USING btree {};",
+                    "CREATE {prefix}INDEX {ident} ON {table} USING {method} {}{predicate};",
                     keys.sql()?
                 ))
             }
@@ -234,16 +245,20 @@ impl Plan<'_> {
 
     // pg_get_indexdef(index, position) can omit order, opclass and null
     // ordering. Require the whole definition to agree with typed key facts.
-    fn pg_keys(&self, name: &str, data: &Value, keys: &mut Keys) -> Option<bool> {
+    fn pg_keys(&self, name: &str, data: &Value, keys: &mut Keys) -> Option<PgIndex> {
         if !data.get("valid")?.as_bool()?
             || !data.get("ready")?.as_bool()?
             || data.get("primary")?.as_bool()?
-            || data.get("method")? != "btree"
-            || !data.get("predicate")?.is_null()
         {
             return None;
         }
+        let method = ["btree", "hash", "gin", "brin", "gist", "spgist"]
+            .into_iter()
+            .find(|&m| data["method"] == m)?;
         let unique = data.get("unique")?.as_bool()?;
+        if unique && method != "btree" {
+            return None;
+        }
         let mut sql = Tokens::new(self.db, data.get("definition")?.as_str()?)?;
         if !sql.keyword("CREATE")
             || sql.keyword("UNIQUE") != unique
@@ -263,7 +278,7 @@ impl Plan<'_> {
         } else {
             first
         };
-        if table != meta.table || !sql.keyword("USING") || !sql.keyword("btree") {
+        if table != meta.table || !sql.keyword("USING") || !sql.keyword(method) {
             return None;
         }
         sql.require("(")?;
@@ -274,6 +289,9 @@ impl Plan<'_> {
             }
             let include = key.get("included")?.as_bool()?;
             if include && !included {
+                if !matches!(method, "btree" | "gist" | "spgist") {
+                    return None;
+                }
                 sql.require(")")?;
                 if !sql.keyword("INCLUDE") {
                     return None;
@@ -287,14 +305,34 @@ impl Plan<'_> {
             if included != include || sql.identifier()? != column {
                 return None;
             }
-            let desc = !included && sql.keyword("DESC");
-            if !desc && !included {
+            let desc = !included && method == "btree" && sql.keyword("DESC");
+            if !desc && !included && method == "btree" {
                 sql.keyword("ASC");
             }
             keys.add(self, column, desc, included, None)?;
         }
         sql.require(")")?;
-        sql.end().then_some(unique)
+        if matches!(method, "hash" | "spgist") && keys.keys.len() != 1 {
+            return None;
+        }
+        // Rebuild a simple partial index only when its independent predicate
+        // and CREATE INDEX definition describe the same typed condition.
+        let predicate = match data.get("predicate")? {
+            Value::Null if sql.end() => None,
+            Value::String(value) if sql.keyword("WHERE") => {
+                let test = self.predicate(Tokens::new(self.db, value)?)?;
+                if self.predicate(sql)? != test {
+                    return None;
+                }
+                Some(test)
+            }
+            _ => return None,
+        };
+        Some(PgIndex {
+            method,
+            unique,
+            predicate,
+        })
     }
 }
 
@@ -309,7 +347,8 @@ impl Plan<'_> {
             return None;
         }
         let mut keys = Keys::default();
-        if !self.pg_keys(name, &index, &mut keys)? || !keys.include.is_empty() {
+        let details = self.pg_keys(name, &index, &mut keys)?;
+        if !details.unique || details.predicate.is_some() || !keys.include.is_empty() {
             return None;
         }
         constraint.require("(")?;

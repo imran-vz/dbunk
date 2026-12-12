@@ -1,6 +1,6 @@
-//! Accept only complete scalar declarations. Target identifiers are always
-//! quoted separately. Defaults, check text, DDL and index expressions are
-//! observations only, never sources for a statement.
+//! Only rebuild complete supported declarations and constants. Quote target
+//! identifiers separately. Do not copy expressions or DDL from the catalog.
+mod literal;
 use super::{Dialect, Snapshot};
 use crate::backend::{
     clickhouse::quote_identifier,
@@ -12,10 +12,16 @@ use crate::{quote_backtick, quote_double};
 pub(super) struct Scalar {
     position: usize,
     spec: String,
+    default: Option<String>,
 }
 
 impl Scalar {
-    pub(super) fn parse(engine: Dialect, ty: &str, position: usize) -> Option<Self> {
+    pub(super) fn parse(
+        engine: Dialect,
+        ty: &str,
+        position: usize,
+        default: Option<&str>,
+    ) -> Option<Self> {
         if ty.len() > 128 || !ty.is_ascii() || ty.chars().any(char::is_control) {
             return None;
         }
@@ -27,22 +33,42 @@ impl Scalar {
                 _ => return None,
             },
             Dialect::Mysql => mysql(&ty.to_ascii_lowercase())?,
-            Dialect::Postgres => postgres(&ty.to_ascii_lowercase())?,
+            Dialect::Postgres => {
+                let ty = ty.to_ascii_lowercase();
+                if let Some(inner) = ty.strip_suffix("[]") {
+                    format!("{}[]", postgres(inner)?)
+                } else {
+                    postgres(&ty)?
+                }
+            }
             Dialect::Cassandra
-                if ty
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) =>
+                if ty.bytes().all(|b| {
+                    b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || matches!(b, b'<' | b'>' | b',' | b' ')
+                }) =>
             {
                 ty.into()
             }
             Dialect::SqlServer => ty.strip_suffix(" NULL").unwrap_or(ty).into(),
             _ => return None,
         };
-        Some(Self { position, spec })
+        Some(Self {
+            position,
+            default: match default {
+                Some(raw) => Some(literal::rebuild(engine, &spec, raw)?),
+                None => None,
+            },
+            spec,
+        })
     }
 
     pub(super) fn len(&self) -> usize {
-        self.spec.len()
+        self.spec.len() + self.default.as_ref().map_or(0, String::len)
+    }
+
+    pub(super) fn is_collection(&self) -> bool {
+        self.spec.contains('<')
     }
 
     // Limit previews to widening within one type family. An ALTER can
@@ -90,6 +116,41 @@ impl Scalar {
         }
         let spec = &self.spec;
         if let Some(old) = old {
+            if old.default.is_some() {
+                return None;
+            }
+            if let Some(value) = &self.default {
+                if self.position != old.position || self.spec != old.spec {
+                    return None;
+                }
+                let sql = match meta.engine {
+                    Dialect::Postgres => format!(
+                        "ALTER TABLE ONLY {}.{} ALTER COLUMN {} SET DEFAULT {value};",
+                        quote_double(ns),
+                        quote_double(table),
+                        quote_double(column)
+                    ),
+                    Dialect::Mysql => format!(
+                        "ALTER TABLE {}.{} ALTER COLUMN {} SET DEFAULT {value};",
+                        quote_backtick(ns),
+                        quote_backtick(table),
+                        quote_backtick(column)
+                    ),
+                    Dialect::SqlServer => {
+                        schema::statement("SQL Server", ns, table, Change::AddColumn, column, spec)
+                            .ok()?;
+                        let quote = |s: &str| format!("[{}]", s.replace(']', "]]"));
+                        format!(
+                            "ALTER TABLE {}.{} ADD DEFAULT ({value}) FOR {};",
+                            quote(ns),
+                            quote(table),
+                            quote(column)
+                        )
+                    }
+                    _ => return None,
+                };
+                return Some((self.position, sql));
+            }
             self.widens(old, meta.engine)?;
             let sql = match meta.engine {
                 Dialect::Postgres => format!(
@@ -103,7 +164,7 @@ impl Scalar {
             };
             return Some((self.position, sql));
         }
-        let sql = match meta.engine {
+        let mut sql = match meta.engine {
             Dialect::Cassandra | Dialect::SqlServer => {
                 let engine = if meta.engine == Dialect::Cassandra {
                     "Cassandra"
@@ -137,6 +198,9 @@ impl Scalar {
                 quote_identifier(column)
             ),
         };
+        if let Some(value) = &self.default {
+            sql = format!("{} DEFAULT {value};", sql.strip_suffix(';')?);
+        }
         Some((self.position, sql))
     }
 }
@@ -244,6 +308,12 @@ fn mysql(spec: &str) -> Option<String> {
 }
 
 fn clickhouse(spec: &str) -> Option<String> {
+    if let Some(inner) = spec
+        .strip_prefix("LowCardinality(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return (inner == "Nullable(String)").then(|| spec.to_owned());
+    }
     let inner = spec.strip_prefix("Nullable(")?.strip_suffix(')')?;
     let scalar = match inner {
         "String" | "UUID" | "Date" | "Date32" | "DateTime" | "Bool" | "IPv4" | "IPv6" | "Int8"
