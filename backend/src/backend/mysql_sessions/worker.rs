@@ -326,13 +326,37 @@ impl Worker {
                 .await
                 .map(Reply::Result),
             Request::Structure { database, table } => {
-                // The shared introspection opens its own short connection over
-                // the same resolved endpoint (the route is held by this
-                // worker), so abandoning it leaves this session untouched.
-                match tokio::time::timeout(
-                    METADATA_TIMEOUT,
-                    crate::dispatch::fetch_table_structure(&self.resolved, &database, &table),
-                )
+                // Use the same pinned peer, TLS identity and authentication
+                // as cancellation. A separate socket isolates catalog timeouts.
+                let options = &self.kill.0;
+                let schema = if database.is_empty() {
+                    self.resolved.database()
+                } else {
+                    &database
+                };
+                match tokio::time::timeout(METADATA_TIMEOUT, async {
+                    let mut conn = options.connect().await.map_err(|e| message(&e))?;
+                    let result =
+                        crate::dispatch::introspect::mysql_structure(&mut conn, schema, &table)
+                            .await;
+                    let Err(catalog_error) = result else {
+                        return result;
+                    };
+                    // Restricted catalog grants can still allow a column-only probe.
+                    let target =
+                        crate::qualified_table_name(&crate::DatabaseEngine::MySQL, schema, &table);
+                    let description = conn
+                        .describe(&format!("SELECT * FROM {target} LIMIT 0"))
+                        .await
+                        .map_err(|_| catalog_error)?;
+                    Ok(crate::dispatch::relational::columns_only(
+                        description
+                            .columns()
+                            .iter()
+                            .map(|col| col.name().to_owned())
+                            .collect(),
+                    ))
+                })
                 .await
                 {
                     Ok(result) => result

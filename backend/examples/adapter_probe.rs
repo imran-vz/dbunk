@@ -652,6 +652,16 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             let mysql_shape = |table: &str| session.structure("dbunk".into(), table.to_owned());
+            if matches!(kind.as_str(), "mysql-verified" | "mariadb") {
+                session.query("CREATE TABLE literal_names (`NULL` VARCHAR(10) DEFAULT 'NULL', missing VARCHAR(10))".into(),Some("dbunk".into()),true,session.request_id()).await.map_err(|e| e.to_string())?;
+                let shape = mysql_shape("literal_names")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(shape.columns[0].name, "NULL");
+                let literal = if kind == "mariadb" { "'NULL'" } else { "NULL" };
+                assert_eq!(shape.columns[0].default_value.as_deref(), Some(literal));
+                assert!(shape.columns[1].default_value.is_none());
+            }
             let ddl = migration(
                 Snapshot::mysql(
                     "dbunk",

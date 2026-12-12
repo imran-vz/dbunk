@@ -166,7 +166,7 @@ fn sqlite_dsn(database: &str) -> Result<String, String> {
     Ok(format!("sqlite://{path}"))
 }
 
-fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
+pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
     match connection {
         StoredConnection::PostgreSQL(c) => {
             crate::postgres::connect_spec::validate_sqlx(c)?;
@@ -687,8 +687,11 @@ async fn fetch_table_structure_columns_only(
     let probe = format!("SELECT * FROM {} LIMIT 0", qualified);
     let result = run_query(connection, &probe).await?;
 
-    let columns = result
-        .columns
+    Ok(columns_only(result.columns))
+}
+
+pub(crate) fn columns_only(names: Vec<String>) -> TableStructure {
+    let columns = names
         .into_iter()
         .enumerate()
         .map(|(index, name)| ColumnInfo {
@@ -702,7 +705,7 @@ async fn fetch_table_structure_columns_only(
         })
         .collect();
 
-    Ok(TableStructure {
+    TableStructure {
         columns,
         primary_key: None,
         foreign_keys: Vec::new(),
@@ -730,7 +733,7 @@ async fn fetch_table_structure_columns_only(
         policies: Vec::new(),
         privileges: Vec::new(),
         row_security: None,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,17 +1,8 @@
-//! Table-structure introspection for the sqlx-Any engines (MySQL,
-//! SQLite).
-//!
-//! PostgreSQL and ClickHouse each own their catalog queries in their
-//! engine modules; MySQL and SQLite share one because they share one
-//! driver path. Both report columns, primary key, foreign keys and
-//! indexes — enough for constraint-aware Table Seeding (ADR-0014) to
-//! know what it must satisfy.
-//!
-//! Mutation capabilities stay `false`: reading a table's shape is not
-//! the same as being able to edit its rows, and the per-engine catch-up
-//! for cell edits / inserts / deletes hasn't happened yet (ADR-0002).
+//! Catalog queries for MySQL and SQLite. The native MySQL worker supplies
+//! its pinned driver options. Legacy callers still validate their own DSN.
+//! Reading catalog metadata alone does not authorize mutations.
 
-use sqlx::{any::AnyRow, Any, AnyConnection, Row};
+use sqlx::{any::AnyRow, Any, AnyConnection, Connection, MySqlConnection, Row};
 
 use crate::{
     ColumnInfo, ConstraintInfo, DatabaseEngine, ForeignKeyInfo, IndexInfo, StoredConnection,
@@ -20,16 +11,14 @@ use crate::{
 
 use super::relational::{row_to_strings, sqlx_connect};
 
-/// Value `sqlx`-Any renders for SQL NULL through `row_to_strings`.
-const NULL_TEXT: &str = "NULL";
+// A column or a default may itself be the literal string "NULL".
+type CatalogRow = Vec<Option<String>>;
 
-fn cell(row: &[String], index: usize) -> Option<&str> {
-    row.get(index)
-        .map(String::as_str)
-        .filter(|value| *value != NULL_TEXT)
+fn cell(row: &[Option<String>], index: usize) -> Option<&str> {
+    row.get(index)?.as_deref()
 }
 
-fn cell_owned(row: &[String], index: usize) -> String {
+fn cell_owned(row: &[Option<String>], index: usize) -> String {
     cell(row, index).unwrap_or_default().to_string()
 }
 
@@ -37,7 +26,7 @@ async fn fetch(
     conn: &mut AnyConnection,
     sql: &str,
     binds: &[&str],
-) -> Result<Vec<Vec<String>>, String> {
+) -> Result<Vec<CatalogRow>, String> {
     let mut query = sqlx::query::<Any>(sql);
     for bind in binds {
         query = query.bind(*bind);
@@ -49,23 +38,17 @@ async fn fetch(
     Ok(rows.iter().map(catalog_row_to_strings).collect())
 }
 
-/// Catalog values are always text. MySQL 8.4 sends `TEXT` metadata such as
-/// `column_type` and `column_default` (even after `CAST(.. AS CHAR)`) as a
-/// BLOB, which the generic result decoder renders as hex, so bytes are read
-/// back as UTF-8 here. Numbers and NULL keep the generic rendering.
-fn catalog_row_to_strings(row: &AnyRow) -> Vec<String> {
-    let generic = row_to_strings(row);
-    generic
+fn catalog_row_to_strings(row: &AnyRow) -> CatalogRow {
+    use sqlx::ValueRef;
+    row_to_strings(row)
         .into_iter()
         .enumerate()
-        .map(
-            |(index, value)| match row.try_get::<Option<Vec<u8>>, _>(index) {
-                Ok(Some(bytes)) if row.try_get::<Option<String>, _>(index).is_err() => {
-                    String::from_utf8_lossy(&bytes).into_owned()
-                }
-                _ => value,
-            },
-        )
+        .map(|(index, value)| {
+            row.try_get_raw(index)
+                .ok()
+                .filter(|raw| !raw.is_null())
+                .map(|_| value)
+        })
         .collect()
 }
 
@@ -74,7 +57,6 @@ pub(super) async fn fetch_table_structure(
     schema: &str,
     table: &str,
 ) -> Result<TableStructure, String> {
-    let mut conn = sqlx_connect(connection).await?;
     match connection.engine() {
         DatabaseEngine::MySQL => {
             let schema = if schema.is_empty() {
@@ -82,9 +64,15 @@ pub(super) async fn fetch_table_structure(
             } else {
                 schema
             };
+            let dsn = super::relational::sqlx_dsn(connection)?;
+            let mut conn = MySqlConnection::connect(&dsn)
+                .await
+                .map_err(|err| err.to_string())?;
             mysql_structure(&mut conn, schema, table).await
         }
-        DatabaseEngine::SQLite => sqlite_structure(&mut conn, table).await,
+        DatabaseEngine::SQLite => {
+            sqlite_structure(&mut sqlx_connect(connection).await?, table).await
+        }
         other => Err(format!(
             "BUG: sqlx-Any introspection reached for {}",
             super::relational::engine_name(&other)
@@ -96,20 +84,41 @@ pub(super) async fn fetch_table_structure(
 // MySQL
 // ---------------------------------------------------------------------------
 
-/// `information_schema` columns are typed as `varchar` over utf8mb3 in
-/// some server builds, which the Any driver refuses to decode — every
-/// text projection is cast to `CHAR` for the same reason the schema
-/// explorer does it.
-async fn mysql_structure(
-    conn: &mut AnyConnection,
+// All projected fields are text, including ordinals. MySQL can mark
+// CAST(... AS CHAR) as a binary type for TEXT columns, so read the UTF-8
+// bytes directly. The catalog decoder treats NULL separately from empty.
+async fn mysql_rows(
+    conn: &mut MySqlConnection,
+    sql: &str,
+    binds: &[&str],
+) -> Result<Vec<CatalogRow>, String> {
+    let mut query = sqlx::query(sql);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    let rows = query.fetch_all(conn).await.map_err(|e| e.to_string())?;
+    rows.into_iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|i| {
+                    row.try_get_unchecked::<Option<String>, _>(i)
+                        .map_err(|_| "Invalid MySQL catalog text".to_string())
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) async fn mysql_structure(
+    conn: &mut MySqlConnection,
     schema: &str,
     table: &str,
 ) -> Result<TableStructure, String> {
-    let column_rows = fetch(
+    let column_rows = mysql_rows(
         conn,
         "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
                 CAST(is_nullable AS CHAR), CAST(column_default AS CHAR), \
-                CAST(extra AS CHAR), ordinal_position \
+                CAST(extra AS CHAR), CAST(ordinal_position AS CHAR), VERSION() \
          FROM information_schema.columns \
          WHERE table_schema = ? AND table_name = ? \
          ORDER BY ordinal_position",
@@ -125,7 +134,7 @@ async fn mysql_structure(
     // MySQL calls hidden indexes invisible. MariaDB calls them ignored.
     // Older servers expose neither property. Only fixed expressions selected
     // here are inserted into the metadata query.
-    let flags = fetch(
+    let flags = mysql_rows(
         conn,
         "SELECT CAST(UPPER(column_name) AS CHAR) FROM information_schema.columns \
          WHERE UPPER(table_schema) = 'INFORMATION_SCHEMA' AND UPPER(table_name) = 'STATISTICS' \
@@ -139,7 +148,7 @@ async fn mysql_structure(
         Ok(rows) if rows.is_empty() => "TRUE",
         _ => "FALSE",
     };
-    let index_rows = fetch(
+    let index_rows = mysql_rows(
         conn,
         &format!(
             "SELECT CAST(index_name AS CHAR), CAST(non_unique AS CHAR), CAST(column_name AS CHAR), \
@@ -154,7 +163,7 @@ async fn mysql_structure(
     )
     .await?;
 
-    let fk_rows = fetch(
+    let fk_rows = mysql_rows(
         conn,
         "SELECT CAST(k.constraint_name AS CHAR), CAST(k.column_name AS CHAR), \
                 CAST(k.referenced_table_schema AS CHAR), CAST(k.referenced_table_name AS CHAR), \
@@ -174,7 +183,7 @@ async fn mysql_structure(
 
     // CHECK constraints only exist from MySQL 8.0.16 / MariaDB 10.2 —
     // best-effort, an older server just reports none.
-    let check_rows = match fetch(
+    let check_rows = match mysql_rows(
         conn,
         "SELECT CAST(c.constraint_name AS CHAR), CAST(c.check_clause AS CHAR), CAST(t.enforced AS CHAR) \
          FROM information_schema.check_constraints AS c JOIN information_schema.table_constraints AS t \
@@ -184,7 +193,7 @@ async fn mysql_structure(
     )
     .await {
         Ok(rows) => rows,
-        Err(_) => fetch(
+        Err(_) => mysql_rows(
             conn,
             "SELECT CAST(constraint_name AS CHAR), CAST(check_clause AS CHAR), 'YES' \
              FROM information_schema.check_constraints \
@@ -203,12 +212,18 @@ async fn mysql_structure(
         .map(|row| cell_owned(row, 2))
         .collect();
 
+    // MariaDB quotes literal defaults in COLUMN_DEFAULT. Its unquoted
+    // NULL denotes SQL NULL. MySQL returns the literal without quotes.
+    let maria =
+        cell(&column_rows[0], 6).is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"));
     let columns: Vec<ColumnInfo> = column_rows
         .iter()
         .map(|row| {
             let name = cell_owned(row, 0);
             let extra = cell_owned(row, 4).to_ascii_lowercase();
-            let declared_default = cell(row, 3).map(str::to_string);
+            let declared_default = cell(row, 3)
+                .filter(|v| !maria || *v != "NULL")
+                .map(str::to_string);
             // MySQL keeps "this column fills itself in" in `extra`, not
             // in the default — surface it the way PostgreSQL surfaces
             // `nextval(...)` so both read the same downstream.
