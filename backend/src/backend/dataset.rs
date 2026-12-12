@@ -2,6 +2,7 @@
 //! connection handle and never executes the generated statements.
 mod compare;
 mod files;
+pub(super) use files::review_rows;
 mod insert;
 
 pub use compare::{compare, Comparison};

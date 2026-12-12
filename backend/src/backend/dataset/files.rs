@@ -21,6 +21,7 @@ use std::{
 };
 
 const CHUNK: usize = 64 * 1024;
+const MAX_ROWS: u64 = 50_000_000;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
 const LARGE: &str = "Each input file must fit 8 GiB before and after decompression";
 const FILE: &str = "Choose a readable regular CSV or TSV file, without symlinks";
@@ -259,6 +260,67 @@ impl Input<'_> {
         }
         sorter.finish(self.cancel)
     }
+}
+
+/// Validate the entire file, including late syntax errors and gzip trailers,
+/// but retain only the requested inclusive, one-based data record range.
+pub(in crate::backend) fn review_rows(
+    path: &Path,
+    tab: bool,
+    range: Option<std::ops::RangeInclusive<u64>>,
+    cancel: &Cancellation,
+) -> Result<(super::Dataset, u64), String> {
+    use crate::backend::delimited::{LIMIT, MAX_BYTES};
+    check(cancel)?;
+    let file = Source::open(path)?;
+    let options = CsvOptions {
+        delimiter: if tab { "\t" } else { "," }.into(),
+        ..Default::default()
+    };
+    let mut input = file.input(&options, cancel)?;
+    let columns = input.header()?;
+    let mut bytes = columns.iter().map(|c| c.len() + 1).sum::<usize>();
+    let mut rows = Vec::new();
+    let mut total = 0;
+    while let Some(record) = input.record()? {
+        total += 1;
+        if total > MAX_ROWS {
+            return Err("Choose a file with at most 50 million data rows".into());
+        }
+        if columns.len() != record.len() {
+            return Err(format!("Data row {total} does not match the header width"));
+        }
+        if range.as_ref().is_some_and(|r| !r.contains(&total)) {
+            continue;
+        }
+        bytes += record.iter().map(|c| c.value.len() + 1).sum::<usize>();
+        if bytes > MAX_BYTES || rows.len() >= 1000 || (rows.len() + 1) * columns.len() > 100_000 {
+            return Err(LIMIT.into());
+        }
+        rows.push(
+            record
+                .into_iter()
+                .map(|c| (!c.is_null(&options)).then_some(c.value))
+                .collect(),
+        );
+    }
+    file.verify()?;
+    if range.is_some_and(|r| *r.end() > total) {
+        return Err(format!(
+            "The file contains {total} data rows. Choose a range within the file"
+        ));
+    }
+    if rows.is_empty() {
+        return Err("Include column names and at least one data row".into());
+    }
+    Ok((
+        super::Dataset {
+            columns,
+            rows,
+            ..Default::default()
+        },
+        total,
+    ))
 }
 
 #[derive(Serialize)]

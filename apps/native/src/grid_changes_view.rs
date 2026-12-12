@@ -10,6 +10,7 @@ use crate::{
 use dbunk_lib::backend::{
     delimited,
     grid_changes::{Action as RowsAction, Change},
+    result_files::Cancellation,
 };
 use gpui::{
     Context, Entity, EventEmitter, Focusable, Subscription, Task, Window, div, prelude::*, px,
@@ -137,8 +138,18 @@ struct CellEditor {
     selected: Vec<usize>,
     tab: bool,
     input: Entity<Field>,
+    range: Option<Entity<Field>>,
+    loading: Option<Cancellation>,
     null: bool,
     review: Option<(Approved, gpui::SharedString)>,
+}
+
+impl Drop for CellEditor {
+    fn drop(&mut self) {
+        if let Some(token) = self.loading.take() {
+            token.cancel();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -288,6 +299,19 @@ impl GridChanges {
         self.edit = Some(CellEditor {
             kind,
             selected,
+            range: (kind == Edit::Insert).then(|| {
+                cx.new(|cx| {
+                    Field::new(
+                        "File data rows, such as 1-500. Blank means all",
+                        32,
+                        false,
+                        String::new(),
+                        window,
+                        cx,
+                    )
+                })
+            }),
+            loading: None,
             tab: false,
             input,
             null: false,
@@ -344,6 +368,8 @@ impl GridChanges {
         self.edit = Some(CellEditor {
             kind: Edit::Cell(column),
             selected: vec![row],
+            range: None,
+            loading: None,
             tab: false,
             input,
             null: false,
@@ -379,9 +405,10 @@ impl GridChanges {
         let (Some(session), Some(edit)) = (self.session.clone(), &self.edit) else {
             return;
         };
-        if edit
-            .input
-            .update(cx, |input, cx| input.composing(window, cx))
+        if edit.loading.is_some()
+            || edit
+                .input
+                .update(cx, |input, cx| input.composing(window, cx))
         {
             return;
         }
@@ -558,12 +585,28 @@ impl GridChanges {
     }
 
     fn load_rows(&mut self, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = &self.edit else { return };
-        if self.run.is_some() || edit.review.is_some() {
+        let Some(edit) = &mut self.edit else { return };
+        if self.run.is_some() || edit.review.is_some() || edit.loading.is_some() {
             return;
         }
         let input = edit.input.clone();
         let tab = edit.tab;
+        if input.update(cx, |field, cx| field.composing(window, cx)) {
+            return;
+        }
+        let selection = if let Some(field) = &edit.range
+            && !pinned
+        {
+            if field.update(cx, |field, cx| field.composing(window, cx)) {
+                return;
+            }
+            match field.read(cx).value(cx) {
+                Ok(s) => s,
+                Err(e) => return self.edit_error(e.into(), cx),
+            }
+        } else {
+            String::new()
+        };
         let source = if pinned {
             let source = self
                 .host
@@ -587,58 +630,80 @@ impl GridChanges {
                 prompt: None,
             })
         });
+        let token = Cancellation::default();
+        edit.loading = Some(token.clone());
+        input.update(cx, |field, cx| field.set_readonly(true, cx));
+        if let Some(field) = &edit.range {
+            field.update(cx, |field, cx| field.set_readonly(true, cx));
+        }
+        self.error = None;
+        self.status = "Loading rows for review…".into();
+        cx.notify();
         let host = self.host.clone();
-        let original = input.read(cx).value(cx).unwrap_or_default();
         cx.spawn_in(window, async move |this, cx| {
-            let path = if let Some(picker) = picker {
-                let Ok(Ok(Some(paths))) = picker.await else {
+            let result: Result<_, String> = async {
+                let path = if let Some(picker) = picker {
+                    picker
+                        .await
+                        .map_err(|_| "Picker closed")?
+                        .map_err(|_| "Could not open the file picker")?
+                        .and_then(|paths| paths.into_iter().next())
+                } else {
+                    None
+                };
+                if token.is_cancelled() || (path.is_none() && !pinned) {
+                    return Ok(None);
+                }
+                let job = host.files.start(&host.runtime, token, move |cancel| {
+                    if let Some(data) = source {
+                        Ok((
+                            delimited::editable(&data, tab)?,
+                            "Loaded pinned rows".to_owned(),
+                        ))
+                    } else {
+                        let batch = delimited::read_range(
+                            &path.ok_or("Choose a file")?,
+                            tab,
+                            &selection,
+                            cancel,
+                        )?;
+                        Ok((
+                            batch.text,
+                            format!(
+                                "Loaded data rows {} to {} of {}",
+                                batch.first, batch.last, batch.total
+                            ),
+                        ))
+                    }
+                })?;
+                Ok(Some(job.finish().await?))
+            }
+            .await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(edit) = this.edit.as_mut().filter(|e| e.input == input) else {
                     return;
                 };
-                paths.into_iter().next()
-            } else {
-                None
-            };
-            let result = match host
-                .files
-                .start(&host.runtime, Default::default(), move |_| {
-                    if let Some(data) = source {
-                        delimited::editable(&data, tab)
-                    } else {
-                        delimited::read_text(&path.ok_or("Choose a file")?, tab)
-                    }
-                }) {
-                Ok(job) => job.finish().await,
-                Err(error) => Err(error.into()),
-            };
-            this.update_in(cx, |this, window, cx| {
-                if this.run.is_some()
-                    || this
-                        .edit
-                        .as_ref()
-                        .is_none_or(|e| e.input != input || e.review.is_some() || e.tab != tab)
-                {
-                    return;
-                }
-                if input.read(cx).value(cx).as_deref() != Ok(original.as_str()) {
-                    return this.edit_error(
-                        "Input changed while the file opened. Choose the file again.".into(),
-                        cx,
-                    );
+                edit.loading = None;
+                input.update(cx, |field, cx| field.set_readonly(false, cx));
+                if let Some(field) = &edit.range {
+                    field.update(cx, |field, cx| field.set_readonly(false, cx));
                 }
                 match result {
-                    Ok(text) => {
+                    Ok(Some(loaded)) => {
+                        let (text, summary) = loaded.as_ref();
                         if let Err(error) =
-                            input.update(cx, |f, cx| f.set_value(text.as_ref().clone(), window, cx))
+                            input.update(cx, |f, cx| f.set_value(text.clone(), window, cx))
                         {
                             return this.edit_error(error.into(), cx);
                         }
                         this.error = None;
                         this.status =
-                            "Rows loaded. Check the columns and values before applying.".into();
-                        cx.notify();
+                            format!("{summary}. Check columns and values before applying.");
                     }
+                    Ok(None) => this.status = "File selection cancelled".into(),
                     Err(error) => this.edit_error(error, cx),
                 }
+                cx.notify();
             })
             .ok();
         })
@@ -647,7 +712,7 @@ impl GridChanges {
 
     fn edit_panel(&self, cx: &Context<Self>) -> Option<gpui::Div> {
         let edit = self.edit.as_ref()?;
-        let idle = self.run.is_none();
+        let idle = self.run.is_none() && edit.loading.is_none();
         let mut bar = div()
             .flex()
             .flex_wrap()
@@ -684,12 +749,18 @@ impl GridChanges {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(edit) = this.edit.as_mut()
                             && this.run.is_none()
+                            && edit.loading.is_none()
                         {
                             edit.tab = !edit.tab;
                             cx.notify();
                         }
                     })),
                 )
+                .when_some(edit.range.clone(), |bar, range| {
+                    bar.child("File rows")
+                        .child(ui::field().w(px(114.)).child(range))
+                        .child("1-500 or blank for all")
+                })
                 .child(
                     ui::tool_button("bulk-load", "Open file…", None, idle, false).on_click(
                         cx.listener(|this, _, window, cx| this.load_rows(false, window, cx)),
@@ -706,15 +777,19 @@ impl GridChanges {
                 .child("Header required · unquoted \\N means NULL");
         }
         bar = bar.child(ui::grow()).child(
-            ui::button("remote-discard", "Discard", ui::Variant::Ghost, idle).on_click(
-                cx.listener(|this, _, _, cx| {
-                    if this.run.is_none() {
-                        this.discard_edit(cx);
-                        this.status = "Edit discarded".into();
-                        this.error = None;
-                    }
-                }),
-            ),
+            ui::button(
+                "remote-discard",
+                "Discard",
+                ui::Variant::Ghost,
+                self.run.is_none(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.run.is_none() {
+                    this.discard_edit(cx);
+                    this.status = "Edit discarded".into();
+                    this.error = None;
+                }
+            })),
         );
         bar = if edit.review.is_some() {
             bar.child(

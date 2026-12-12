@@ -155,6 +155,30 @@ async fn main() -> Result<(), String> {
         let content: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(report).unwrap()).unwrap();
         assert_eq!(content["differences"].as_array().unwrap().len(), 3);
+        let batch = tokio::task::block_in_place(|| {
+            delimited::read_range(
+                &after,
+                false,
+                "9997-10001",
+                &result_files::Cancellation::default(),
+            )
+        })?;
+        assert_eq!((batch.first, batch.last, batch.total), (9997, 10001, 10001));
+        let selected = delimited::parse(batch.text.as_bytes(), false)?;
+        let target = Grid::Sqlite(&session);
+        assert!(target.browse("main", "shape_target").await?.is_empty());
+        target
+            .apply(grid_changes::Change {
+                namespace: "main".into(),
+                table: "shape_target".into(),
+                action: grid_changes::Action::Insert,
+                columns: selected.columns,
+                rows: selected.rows.clone(),
+            })
+            .await?;
+        let copied = target.browse("main", "shape_target").await?;
+        assert_eq!(copied.len(), 5);
+        assert!(selected.rows.iter().all(|row| copied.contains(row)));
         let script = root.path().join("inserts.sql");
         let written = tokio::task::block_in_place(|| {
             dataset::file_insert_script(

@@ -51,7 +51,7 @@ pub fn file_insert_script(
     let mut statement = Output::default();
     while let Some(record) = input.record()? {
         count += 1;
-        if count > 50_000_000 {
+        if count as u64 > MAX_ROWS {
             return Err("Choose a file with at most 50 million data rows".into());
         }
         let row = record

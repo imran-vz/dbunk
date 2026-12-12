@@ -1,36 +1,63 @@
 //! Small, fully reviewed imports. Reuse the streaming parser's quoted NULL
 //! semantics and bound input before creating the editable snapshot.
-use super::dataset::Dataset;
+use super::{
+    dataset::{self, Dataset},
+    result_files::Cancellation,
+};
 use crate::postgres::transfer::csv::{CsvCell, CsvOptions, Parser};
-use std::{collections::HashSet, io::Read, path::Path};
+use std::{collections::HashSet, path::Path};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
-const LIMIT: &str = "Select at most 1 MiB, 1000 rows and 100,000 cells for review";
+pub(super) const LIMIT: &str = "Select at most 1 MiB, 1000 rows and 100,000 cells for review";
+
+pub struct ReviewedInput {
+    pub text: String,
+    pub first: u64,
+    pub last: u64,
+    pub total: u64,
+}
+
+/// The row selector counts CSV records, not physical lines. Empty means
+/// all records, so the default never silently imports just the first batch.
+pub fn read_range(
+    path: &Path,
+    tab: bool,
+    selection: &str,
+    cancel: &Cancellation,
+) -> Result<ReviewedInput, String> {
+    let selection = selection.trim();
+    let range = if selection.is_empty() {
+        None
+    } else {
+        let (start, end) = selection.split_once('-').unwrap_or((selection, selection));
+        let parse = |part: &str| {
+            part.trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0 && n <= 50_000_000)
+                .ok_or("Use data rows such as 1-500, excluding the header")
+        };
+        let first = parse(start)?;
+        let last = parse(end)?;
+        if first > last || last - first >= 1000 {
+            return Err("Choose 1 to 1000 consecutive data rows".into());
+        }
+        Some(first..=last)
+    };
+    let first = range.as_ref().map_or(1, |r| *r.start());
+    let (data, total) = dataset::review_rows(path, tab, range, cancel)?;
+    let last = first + data.rows.len() as u64 - 1;
+    let text = editable(&data, tab)?;
+    Ok(ReviewedInput {
+        text,
+        first,
+        last,
+        total,
+    })
+}
 
 pub fn read_text(path: &Path, tab: bool) -> Result<String, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .map_err(|_| "Choose a readable CSV or TSV file")?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| "Cannot inspect the selected file")?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-        return Err(LIMIT.into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Could not read all rows")?;
-    let parsed = parse(&bytes, tab)?;
-    validate_editor_text(&parsed)?;
-    String::from_utf8(bytes).map_err(|_| "Use UTF-8 text".into())
+    read_range(path, tab, "", &Cancellation::default()).map(|batch| batch.text)
 }
 
 fn validate_editor_text(data: &Dataset) -> Result<(), String> {
@@ -172,5 +199,46 @@ mod tests {
             assert!(parse(text.as_bytes(), false).is_err());
         }
         assert!(parse(&vec![b'a'; MAX_BYTES + 1], false).is_err());
+    }
+
+    #[test]
+    fn ranges_count_logical_records_and_validate_the_complete_archive() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.csv.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(b"id,label\n1,\"two\nlines\"\n2,\\N\n3,\"\\N\"\n")
+            .unwrap();
+        for i in 4..=1002 {
+            writeln!(encoder, "{i},item").unwrap();
+        }
+        let mut bytes = encoder.finish().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let cancel = Cancellation::default();
+        let read = |s| read_range(&path, false, s, &cancel);
+        let batch = read("2-3").unwrap();
+        assert_eq!((batch.first, batch.last, batch.total), (2, 3, 1002));
+        assert_eq!(
+            parse(batch.text.as_bytes(), false).unwrap().rows,
+            [
+                vec![Some("2".into()), None],
+                vec![Some("3".into()), Some("\\N".into())],
+            ]
+        );
+        assert_eq!(read("1002").unwrap().last, 1002);
+        for invalid in ["", "1-1001", "10-9", "0", "1-", "1000-1003", "1-2-3"] {
+            assert!(read(invalid).is_err());
+        }
+        bytes.pop();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read("1").is_err());
+    }
+    #[test]
+    fn review_refuses_inconsistent_width_outside_the_requested_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.tsv");
+        std::fs::write(&path, "a\tb\n1\tok\n2\n").unwrap();
+        assert!(read_range(&path, true, "1", &Cancellation::default()).is_err());
     }
 }

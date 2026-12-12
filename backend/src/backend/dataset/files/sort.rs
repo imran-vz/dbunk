@@ -1,6 +1,6 @@
 //! External merge sort. At most one unnamed scratch file per occupied binary
 //! level. A merge reads two records at a time, independent of input size.
-use super::{check, Cancellation};
+use super::{check, Cancellation, MAX_ROWS};
 use crate::postgres::transfer::csv::{CsvCell, CsvOptions, MAX_COLUMNS, MAX_RECORD_BYTES};
 use std::{
     cmp::Ordering,
@@ -9,7 +9,6 @@ use std::{
 };
 
 const MAX_ENCODED: usize = MAX_RECORD_BYTES + 4 * MAX_COLUMNS;
-const MAX_ROWS: u64 = 50_000_000;
 const RUN_BYTES: usize = 16 * 1024 * 1024;
 const SCRATCH: &str = "Could not read or write private comparison data. Check temporary disk space";
 const DUPLICATE: &str = "The selected key does not uniquely identify each row";
