@@ -347,7 +347,7 @@ async fn diagnose_startup(
                 tls_detail(true, None, None, false, mode, verification),
             ));
             auth_started = Instant::now();
-            let tls = established_tls(&mut config);
+            let tls = established_tls(&mut config, spec);
             startup(&config, stream, tls, probe).await
         }
     } else {
@@ -374,6 +374,17 @@ fn finish_startup(
                 DiagnosisStageKind::Authentication,
                 auth_started,
             );
+        }
+        Ok(Err(error)) if kerberos::is_denied(&error) => {
+            confirm_handshake(report, handshake.take());
+            fail(
+                report,
+                DiagnosisStageKind::Authentication,
+                auth_started,
+                FailureKind::AuthenticationFailed,
+                kerberos::FAILURE,
+            );
+            return Ok(None);
         }
         Ok(Err(error)) => {
             let failure = connect_error::classify(&connect_error::view_of(&error), client_cert);

@@ -4,7 +4,7 @@ use super::{
     runner::{self, Request},
 };
 use crate::safety::policy::{assert_permitted, AuditDisposition, WriteIntent};
-use crate::{storage, AppState, DatabaseEngine};
+use crate::{storage, AppState, StoredConnection};
 
 pub(crate) async fn start(
     state: &AppState,
@@ -33,9 +33,10 @@ where
             .await
             .map_err(|_| PgToolJobError::invalid("connectionId", "Unable to load connection"))?
             .ok_or_else(|| PgToolJobError::invalid("connectionId", "Connection not found"))?;
-        if stored.engine() != DatabaseEngine::PostgreSQL {
+        let StoredConnection::PostgreSQL(pg) = &stored else {
             return Err(PgToolJobError::UnsupportedEngine);
-        }
+        };
+        runner::validate_tool_auth(pg)?;
         let connection = crate::app::find_connection(state, &connection_id)
             .await
             .map_err(|_| {

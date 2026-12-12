@@ -1,3 +1,4 @@
+mod kerberos;
 mod routing;
 pub(crate) use routing::{validate_routing, Routes, Target, Verdict, NO_MATCH, PROBE_FAILED};
 mod socket;
@@ -52,6 +53,7 @@ pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u1
 }
 
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
+    kerberos::validate_options(options)?;
     validate_routing(
         options.target_session_attrs.as_deref(),
         options.load_balance_hosts.as_deref(),
@@ -138,6 +140,17 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
+        if options.kerberos_service.is_some() {
+            if pg.ssh_tunnel.enabled {
+                return Err("PostgreSQL Kerberos requires a direct TCP connection".into());
+            }
+            kerberos::validate_target(
+                &ResolvedTls::from_postgres(pg),
+                &pg.host,
+                &pg.user,
+                &pg.password,
+            )?;
+        }
         if options.load_balance_hosts.as_deref() == Some("random")
             && (pg.host.starts_with('/') || pg.ssh_tunnel.enabled)
         {
@@ -161,6 +174,13 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
 /// SQLx 0.8 has no hostaddr, host selection or required channel binding.
 /// Do not open a weaker or different connection for legacy pool operations.
 pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
+    if pg
+        .driver_options
+        .as_ref()
+        .is_some_and(|options| options.kerberos_service.is_some())
+    {
+        return Err("PostgreSQL Kerberos requires the dedicated query driver".into());
+    }
     validate_connection(pg)?;
     let tls = ResolvedTls::from_postgres(pg);
     super::tls::validate_sqlx_mode(tls.mode)?;
@@ -501,5 +521,49 @@ mod tests {
         assert!(validate_sqlx(&pg).is_err());
         pg.ssh_tunnel.enabled = true;
         assert!(validate_connection(&pg).is_err());
+    }
+
+    #[test]
+    fn kerberos_requires_one_verified_server_and_a_passwordless_database_role() {
+        let mut pg = connection(Some(PgDriverOptions {
+            kerberos_service: Some("postgres".into()),
+            ..Default::default()
+        }));
+        pg.host = "db.example.test".into();
+        pg.tls_options = Some(PgTlsOptions {
+            mode: PgTlsMode::VerifyFull,
+            ..Default::default()
+        });
+        assert_eq!(validate_connection(&pg).is_ok(), cfg!(target_os = "macos"));
+        assert!(validate_sqlx(&pg).is_err());
+        for service in ["", "-postgres", "pg@db.example", "pg/host", "pg value"] {
+            let mut bad = pg.clone();
+            bad.driver_options.as_mut().unwrap().kerberos_service = Some(service.into());
+            assert!(validate_connection(&bad).is_err());
+        }
+        for bad_host in ["127.0.0.1", "::1", "localhost", "db_name.example", "a.b."] {
+            let mut bad = pg.clone();
+            bad.host = bad_host.into();
+            let spec = ResolvedPostgresConnectSpec::from_postgres(&bad);
+            assert!(Routes::new(&spec).is_err());
+        }
+        let edits: [fn(&mut PgStoredConnection); 8] = [
+            |pg| pg.password = "secret".into(),
+            |pg| pg.user.clear(),
+            |pg| pg.ssh_tunnel.enabled = true,
+            |pg| {
+                pg.driver_options.as_mut().unwrap().alternate_hosts =
+                    Some("db2.example.test".into())
+            },
+            |pg| pg.driver_options.as_mut().unwrap().channel_binding = Some("require".into()),
+            |pg| pg.tls_options.as_mut().unwrap().mode = PgTlsMode::VerifyCa,
+            |pg| pg.tls_options.as_mut().unwrap().server_name = Some("other.example.test".into()),
+            |pg| pg.tls_options.as_mut().unwrap().client_key_path = Some("cert.key".into()),
+        ];
+        for edit in edits {
+            let mut bad = pg.clone();
+            edit(&mut bad);
+            assert!(validate_connection(&bad).is_err());
+        }
     }
 }

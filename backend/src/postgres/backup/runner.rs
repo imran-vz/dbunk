@@ -215,12 +215,30 @@ impl Ready {
     }
 }
 
+pub(super) fn validate_tool_auth(pg: &PgStoredConnection) -> Result<(), PgToolJobError> {
+    if pg
+        .driver_options
+        .as_ref()
+        .is_some_and(|options| options.kerberos_service.is_some())
+    {
+        return Err(PgToolJobError::invalid(
+            "kerberosService",
+            "PostgreSQL backup and restore cannot enforce the dedicated Kerberos login policy",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(
     context: JobContext,
     connection: StoredConnection,
     request: Request,
 ) -> Result<Ready, PgToolJobError> {
     context.phase(PgToolJobPhase::Preflight)?;
+    let StoredConnection::PostgreSQL(pg) = &connection else {
+        return Err(PgToolJobError::UnsupportedEngine);
+    };
+    validate_tool_auth(pg)?;
     request.validate().await?;
     context.check_cancelled()?;
     let tool = request.tool();
@@ -257,9 +275,6 @@ pub(crate) async fn run(
         });
     }
     context.progress(None, None, Some(version));
-    let StoredConnection::PostgreSQL(pg) = &connection else {
-        return Err(PgToolJobError::UnsupportedEngine);
-    };
     context.phase(PgToolJobPhase::Running)?;
     let ready = match &request {
         Request::Backup(payload) => {
@@ -549,6 +564,7 @@ async fn connection_command(
     connection: &PgStoredConnection,
     binary: &Path,
 ) -> Result<(Command, tls::LibpqTlsMaterial), PgToolJobError> {
+    validate_tool_auth(connection)?;
     let mut command = std::process::Command::new(binary);
     connect_spec::validate_connection(connection)
         .map_err(|_| PgToolJobError::invalid("driver", "Invalid PostgreSQL connection policy"))?;
@@ -1236,6 +1252,23 @@ mod tests {
         for forbidden in ["secret", "/private", "TLS-KEY", "INSERT"] {
             assert!(!message.contains(forbidden));
         }
+    }
+
+    #[tokio::test]
+    async fn tools_reject_ticket_profiles_before_resolving_a_host() {
+        let StoredConnection::PostgreSQL(mut pg) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        pg.driver_options = Some(crate::PgDriverOptions {
+            kerberos_service: Some("postgres".into()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            connection_command(&pg, Path::new("pg_dump")).await,
+            Err(PgToolJobError::InvalidRequest { field, .. }) if field == "kerberosService"
+        ));
     }
 
     #[tokio::test]

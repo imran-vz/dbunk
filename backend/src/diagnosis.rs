@@ -26,6 +26,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::postgres::connect_error::{self, ConnectFailure};
 use crate::postgres::connect_spec::{self, ResolvedPostgresConnectSpec};
+use crate::postgres::dedicated::kerberos;
 use crate::postgres::tls::{self, PoolHostnameVerification};
 use crate::{
     dispatch, postgres::connect_spec::DEFAULT_CONNECT_TIMEOUT, tunnel, CredentialStorageMode,
@@ -488,12 +489,15 @@ impl<S: tokio_postgres::tls::TlsStream + Unpin> TlsConnect<S> for EstablishedTls
     }
 }
 
-fn established_tls(config: &mut tokio_postgres::Config) -> EstablishedTls {
+fn established_tls(
+    config: &mut tokio_postgres::Config,
+    spec: &ResolvedPostgresConnectSpec,
+) -> kerberos::Connector<EstablishedTls> {
     use tokio_postgres::config::{SslMode, SslNegotiation};
     config
         .ssl_mode(SslMode::Require)
         .ssl_negotiation(SslNegotiation::Direct);
-    EstablishedTls
+    kerberos::Connector::new(EstablishedTls, spec)
 }
 
 async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) {
@@ -841,7 +845,7 @@ async fn diagnose_startup(
                             elapsed_ms(tls_started),
                             tls_detail(true, None, None, false, mode, pool_hostname_verification),
                         ));
-                        let tls = established_tls(&mut config);
+                        let tls = established_tls(&mut config, spec);
                         connect_startup(&config, tls_stream, tls, connect_timeout).await
                     }
                     Ok(Err(error)) => {
@@ -900,6 +904,16 @@ fn finish_startup(
                 started,
                 FailureKind::TimedOut,
                 "Server did not complete startup in time".into(),
+            );
+            return None;
+        }
+        Err(StartupError::Postgres(error)) if kerberos::is_denied(&error) => {
+            confirm_handshake(report, handshake.take());
+            report.fail(
+                DiagnosisStageKind::Authentication,
+                started,
+                FailureKind::AuthenticationFailed,
+                kerberos::FAILURE.into(),
             );
             return None;
         }

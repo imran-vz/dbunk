@@ -113,6 +113,10 @@ pub(crate) struct Routes<'a> {
 impl<'a> Routes<'a> {
     pub(crate) fn new(spec: &'a Spec) -> Result<Self, String> {
         let options = &spec.driver_options;
+        if options.kerberos_service.is_some() {
+            super::kerberos::validate_options(options)?;
+            super::kerberos::validate_target(&spec.tls, &spec.host, &spec.user, &spec.password)?;
+        }
         let target = validate_routing(
             options.target_session_attrs.as_deref(),
             options.load_balance_hosts.as_deref(),

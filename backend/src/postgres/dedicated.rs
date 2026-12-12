@@ -22,6 +22,7 @@ use super::options::driver_option_sql;
 use super::tls;
 use crate::{ConnectionPooling, TlsFailureKind};
 
+pub(crate) mod kerberos;
 mod pooling;
 #[cfg(test)]
 pub(crate) mod routing_tests;
@@ -462,8 +463,9 @@ async fn authenticate_once(
                 &mut make,
                 &selected.tls.server_name,
             );
+            let tls = kerberos::Connector::new(ObservedTls::new(connector, wire.clone()), selected);
             let (client, connection) = config
-                .connect_raw(socket, ObservedTls::new(connector, wire.clone()))
+                .connect_raw(socket, tls)
                 .await
                 .map_err(|error| classify(&error, client_cert))?;
             (client, spawn_driver(connection, notices, reported.clone()))
@@ -533,6 +535,9 @@ pub(super) async fn tool_target(
 /// Authentication and database errors keep their SQLSTATE; TLS failures
 /// become `Tls`; everything socket-shaped stays `ConnectionLost`.
 fn classify(error: &tokio_postgres::Error, client_cert_configured: bool) -> DedicatedError {
+    if kerberos::is_denied(error) {
+        return selection_error(kerberos::FAILURE);
+    }
     let view = connect_error::view_of(error);
     match connect_error::classify(&view, client_cert_configured) {
         ConnectFailure::Tls(kind) => DedicatedError::Tls {
@@ -660,7 +665,7 @@ async fn with_deadline<T>(
     future: impl std::future::Future<Output = Result<T, DedicatedError>>,
 ) -> Result<T, DedicatedError> {
     let timeout = spec.connect_timeout.or_else(|| {
-        spec.has_target()
+        (spec.has_target() || spec.driver_options.kerberos_service.is_some())
             .then_some(connect_spec::DEFAULT_CONNECT_TIMEOUT)
     });
     match timeout {
