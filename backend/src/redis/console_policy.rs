@@ -44,6 +44,58 @@ const READ_COMMANDS: &[&str] = &[
 /// connections refuse them.
 const READ_SCRIPTS: &[&str] = &["EVAL_RO", "EVALSHA_RO", "FCALL_RO"];
 
+/// Single-key module reads with fixed-size replies or at most one scalar
+/// per argument. The console caps the argument count before classification.
+/// Range reads additionally require a bounded COUNT below. Deliberately
+/// exclude TS.MRANGE, TS.INFO (labels/rules), TOPK.LIST and dump commands.
+#[rustfmt::skip]
+pub(crate) fn single_key_module_read(head: &str) -> bool {
+    matches!(head,
+        "TS.GET" | "TS.RANGE" | "TS.REVRANGE"
+        | "BF.INFO" | "BF.CARD" | "BF.EXISTS" | "BF.MEXISTS"
+        | "CF.INFO" | "CF.COUNT" | "CF.EXISTS" | "CF.MEXISTS"
+        | "CMS.INFO" | "CMS.QUERY"
+        | "TOPK.INFO" | "TOPK.QUERY" | "TOPK.COUNT"
+        | "TDIGEST.INFO" | "TDIGEST.MIN" | "TDIGEST.MAX" | "TDIGEST.QUANTILE"
+        | "TDIGEST.CDF" | "TDIGEST.RANK" | "TDIGEST.REVRANK" | "TDIGEST.BYRANK"
+        | "TDIGEST.BYREVRANK" | "TDIGEST.TRIMMED_MEAN"
+    )
+}
+
+/// Skip the key and timestamps. A COUNT following AGGREGATION is a
+/// reducer name, not a sample limit. Never trust duplicate limits.
+fn bounded_samples(tokens: &[String]) -> bool {
+    // Older module versions scan the key for COUNT too, and can mistake
+    // the starting timestamp for the sample limit. REDUCE belongs to
+    // multi-series queries and can consume COUNT as a reducer name.
+    if tokens.len() < 6
+        || (tokens[1].eq_ignore_ascii_case("COUNT") && tokens[2] != "-")
+        || tokens[2..].iter().any(|arg| {
+            !arg.bytes().all(|b| b.is_ascii_graphic()) || arg.eq_ignore_ascii_case("REDUCE")
+        })
+    {
+        return false;
+    }
+    let mut bounded = false;
+    for (index, arg) in tokens.iter().enumerate().skip(4) {
+        if !arg.eq_ignore_ascii_case("COUNT")
+            || (index > 4 && tokens[index - 1].eq_ignore_ascii_case("AGGREGATION"))
+        {
+            continue;
+        }
+        if bounded
+            || !tokens.get(index + 1).is_some_and(|limit| {
+                limit.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(limit.parse::<u32>(), Ok(1..=10_000))
+            })
+        {
+            return false;
+        }
+        bounded = true;
+    }
+    bounded
+}
+
 /// Read-only subcommands of container commands, as `"CONTAINER SUB"`.
 #[rustfmt::skip]
 const READ_SUBCOMMANDS: &[&str] = &[
@@ -118,6 +170,14 @@ pub fn classify(tokens: &[String]) -> ConsoleCommand {
     if READ_COMMANDS.contains(&head.as_str()) {
         return ConsoleCommand::Read;
     }
+    if first.is_ascii() && single_key_module_read(&head) {
+        if matches!(head.as_str(), "TS.RANGE" | "TS.REVRANGE") && !bounded_samples(tokens) {
+            return ConsoleCommand::Refused(format!(
+                "{head} needs one COUNT from 1 to 10000 to limit the sample reply"
+            ));
+        }
+        return ConsoleCommand::Read;
+    }
     if READ_SCRIPTS.contains(&head.as_str()) {
         return ConsoleCommand::ReadScript;
     }
@@ -163,6 +223,52 @@ mod tests {
         assert_eq!(classify(&tokens("OBJECT")), ConsoleCommand::Write);
         assert_eq!(classify(&tokens("EVAL return 1 0")), ConsoleCommand::Write);
         assert_eq!(classify(&tokens("FUTURECMD x")), ConsoleCommand::Write);
+    }
+
+    #[test]
+    fn module_reads_do_not_grant_writes_or_unbounded_key_searches() {
+        for text in [
+            "bf.mexists f a b",
+            "CF.COUNT filter a",
+            "CMS.QUERY counts a b",
+            "TOPK.INFO top",
+            "TDIGEST.QUANTILE latencies 0.5 0.99",
+            "TS.GET metrics LATEST",
+            "TS.REVRANGE count - + count 1",
+            "TS.RANGE k - + FILTER_BY_VALUE 1 2 COUNT 100 AGGREGATION COUNT 1000",
+        ] {
+            assert_eq!(classify(&tokens(text)), ConsoleCommand::Read, "{text}");
+        }
+        for text in [
+            "TS.ADD k * 42",
+            "TS.MRANGE - + COUNT 1 FILTER a=b",
+            "TS.INFO k DEBUG",
+            "BF.ADD f a",
+            "CF.DEL f a",
+            "CMS.INCRBY c a 1",
+            "TOPK.LIST t",
+            "TDIGEST.RESET d",
+            "BF.SCANDUMP f 0",
+            "BF.EXIſTS f a",
+        ] {
+            assert_eq!(classify(&tokens(text)), ConsoleCommand::Write, "{text}");
+        }
+        for text in [
+            "TS.REVRANGE COUNT 1 +",
+            "TS.RANGE COUNT 1000000 + COUNT 1",
+            "TS.RANGE k - + REDUCE COUNT 1",
+            "TS.RANGE k - + COUNT\0 1000000 COUNT 1",
+            "TS.RANGE k - + AGGREGATION COUNT 20",
+            "TS.RANGE k - + COUNT 1 COUNT 99999",
+            "TS.RANGE k - + COUNT 0",
+            "TS.RANGE k - + COUNT -1",
+            "TS.REVRANGE k - + COUNT 10001",
+        ] {
+            assert!(
+                matches!(classify(&tokens(text)), ConsoleCommand::Refused(_)),
+                "{text}"
+            );
+        }
     }
 
     #[test]

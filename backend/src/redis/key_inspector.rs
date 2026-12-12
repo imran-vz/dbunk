@@ -13,6 +13,8 @@ use crate::redis::connection;
 use crate::redis::value::{self, SerializedValue};
 use crate::RedisStoredConnection;
 
+pub(crate) mod modules;
+
 // ---------------------------------------------------------------------------
 // Metadata
 // ---------------------------------------------------------------------------
@@ -27,8 +29,7 @@ pub struct KeyPayload {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyMetadata {
-    /// `string`/`hash`/`list`/`set`/`zset`/`stream`/`none` (when the
-    /// key doesn't exist).
+    /// Built-in or module type name, or `none` when the key doesn't exist.
     pub r#type: String,
     /// Seconds until expiry. `-1` = no expiry; `-2` = key missing.
     pub ttl_seconds: i64,

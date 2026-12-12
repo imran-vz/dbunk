@@ -169,6 +169,7 @@ pub(crate) fn target(head: &str, args: &[Vec<u8>]) -> Result<Target, &'static st
             .unwrap_or_default()
     };
     match head {
+        name if crate::redis::console_policy::single_key_module_read(name) => one(1),
         "DBSIZE" if args.len() == 1 => Ok(Target::Size),
         "SCAN" => Ok(Target::Scan),
         "KEYS" => Err("Use SCAN to page through all Redis Cluster primaries"),
@@ -392,6 +393,20 @@ mod tests {
             .map(|s| s.as_bytes().to_vec())
             .collect::<Vec<_>>();
         target(text.split_whitespace().next().unwrap(), &tokens)
+    }
+
+    #[test]
+    fn module_inspection_routes_only_the_key_even_when_items_hash_elsewhere() {
+        for input in [
+            "TS.REVRANGE foo - + COUNT 10",
+            "CMS.QUERY foo a b c",
+            "BF.MEXISTS foo bar baz",
+            "TDIGEST.INFO foo",
+        ] {
+            assert_eq!(route(input), Ok(Target::Slot(slot(b"foo"))), "{input}");
+        }
+        assert_eq!(route("BF.MEXISTS"), Err(INVALID));
+        assert_eq!(route("CMS.MERGE foo 2 bar baz"), Ok(Target::Lookup));
     }
 
     #[test]

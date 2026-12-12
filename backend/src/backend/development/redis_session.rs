@@ -151,12 +151,17 @@ pub enum RedisConsoleOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedisKeyValue {
     Missing,
-    String { value: RedisValue, total_bytes: u64 },
+    String {
+        value: RedisValue,
+        total_bytes: u64,
+    },
     Hash(Vec<(RedisValue, RedisValue)>),
     List(Vec<RedisValue>),
     Set(Vec<RedisValue>),
     SortedSet(Vec<(RedisValue, f64)>),
     Stream(Vec<(String, Vec<(RedisValue, RedisValue)>)>),
+    /// Read-only module statistics, or timestamp/value pairs newest first.
+    Module(Vec<(RedisValue, RedisValue)>),
     Json(RedisJsonDocument),
     Unsupported(String),
 }
@@ -1220,9 +1225,21 @@ async fn inspect_on(
             )
         }
         other if json::is_json(other) => json::read(connection, epoch, db, key).await?,
-        other => RedisKeyValue::Unsupported(format!(
-            "The {other} type has no viewer yet; use the console"
-        )),
+        other => {
+            use key_inspector::modules::{inspect, Preview};
+            match inspect(connection, other, &key, REDIS_INSPECT_ITEMS).await? {
+                Preview::Rows { rows, truncated } => {
+                    longer = truncated;
+                    RedisKeyValue::Module(bound_pairs(rows, &mut budget))
+                }
+                Preview::Unavailable(command) => RedisKeyValue::Unsupported(format!(
+                    "Could not read {command}. Check module availability, key type and access"
+                )),
+                Preview::Unknown => RedisKeyValue::Unsupported(format!(
+                    "The {other} type has no viewer yet; use the console"
+                )),
+            }
+        }
     };
     Ok(RedisKeyInspection {
         kind: metadata.r#type,
