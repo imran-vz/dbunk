@@ -196,13 +196,13 @@ async fn main() -> Result<(), String> {
                 .len(),
             2
         );
-        session.execute(session.ticket(),"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001) INSERT INTO items SELECT i,hex(zeroblob(512)) FROM n".into(),true).await.map_err(|e|e.to_string())?;
-        let emit = |path: &std::path::Path, gzip| {
+        session.execute(session.ticket(),"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001) INSERT INTO items SELECT i,hex(zeroblob(384)) || replace(hex(zeroblob(128)),'0','&') FROM n".into(),true).await.map_err(|e|e.to_string())?;
+        let emit = |path: &std::path::Path, format, gzip| {
             tokio::task::block_in_place(|| {
                 table_stream::export(
                     &tokio::runtime::Handle::current(),
                     path,
-                    table_stream::Format::Csv,
+                    format,
                     gzip,
                     &result_files::Cancellation::default(),
                     |sink| async {
@@ -217,15 +217,23 @@ async fn main() -> Result<(), String> {
         let before = root.path().join("original.csv");
         let after = root.path().join("edited.csv.gz");
         let report = root.path().join("comparison.json");
-        let export = emit(&before, false)?;
+        let export = emit(&before, table_stream::Format::Csv, false)?;
         assert_eq!(export.rows, 10001);
         assert!(export.bytes > 8 * 1024 * 1024);
         session.execute(session.ticket(),"DELETE FROM items WHERE id = 2; UPDATE items SET label=NULL WHERE id=9999; INSERT INTO items VALUES (50000,'new')".into(),true).await.map_err(|e|e.to_string())?;
-        assert_eq!(emit(&after, true)?.rows, 10001);
+        assert_eq!(emit(&after, table_stream::Format::Csv, true)?.rows, 10001);
+        let streamed_book = root.path().join("streamed.xlsx");
+        assert_eq!(
+            emit(&streamed_book, table_stream::Format::Xlsx, false)?.rows,
+            10001
+        );
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&streamed_book).unwrap()).unwrap();
+        assert!(archive.by_name("xl/worksheets/sheet1.xml").unwrap().size() > 16 * 1024 * 1024);
         let diff = tokio::task::block_in_place(|| {
             dataset::compare_files(
                 &before,
-                &after,
+                &streamed_book,
                 &["id".into()],
                 false,
                 &report,
@@ -324,7 +332,14 @@ async fn main() -> Result<(), String> {
                 &token,
             )?;
             assert_eq!((report.unchanged, report.missing), (5, 1));
-            dataset::missing_rows(&runtime, &newer, &pin, &keys, &token)
+            dataset::select_rows(
+                &runtime,
+                &newer,
+                &pin,
+                &keys,
+                dataset::TableSubset::SourceOnly,
+                &token,
+            )
         })?;
         assert_eq!(missing.rows(), 1);
         session
@@ -373,7 +388,7 @@ async fn main() -> Result<(), String> {
                 grid_changes::Driver::SQLite(session.clone()),
                 "main",
                 "shape_target",
-                &after,
+                &streamed_book,
                 10001,
             )
         })?;
@@ -619,6 +634,9 @@ async fn main() -> Result<(), String> {
         }
     }
     if kind.starts_with("redis") || kind == "sentinel" {
+        if let Ok(peers) = env::var("DBUNK_REDIS_PEERS") {
+            extra["options"]["redisPeers"] = json!(peers);
+        }
         extra["options"]["redisClientName"] = json!("dbunk-redis-probe");
         extra["options"]["redisConnectTimeoutMs"] = json!(20000);
         extra["options"]["redisCommandTimeoutMs"] = json!(12500);
@@ -797,6 +815,46 @@ async fn main() -> Result<(), String> {
             .remove("serverName");
         form["options"]["cassandraPeers"] = json!(format!("10.0.0.2=127.0.0.1:{port}@localhost"));
     }
+    if kind == "mysql" {
+        let path = root.path().join("server.pem");
+        std::fs::copy(env::var("DBUNK_MYSQL_KEY").unwrap(), &path).map_err(|e| e.to_string())?;
+        form["options"]["mysqlNoKeyRetrieval"] = json!(true);
+        for user in ["dbunk", "dbunk_sha"] {
+            let mut trial = form.clone();
+            trial["user"] = json!(user);
+            let login =
+                |data| backend.test_development_engine_connection(None, data, secret.clone());
+            let settings = |data| serde_json::from_value(data).map_err(|e| e.to_string());
+            let refused = login(settings(trial.clone())?).await?;
+            assert!(
+                matches!(refused, DevelopmentConnectionTest::Failed { .. }),
+                "unexpected unpinned MySQL login {user}: {refused:?}"
+            );
+            trial["options"]["mysqlServerKey"] = json!(path);
+            let accepted = login(settings(trial.clone())?).await?;
+            assert!(
+                matches!(accepted, DevelopmentConnectionTest::Reachable { .. }),
+                "pinned MySQL login {user}: {accepted:?}"
+            );
+            if user == "dbunk_sha" {
+                trial["options"]["mysqlNoKeyRetrieval"] = json!(false);
+                trial["options"]["mysqlServerKey"] = json!(null);
+                let retrieved = login(settings(trial)?).await?;
+                assert!(
+                    matches!(retrieved, DevelopmentConnectionTest::Reachable { .. }),
+                    "retrieved MySQL login: {retrieved:?}"
+                );
+            }
+        }
+        form["options"]["mysqlServerKey"] = json!(path);
+    }
+    if kind == "mariadb" {
+        let probe = serde_json::from_value(form.clone()).map_err(|e| e.to_string())?;
+        let denied = backend
+            .test_development_engine_connection(None, probe, Uuid::new_v4().to_string())
+            .await?;
+        assert!(matches!(denied, DevelopmentConnectionTest::Failed { .. }));
+    }
     let form: DevelopmentEngineConnection =
         serde_json::from_value(form).map_err(|e| e.to_string())?;
     let sentinel = if kind == "sqlserver-ae" {
@@ -819,6 +877,20 @@ async fn main() -> Result<(), String> {
     }
     match settings {
         DevelopmentEngineConnection::MySQL(_) => {
+            if kind == "mysql" {
+                // Change just the PEM bytes. The same mathematical key would
+                // authenticate, but a saved identity must not follow rotation.
+                let path = root.path().join("server.pem");
+                let key = std::fs::read(&path).unwrap();
+                let mut changed = key.clone();
+                changed.push(b'\n');
+                std::fs::write(&path, &changed).unwrap();
+                let blocked = backend
+                    .health_check_development_connection(id_conn.clone())
+                    .await?;
+                assert!(matches!(blocked, DevelopmentConnectionTest::Failed { .. }));
+                std::fs::write(&path, key).unwrap();
+            }
             if kind == "mysql-failover" {
                 assert!(matches!(
                     backend
@@ -1337,6 +1409,40 @@ async fn main() -> Result<(), String> {
                 }
                 assert_eq!(state[6].as_deref(), Some("3"));
                 assert_eq!(state[7].as_deref(), Some("77"));
+                for (sql, checks) in [
+                    ("SELECT varPopState(toFloat32(number)), kurtPopState(number), covarSampState(number,2*number), corrState(number,2*number), varPopStableState(number), corrStableState(number,2*number), simpleLinearRegressionState(number,2*number), toUInt8(91) FROM numbers(3)",
+                    &[("sumSquares",5.),("sumFourth",17.),("sumXY",10.),("sumYY",20.),("m2",2.),("coMoment",4.),("sumXX",5.)][..]),
+                    ("SELECT avgWeightedState(number,number+1), anyHeavyState(toUInt8(7)), groupBitOrState(toUInt16(number)), groupBitAndState(toUInt8(number+1)), groupBitXorState(number), toUInt8(91) FROM numbers(3)",
+                    &[("weightedSum",8.),("counter",3.),("bitOr",3.),("bitAnd",0.),("bitXor",3.)][..])
+                ] {
+                    let ClickHouseQueryOutcome::Rows(states) = session.query(sql,true,&id()).await.map_err(|e|format!("Native statistics {sql}: {}",e.message))? else{return Err("Missing statistics states".into())};
+                    for (index, (field, expected)) in checks.iter().enumerate() {
+                        let value: serde_json::Value = serde_json::from_str(states.rows[0][index].as_deref().unwrap()).unwrap();
+                        assert_eq!(value[field].as_f64(),Some(*expected),"{field}: {value}");
+                    }
+                    assert_eq!(states.rows[0][checks.len()].as_deref(),Some("91"));
+                }
+                let nullable = "SELECT countIfState(number>0), sumIfState(number,number>0), argMaxState(toNullable(toString(number)),number), minState(CAST(NULL AS Nullable(UInt64))), uniqExactState(toNullable(number)), groupArrayState(toNullable(number)), toUInt8(91) FROM numbers(3)";
+                let ClickHouseQueryOutcome::Rows(states) = session
+                    .query(nullable, true, &id())
+                    .await
+                    .map_err(|e| format!("Native nullable aggregates: {}", e.message))?
+                else {
+                    return Err("Missing nullable states".into());
+                };
+                let state_at = |column: usize| {
+                    serde_json::from_str::<serde_json::Value>(
+                        states.rows[0][column].as_deref().unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(state_at(0)["count"], 2);
+                assert_eq!(state_at(1)["sum"], 3);
+                assert_eq!(state_at(2)["argMax"], "2");
+                assert_eq!(state_at(3)["empty"], true);
+                assert_eq!(state_at(4)["uniqExact"].as_array().unwrap().len(), 3);
+                assert_eq!(state_at(5)["groupArray"].as_array().unwrap().len(), 3);
+                assert_eq!(states.rows[0][6].as_deref(), Some("91"));
                 let dense = "SELECT uniqHLL12State(number), uniqCombinedState(12)(number), uniqCombined64State(12)(number), uniqCombinedState(12)(toString(number)), argMinState(toString(number),number), argMaxState(number,toString(number)), toUInt8(91) FROM numbers(1024)";
                 let medium = "SELECT uniqCombinedState(number),uniqCombined64State(number),toUInt8(91) FROM numbers(25)";
                 for (sql, key, length, fields) in
@@ -1712,6 +1818,42 @@ async fn main() -> Result<(), String> {
             } else {
                 "SQL Server"
             };
+            if kind == "cassandra" {
+                for ddl in [
+                    "CREATE KEYSPACE dbunk_target WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
+                    "CREATE TABLE dbunk.events (tenant int, seq int, note text STATIC, payload text, PRIMARY KEY(tenant,seq))",
+                    "CREATE CUSTOM INDEX ix_payload ON dbunk.events(payload) USING 'StorageAttachedIndex'",
+                    "CREATE TABLE dbunk_target.events (tenant int, seq int, payload text, PRIMARY KEY(tenant,seq))"
+                ] {
+                    remote_ddl(&session,ddl).await?;
+                }
+                let left = session.structure("dbunk", "events", &id()).await?;
+                let right = session.structure("dbunk_target", "events", &id()).await?;
+                let preview = structure_diff::compare(
+                    &Snapshot::tabular(engine, "dbunk", "events", &left)?,
+                    &Snapshot::tabular(engine, "dbunk_target", "events", &right)?,
+                )?
+                .migration
+                .ok_or("No Cassandra static column or index preview")?;
+                assert!(
+                    preview.contains("text STATIC") && preview.contains("StorageAttachedIndex"),
+                    "{preview}"
+                );
+                for statement in preview.lines() {
+                    remote_ddl(&session, statement).await?;
+                }
+                let after = session.structure("dbunk_target", "events", &id()).await?;
+                assert!(after
+                    .columns
+                    .iter()
+                    .any(|c| c.name == "note" && c.type_name == "text STATIC"));
+                assert!(structure_diff::compare(
+                    &Snapshot::tabular(engine, "dbunk", "events", &left)?,
+                    &Snapshot::tabular(engine, "dbunk_target", "events", &after)?,
+                )?
+                .migration
+                .is_none());
+            }
             if engine == "SQL Server" {
                 let QueryOutcome::Results(results) = session
                     .query("SELECT APP_NAME(), @@LOCK_TIMEOUT", None, &id())
@@ -1768,7 +1910,7 @@ async fn main() -> Result<(), String> {
             );
             if engine == "SQL Server" {
                 let wider = format!("{table}_wider");
-                remote_ddl(&session,&format!("CREATE TABLE {db}.{wider}(id int PRIMARY KEY,label nvarchar(60) NULL,amount decimal(18,2) NULL)")).await?;
+                remote_ddl(&session,&format!("CREATE TABLE {db}.{wider}(id int PRIMARY KEY,label nvarchar(60) NULL,amount decimal(18,4) NULL)")).await?;
                 remote_ddl(
                     &session,
                     &format!("ALTER TABLE {db}.{target} ADD amount decimal(10,2) NULL"),
@@ -1789,13 +1931,13 @@ async fn main() -> Result<(), String> {
                     )?,
                 )?;
                 let sql = diff.migration.ok_or("No SQL Server widening suggestion")?;
-                assert!(sql.contains("ALTER COLUMN [amount] decimal(18,2) NULL"));
+                assert!(sql.contains("ALTER COLUMN [amount] decimal(18,4) NULL"));
                 remote_ddl(&session, &sql).await?;
                 let shape = session.structure(db, &target, &id()).await?;
                 assert!(shape
                     .columns
                     .iter()
-                    .any(|c| c.name == "amount" && c.type_name.contains("decimal(18,2)")));
+                    .any(|c| c.name == "amount" && c.type_name.contains("decimal(18,4)")));
                 remote_ddl(&session,&format!("CREATE NONCLUSTERED INDEX ix_amount ON {db}.{wider}(amount DESC) INCLUDE (id)")).await?;
                 let diff = structure_diff::compare(
                     &Snapshot::tabular(
@@ -1923,7 +2065,7 @@ async fn main() -> Result<(), String> {
                     )?,
                 )?;
                 let ddl = diff.migration.ok_or("Missing PostgreSQL migration")?;
-                assert!(ddl.contains("TYPE pg_catalog.numeric(18,2)"));
+                assert!(ddl.contains("TYPE pg_catalog.numeric(18,4)"));
                 assert!(ddl.contains("ix_amount") && ddl.contains("qty_ok"), "{ddl}");
                 assert!(
                     ddl.contains("ix_hash")
@@ -2256,7 +2398,8 @@ fn import_generated(
     let (format, name) = match &driver {
         grid_changes::Driver::MySql(..) => (table_stream::Format::Parquet, "stream.parquet"),
         grid_changes::Driver::ClickHouse(..) => (table_stream::Format::Xml, "stream.xml.gz"),
-        _ => (table_stream::Format::JsonLines, "stream.jsonl.gz"),
+        grid_changes::Driver::SQLite(..) => (table_stream::Format::Xlsx, "stream.xlsx"),
+        grid_changes::Driver::Remote(..) => (table_stream::Format::Json, "stream.json.gz"),
     };
     let path = root.path().join(name);
     tokio::task::block_in_place(|| {

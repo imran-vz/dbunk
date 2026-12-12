@@ -6,6 +6,7 @@ SQL Server requires --accept-sql-server-eula. No existing server or volume is re
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import os
 import re
@@ -250,6 +251,18 @@ def mysql_route(binary, primary, env, secret):
 
 
 def run(kind, binary):
+    with contextlib.ExitStack() as sockets:
+        run_isolated(kind, binary, sockets)
+
+
+def run_isolated(kind, binary, sockets):
+    def reserved_port():
+        # Hold the advertised port so a missing translation cannot reach an
+        # existing database. Only the Docker-assigned destination may answer.
+        sock = sockets.enter_context(socket.socket())
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
     image, ports, probes = CASES[kind]
     mutual = kind.endswith("-mtls")
     if mutual:
@@ -318,15 +331,11 @@ def run(kind, binary):
         variables = {"CLICKHOUSE_USER": "dbunk", "CLICKHOUSE_PASSWORD": secret}
         cmd = ["--", "--max_server_memory_usage=1610612736"]
     elif kind == "sentinel":
-        # Use the same private primary port on both sides of Docker so Sentinel's
-        # advertised address works in the container and on the test host.
-        with socket.socket() as sock, socket.socket() as spare:
-            sock.bind(("127.0.0.1", 0))
-            spare.bind(("127.0.0.1", 0))
-            primary = sock.getsockname()[1]
-            replacement = spare.getsockname()[1]
+        primary = reserved_port()
+        replacement = reserved_port()
+        ports = [*ports, primary, replacement]
         env["DBUNK_NEXT_PRIMARY"] = str(replacement)
-        flags += ["-p", f"127.0.0.1:{replacement}:{replacement}"]
+        flags += ["-p", f"127.0.0.1::{replacement}"]
         env["DBUNK_SENTINEL_SECRET"] = secrets.token_hex(20)
         variables = {
             "PRIMARY_PORT": str(primary),
@@ -334,7 +343,7 @@ def run(kind, binary):
             "PRIMARY_PASSWORD": secret,
             "SENTINEL_PASSWORD": env["DBUNK_SENTINEL_SECRET"],
         }
-        flags += ["-p", f"127.0.0.1:{primary}:{primary}", "--entrypoint", "sh"]
+        flags += ["-p", f"127.0.0.1::{primary}", "--entrypoint", "sh"]
         cmd = [
             "-ec",
             """redis-server --port "$PRIMARY_PORT" --requirepass "$PRIMARY_PASSWORD" --daemonize yes
@@ -613,7 +622,7 @@ client_encryption_options:
                     "-v",
                     "ON_ERROR_STOP=1",
                     "-c",
-                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text,score integer DEFAULT 7,tags text[]); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0); "
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,4),label text,score integer DEFAULT 7,tags text[]); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0 AND id < 100); "
                     "CREATE TABLE public.stream_source AS SELECT id, CASE WHEN id % 2 = 0 THEN '雪' END AS label FROM generate_series(1,50001) AS id; "
                     "CREATE TABLE public.stream_target(id int PRIMARY KEY, label text); "
                     "CREATE TABLE public.stream_copy(id int PRIMARY KEY, label text); "
@@ -643,6 +652,27 @@ client_encryption_options:
                     "sh",
                     "-ec",
                     'sed -i "1i hostnossl postgres dbunk all reject" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"',
+                )
+            if kind == "mysql":
+                # Test both the default caching_sha2 account and a server
+                # that switches plugins after the initial greeting.
+                public = Path(tmp) / "mysql-public.pem"
+                docker("cp", container + ":/var/lib/mysql/public_key.pem", str(public))
+                env["DBUNK_MYSQL_KEY"] = str(public)
+                docker(
+                    "exec",
+                    container,
+                    "sh",
+                    "-ec",
+                    """MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "CREATE USER 'dbunk_sha'@'%' IDENTIFIED WITH sha256_password BY '$MYSQL_PASSWORD'; GRANT SELECT ON dbunk.* TO 'dbunk_sha'@'%'; FLUSH PRIVILEGES" """,
+                )
+            if kind == "mariadb":
+                docker(
+                    "exec",
+                    container,
+                    "sh",
+                    "-ec",
+                    """MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mariadb -u root -e "INSTALL SONAME 'auth_ed25519'; ALTER USER 'dbunk'@'%' IDENTIFIED VIA ed25519 USING PASSWORD('$MYSQL_PASSWORD')" """,
                 )
             if kind == "mysql-tls" and mutual:
                 docker(
@@ -709,7 +739,14 @@ client_encryption_options:
                     time.sleep(0.5)
                 else:
                     raise RuntimeError("Redis Cluster did not converge")
+            if kind == "sentinel":
+                env["DBUNK_REDIS_PEERS"] = ",".join(
+                    f"127.0.0.1:{port}=127.0.0.1:{published}"
+                    for port, published in zip(ports[1:], mapped[1:], strict=True)
+                )
             if kind == "redis-cluster":
+                announced = reserved_port()
+                env["DBUNK_REDIS_PEERS"] = f"127.0.0.1:{announced}=127.0.0.1:{mapped[0]}"
                 docker(
                     "exec",
                     container,
@@ -717,7 +754,7 @@ client_encryption_options:
                     "CONFIG",
                     "SET",
                     "cluster-announce-port",
-                    mapped[0],
+                    str(announced),
                 )
                 docker(
                     "exec",
