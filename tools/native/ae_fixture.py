@@ -70,7 +70,7 @@ def prepare(directory, port, env, secret):
         "",
         "sql",
         "dbunk-fixture",
-        "8192",
+        "4096",
         "30",
     ]
     frames = b"".join(struct.pack(">I", len(f)) + f for f in map(str.encode, fields))
