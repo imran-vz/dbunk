@@ -94,6 +94,7 @@ pub struct ResultGrid {
     export_focus: FocusHandle,
     model: ResultModel,
     table: Option<Rc<BrowseTableResult>>,
+    column_kinds: Vec<render::CellKind>,
     views: Vec<GridView>,
     empty_scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -204,6 +205,7 @@ impl ResultGrid {
             export_focus: cx.focus_handle(),
             model: ResultModel::default(),
             table: None,
+            column_kinds: Vec::new(),
             views: Vec::new(),
             empty_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -672,6 +674,7 @@ impl ResultGrid {
         self.inspector_events = None;
         self.model = ResultModel::default();
         self.table = None;
+        self.column_kinds.clear();
         self.views.clear();
         self.copy_status = None;
         self.resize = None;
@@ -693,6 +696,12 @@ impl ResultGrid {
             self.overlay = Rc::new(DraftOverlay::empty(page.rows.len()));
         }
         self.columns.table_columns(&page);
+        self.column_kinds.clear();
+        self.column_kinds.extend(
+            page.columns
+                .iter()
+                .map(|column| render::column_kind(&column.cast_type)),
+        );
         self.table = Some(page);
         self.copy_status = None;
         self.views = vec![GridView::default()];

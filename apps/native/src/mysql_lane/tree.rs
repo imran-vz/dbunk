@@ -80,6 +80,17 @@ impl MySqlTreeView {
         match event.keystroke.key.as_str() {
             "down" => self.selected = (self.selected + 1).min(last),
             "up" => self.selected = self.selected.saturating_sub(1),
+            "enter" if event.keystroke.modifiers.shift => {
+                let Some(RowKind::Object(object)) =
+                    self.rows.get(self.selected).map(|row| &row.kind)
+                else {
+                    return;
+                };
+                if !object.has_rows() {
+                    return;
+                }
+                cx.emit(TreeEvent::Structure(object.clone()));
+            }
             "enter" => self.activate(self.selected, cx),
             "right" if self.rows.get(self.selected).and_then(expanded) == Some(false) => {
                 self.activate(self.selected, cx)
@@ -334,7 +345,7 @@ impl Render for MySqlTreeView {
                                                         "Structure of {}",
                                                         object.name
                                                     ))
-                                                    .tooltip(crate::ui::tooltip("Structure"))
+                                                    .tooltip(crate::ui::tooltip("Structure  ⇧↵"))
                                                     .flex_none()
                                                     .size(px(16.))
                                                     .flex()

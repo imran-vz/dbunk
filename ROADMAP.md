@@ -203,11 +203,7 @@ open; the blocking defects from that run were fixed with it.
   resolved is enabled before a refresh (safe: it forces new analysis and
   review, and the UPDATE is guarded). The inline cell editor shows IME
   composition without the marked-text underline.
-- **Engine surfaces (Plan 031)** — MySQL: the default database is not expanded
-  on connect; the tree has no Shift-Enter for structure.
-  ClickHouse: header-click sort shows no sort indicator, and numbers are left
-  aligned unlike the PostgreSQL grid. Sidebar: the empty project picker label
-  is clipped.
+- **Engine surfaces**. MySQL expands the default database and opens table or view structure with Shift-Enter. ClickHouse shows the current sort and aligns numeric columns, including wrapped scalar types. Recheck narrow project labels and VoiceOver navigation on macOS.
 - **Not exercised in that run** — VoiceOver (deferred), Reduce motion, SSH
   tunnels, ClickHouse/MySQL TLS, real ClickHouse cancel (`KILL QUERY`).
 

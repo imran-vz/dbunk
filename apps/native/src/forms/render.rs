@@ -193,20 +193,24 @@ impl Form {
         let focused = self.focused_field == Some(field.key);
         let has_action = action.is_some();
         let editor = field.editor.clone();
+        // Register the input before its nested file picker. The full row
+        // bounds include the label and any validation message.
         Some(
-            ui::labelled(
-                field.label,
-                ui::input_well(error.is_some(), focused)
-                    .when(tall, |frame| {
-                        frame.h(px(96.)).items_start().py(px(style::S3))
-                    })
-                    .when(has_action, |frame| frame.pr(px(style::S1)))
-                    .child(div().flex_1().min_w_0().child(field.accessible.clone()))
-                    .children(action),
-                note,
-            )
-            .relative()
-            .child(self.navigation.target(move |cx| editor.focus_handle(cx))),
+            div()
+                .relative()
+                .min_w_0()
+                .child(self.navigation.target(move |cx| editor.focus_handle(cx)))
+                .child(ui::labelled(
+                    field.label,
+                    ui::input_well(error.is_some(), focused)
+                        .when(tall, |frame| {
+                            frame.h(px(96.)).items_start().py(px(style::S3))
+                        })
+                        .when(has_action, |frame| frame.pr(px(style::S1)))
+                        .child(div().flex_1().min_w_0().child(field.accessible.clone()))
+                        .children(action),
+                    note,
+                )),
         )
     }
 

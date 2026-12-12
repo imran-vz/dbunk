@@ -821,13 +821,15 @@ impl Form {
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
                 ssl_negotiation: optional("pg-negotiation"),
-                ssl_min_protocol_version:optional("pg-min-protocol"),
-                ssl_max_protocol_version:optional("pg-max-protocol"),
-                passfile:match (self.toggles.pg_passfile,optional("pg-passfile")){
-                    (true, Some(path))=>Some(path),
-                    (true,None)=>return Err("Choose a PostgreSQL password file".into()),
-                    (false,Some(_))=>return Err("Review the password file path, then select Use password file or clear the path".into()),
-                    (false,None)=>None,
+                ssl_min_protocol_version: optional("pg-min-protocol"),
+                ssl_max_protocol_version: optional("pg-max-protocol"),
+                passfile: match (self.toggles.pg_passfile, optional("pg-passfile")) {
+                    (true, Some(path)) => Some(path),
+                    (true, None) => return Err("Choose a PostgreSQL password file".into()),
+                    (false, Some(_)) => return Err(
+                        "Review the password file path, then select Use password file or clear the path".into(),
+                    ),
+                    (false, None) => None,
                 },
                 gss_encryption: self.toggles.pg_gss_encryption,
                 kerberos_service: if self.toggles.pg_ticket {

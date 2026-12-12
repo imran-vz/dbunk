@@ -17,30 +17,54 @@ pub(super) enum CellKind {
     Text,
 }
 
-/// Declared column types decide when known (table pages). Query results carry
-/// no types, so only plain decimal literals are shown as numbers.
-pub(super) fn cell_kind(value: Option<&str>, cast_type: Option<&str>) -> CellKind {
-    let Some(value) = value else {
-        return CellKind::Null;
-    };
-    match cast_type {
-        Some(cast_type) => {
-            let base = cast_type
-                .split('(')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match base.as_str() {
-                "smallint" | "integer" | "bigint" | "int" | "int2" | "int4" | "int8"
-                | "numeric" | "decimal" | "real" | "double precision" | "float4" | "float8"
-                | "oid" => CellKind::Number,
-                "boolean" | "bool" => CellKind::Boolean,
-                _ => CellKind::Text,
-            }
+/// Resolve each source column once when binding a page. Repainting rows
+/// must not reparse or allocate a lowercase type name for every cell.
+pub(super) fn column_kind(cast_type: &str) -> CellKind {
+    // ClickHouse wrappers preserve the scalar's type. Collections
+    // and intermediate aggregate states remain text in the grid.
+    let mut ty = cast_type.trim();
+    while let Some(inner) = ty.strip_suffix(')') {
+        if let Some(value) = inner
+            .strip_prefix("Nullable(")
+            .or_else(|| inner.strip_prefix("LowCardinality("))
+        {
+            ty = value.trim();
+        } else if let Some((_, value)) = inner
+            .strip_prefix("SimpleAggregateFunction(")
+            .and_then(|args| args.split_once(','))
+        {
+            ty = value.trim();
+        } else {
+            break;
         }
-        None if looks_numeric(value) => CellKind::Number,
-        None => CellKind::Text,
+    }
+    if ty.ends_with(']') {
+        return CellKind::Text;
+    }
+    let base = ty
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.strip_suffix(" unsigned").unwrap_or(&base) {
+        "tinyint" | "smallint" | "mediumint" | "integer" | "bigint" | "int" | "int2" | "int4"
+        | "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "uint8" | "uint16"
+        | "uint32" | "uint64" | "uint128" | "uint256" | "numeric" | "decimal" | "decimal32"
+        | "decimal64" | "decimal128" | "decimal256" | "real" | "double" | "double precision"
+        | "float" | "float4" | "float8" | "float32" | "float64" | "bfloat16" | "varint"
+        | "counter" | "money" | "smallmoney" | "oid" => CellKind::Number,
+        "boolean" | "bool" => CellKind::Boolean,
+        _ => CellKind::Text,
+    }
+}
+
+fn cell_kind(value: Option<&str>, declared: Option<CellKind>) -> CellKind {
+    match (value, declared) {
+        (None, _) => CellKind::Null,
+        (_, Some(kind)) => kind,
+        (Some(value), None) if looks_numeric(value) => CellKind::Number,
+        _ => CellKind::Text,
     }
 }
 
@@ -378,7 +402,7 @@ impl ResultGrid {
         let table_mode = self.table_mode();
         let (mark, included, failed, staged) = self.page_mark(row, source);
         let tone = cell_tone(selected, mark, included, failed);
-        let cast_type = self.cast_type(source);
+        let declared = self.column_kinds.get(source).copied();
         // Staged values replace the page value on screen; AX says so.
         let (text, kind, exact, label) = match staged {
             Some(value) => {
@@ -386,14 +410,14 @@ impl ResultGrid {
                 let exact = SharedString::from(value.text.as_deref().unwrap_or("NULL").to_owned());
                 let kind = match staged_kind {
                     StagedKind::Null => CellKind::Null,
-                    _ => cell_kind(value.text.as_deref(), cast_type),
+                    _ => cell_kind(value.text.as_deref(), declared),
                 };
                 let label = SharedString::from(format!("{exact}, edited"));
                 (text, (kind, staged_kind == StagedKind::Empty), exact, label)
             }
             None => {
                 let exact = SharedString::from(cell_text(&cells[source]).to_owned());
-                let kind = cell_kind(cells[source].as_deref(), cast_type);
+                let kind = cell_kind(cells[source].as_deref(), declared);
                 let empty = table_mode && cells[source].as_deref() == Some("");
                 let text = if empty {
                     "''".to_owned()
@@ -621,6 +645,7 @@ mod tests {
 
     #[test]
     fn declared_types_win_and_untyped_results_only_promote_plain_decimals() {
+        let cell_kind = |value, ty: Option<&str>| super::cell_kind(value, ty.map(column_kind));
         assert_eq!(cell_kind(None, Some("text")), CellKind::Null);
         assert_eq!(
             cell_kind(Some("12.50"), Some("numeric(12,2)")),
@@ -631,6 +656,24 @@ mod tests {
             CellKind::Number
         );
         assert_eq!(cell_kind(Some("t"), Some("boolean")), CellKind::Boolean);
+        for ty in [
+            "Nullable(UInt256)",
+            "LowCardinality(Nullable(Decimal128(6)))",
+            "SimpleAggregateFunction(sum, Int64)",
+            "BIGINT UNSIGNED",
+            "Float64",
+            "varint",
+        ] {
+            assert_eq!(cell_kind(Some("42"), Some(ty)), CellKind::Number, "{ty}");
+        }
+        for ty in [
+            "Nullable(String)",
+            "Array(UInt64)",
+            "numeric(12,2)[]",
+            "AggregateFunction(sum, UInt64)",
+        ] {
+            assert_eq!(cell_kind(Some("42"), Some(ty)), CellKind::Text, "{ty}");
+        }
         // A numeric-looking value in a text or array column stays text.
         assert_eq!(cell_kind(Some("42"), Some("text")), CellKind::Text);
         assert_eq!(cell_kind(Some("{1,2}"), Some("integer[]")), CellKind::Text);
