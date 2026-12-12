@@ -616,6 +616,7 @@ client_encryption_options:
                     "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text,score integer DEFAULT 7,tags text[]); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0); "
                     "CREATE TABLE public.stream_source AS SELECT id, CASE WHEN id % 2 = 0 THEN '雪' END AS label FROM generate_series(1,50001) AS id; "
                     "CREATE TABLE public.stream_target(id int PRIMARY KEY, label text); "
+                    "CREATE TABLE public.stream_copy(id int PRIMARY KEY, label text); "
                     "CREATE SCHEMA db_source; CREATE SCHEMA db_target; "
                     "CREATE TABLE db_source.parent(id int PRIMARY KEY); CREATE TABLE db_target.parent(id int PRIMARY KEY); "
                     "CREATE TABLE db_source.child(id int PRIMARY KEY, parent_id int, CONSTRAINT fk_parent FOREIGN KEY(parent_id) REFERENCES db_source.parent(id) ON DELETE RESTRICT); "

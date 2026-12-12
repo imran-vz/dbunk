@@ -50,6 +50,7 @@ async fn main() -> Result<(), String> {
             path: path.to_string_lossy().into_owned(),
             options: AdapterOptions {
                 sqlcipher: kind == "sqlcipher",
+                sqlite_pragmas: Some("temp_store=memory,recursive_triggers=on,synchronous=full,wal_autocheckpoint=750".into()),
                 ..Default::default()
             },
             environment: DevelopmentEnvironment::Test,
@@ -259,6 +260,18 @@ async fn main() -> Result<(), String> {
                 rows: selected.rows.clone(),
             })
             .await?;
+        let pin = tokio::task::block_in_place(|| {
+            grid_changes::TablePin::capture(
+                &tokio::runtime::Handle::current(),
+                &result_files::Cancellation::default(),
+                |sink| async {
+                    session
+                        .export_table(session.ticket(), "main".into(), "shape_target".into(), sink)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+            )
+        })?;
         let copied = target.browse("main", "shape_target").await?;
         assert_eq!(copied.len(), 5);
         assert!(selected.rows.iter().all(|row| copied.contains(row)));
@@ -293,6 +306,63 @@ async fn main() -> Result<(), String> {
             .browse("main", "shape_target")
             .await?
             .contains(&expected));
+        let missing = tokio::task::block_in_place(|| {
+            let runtime = tokio::runtime::Handle::current();
+            let token = result_files::Cancellation::default();
+            let newer = grid_changes::TablePin::capture(&runtime, &token, |sink| async {
+                session
+                    .export_table(session.ticket(), "main".into(), "shape_target".into(), sink)
+                    .await
+                    .map_err(|e| e.to_string())
+            })?;
+            let keys = ["id".into()];
+            let report = dataset::compare_tables(
+                &newer,
+                &pin,
+                &keys,
+                &root.path().join("table-report.json"),
+                &token,
+            )?;
+            assert_eq!((report.unchanged, report.missing), (5, 1));
+            dataset::missing_rows(&runtime, &newer, &pin, &keys, &token)
+        })?;
+        assert_eq!(missing.rows(), 1);
+        session
+            .execute(session.ticket(), "DELETE FROM shape_target".into(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(target.browse("main", "shape_target").await?.is_empty());
+        tokio::task::block_in_place(|| {
+            let cancel = result_files::Cancellation::default();
+            let review = grid_changes::FileImport::review_pin(
+                grid_changes::Driver::SQLite(session.clone()),
+                "main".into(),
+                "shape_target".into(),
+                &pin,
+                "",
+                &cancel,
+            )?;
+            assert_eq!(review.rows(), 5);
+            assert_eq!(review.apply(&cancel)?.applied, 5);
+            Ok::<_, String>(())
+        })?;
+        assert_eq!(target.browse("main", "shape_target").await?, copied);
+        tokio::task::block_in_place(|| {
+            let cancel = result_files::Cancellation::default();
+            let review = grid_changes::FileImport::review_pin(
+                grid_changes::Driver::SQLite(session.clone()),
+                "main".into(),
+                "shape_target".into(),
+                &missing,
+                "",
+                &cancel,
+            )?;
+            assert_eq!(review.apply(&cancel)?.applied, 1);
+            Ok::<_, String>(())
+        })?;
+        let synced = target.browse("main", "shape_target").await?;
+        assert_eq!(synced.len(), 6);
+        assert!(synced.contains(&expected));
         session
             .execute(session.ticket(), "DELETE FROM shape_target".into(), true)
             .await
@@ -1139,6 +1209,23 @@ async fn main() -> Result<(), String> {
                 }
                 assert_eq!(state[6].as_deref(), Some("3"));
                 assert_eq!(state[7].as_deref(), Some("77"));
+                for (sql,keys) in [
+                    ("SELECT quantileState(0.5)(number), groupArraySampleState(2)(number), toUInt8(91) FROM numbers(3)",&["samples","groupArraySample"][..]),
+                    ("SELECT uniqExactState(number), uniqExactState(toString(number)), uniqState(number), groupUniqArrayState(number), quantileExactState(0.5)(number), quantileTDigestState(0.5)(number), groupArrayLastState(2)(number), toUInt8(91) FROM numbers(3)",
+                     &["uniqExact","uniqExactHashes","hashes","groupUniqArray","samples","centroids","groupArrayLast"][..]),
+                    ("SELECT groupArrayState(tuple(toUInt8(number), [toString(number), 'b'])) AS a, groupUniqArrayState([toUInt16(number)]) AS b, uniqExactState(number, toString(number)) AS c, toUInt8(91) FROM numbers(3)",
+                     &["groupArray","groupUniqArray","uniqExactHashes"][..]),
+                ]{
+                    let ClickHouseQueryOutcome::Rows(states)=session.query(sql,true,&id()).await.map_err(|e|format!("Native aggregate decoding: {}",e.message))? else{return Err("Missing native states".into())};
+                    let row=&states.rows[0];
+                    for (column,&key) in keys.iter().enumerate(){
+                        let value:serde_json::Value=serde_json::from_str(row[column].as_deref().unwrap()).unwrap();
+                        assert_eq!(value[key].as_array().ok_or_else(||format!("No {key} array: {value}"))?.len(),if matches!(key,"groupArrayLast"|"groupArraySample"){2}else{3});
+                        if key=="groupArrayLast"{assert_eq!(value["totalValues"],3);}
+                        if key=="groupArray"{assert_eq!(value[key][0],json!([0,["0","b"]]));}
+                    }
+                    assert_eq!(row[keys.len()].as_deref(),Some("91"));
+                }
                 for sql in [
                     "CREATE TEMPORARY TABLE precise (id UInt64, price Decimal(38,9), tags Array(String), item Tuple(Int32,String), matrix Array(Array(Int32)))",
                     r"INSERT INTO precise (id,price,tags,item,matrix) VALUES (1,1234567890123456789012345678.123456789,['it''s','a\nb'],(-7,'x\\y'),[[1,2],[3]]),(2,-0.010000001,[],(8,'ok'),[[],[4]])",
@@ -1654,13 +1741,17 @@ async fn main() -> Result<(), String> {
                 );
                 assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
                 if kind == "postgres" {
-                    let path = root.path().canonicalize().unwrap().join("postgres.parquet");
+                    let path = root
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("postgres.parquet.zip");
                     let output = tokio::task::block_in_place(|| {
-                        table_stream::export(
+                        table_stream::export_with_compression(
                             &tokio::runtime::Handle::current(),
                             &path,
                             table_stream::Format::Parquet,
-                            false,
+                            export_configurations::ExportCompression::Zip10k,
                             &result_files::Cancellation::default(),
                             |sink| async {
                                 backend
@@ -1723,14 +1814,72 @@ async fn main() -> Result<(), String> {
                     .map_err(|e| format!("{e:?}"))?;
             }
             if kind == "postgres" {
-                let path = root.path().canonicalize().unwrap().join("postgres.parquet");
+                let path = root
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("postgres.parquet.zip");
                 tokio::time::timeout(
                     std::time::Duration::from_secs(80),
-                    postgres_import(&backend, &id_conn, path),
+                    postgres_import(
+                        &backend,
+                        &id_conn,
+                        csv_transfers::CsvInspectionIntent::import(
+                            path,
+                            csv_transfers::CsvTarget {
+                                schema: "public".into(),
+                                table: "stream_target".into(),
+                            },
+                            Default::default(),
+                        )
+                        .map_err(|e| e.to_string())?,
+                        "postgres.parquet.zip",
+                    ),
                 )
                 .await
                 .map_err(|_| "PostgreSQL import timed out")?
                 .map_err(|e| e.to_string())?;
+                let doc = backend
+                    .open_data_document("transfer", &id(), &id_conn)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                let pin = tokio::task::block_in_place(|| {
+                    grid_changes::TablePin::capture(
+                        &tokio::runtime::Handle::current(),
+                        &result_files::Cancellation::default(),
+                        |sink| async {
+                            backend
+                                .stream_table_export(
+                                    &doc,
+                                    table_export::TableExportRequest {
+                                        schema: "public".into(),
+                                        table: "stream_target".into(),
+                                        expected: None,
+                                    },
+                                    sink,
+                                )
+                                .await
+                                .map_err(|e| format!("{e:?}"))
+                        },
+                    )
+                })?;
+                backend
+                    .close_data_document(&doc)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                let intent = csv_transfers::CsvInspectionIntent::pinned(
+                    std::sync::Arc::new(pin),
+                    "Pinned stream_target".into(),
+                    csv_transfers::CsvTarget {
+                        schema: "public".into(),
+                        table: "stream_copy".into(),
+                    },
+                    Default::default(),
+                )
+                .map_err(|e| e.to_string())?;
+                postgres_import(&backend, &id_conn, intent, "Pinned stream_target")
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             if matches!(
                 kind.as_str(),
@@ -1975,6 +2124,69 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
             other => Err(format!("Unexpected RedisJSON fixture reply: {other:?}")),
         }
     }
+    command(
+        session,
+        &[
+            "FT.CREATE",
+            "products",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "product:",
+            "SCHEMA",
+            "title",
+            "TEXT",
+            "score",
+            "NUMERIC",
+            "SORTABLE",
+        ],
+    )
+    .await?;
+    for (key, score) in [("product:b", "2"), ("product:a", "1")] {
+        command(session, &["HSET", key, "title", "red", "score", score]).await?;
+    }
+    command(session, &["FT._LIST"]).await?;
+    command(session, &["FT.INFO", "products"]).await?;
+    for (offset, name) in [("0", "product:a"), ("1", "product:b")] {
+        let args = [
+            "FT.SEARCH",
+            "products",
+            "@title:$term",
+            "NOCONTENT",
+            "SORTBY",
+            "score",
+            "ASC",
+            "LIMIT",
+            offset,
+            "1",
+            "PARAMS",
+            "2",
+            "term",
+            "red",
+            "DIALECT",
+            "2",
+        ];
+        let page = command(session, &args).await?;
+        assert_eq!(
+            page,
+            RedisValue::Array(vec![RedisValue::Int(2), RedisValue::Text(name.into())])
+        );
+    }
+    assert!(command(
+        session,
+        &[
+            "FT.SEARCH",
+            "products",
+            "*",
+            "NOCONTENT",
+            "LIMIT",
+            "0",
+            "201"
+        ]
+    )
+    .await
+    .is_err());
     async fn document(session: &RedisSession) -> Result<RedisJsonDocument, String> {
         let inspection = session
             .inspect(0, "profile".into())
@@ -2782,18 +2994,11 @@ async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(
 async fn postgres_import(
     backend: &Backend,
     connection: &str,
-    path: std::path::PathBuf,
+    intent: csv_transfers::CsvInspectionIntent,
+    label: &str,
 ) -> Result<(), csv_transfers::CsvError> {
     use csv_transfers::*;
     let inspection_id = CsvInspectionId::new();
-    let intent = CsvInspectionIntent::import(
-        path,
-        CsvTarget {
-            schema: "public".into(),
-            table: "stream_target".into(),
-        },
-        CsvOptions::default(),
-    )?;
     backend.begin_csv_inspection(inspection_id, connection.into(), intent)?;
     loop {
         let state = backend.get_csv_inspection(inspection_id)?;
@@ -2806,10 +3011,7 @@ async fn postgres_import(
         }
     }
     let inspection = backend.csv_inspection(inspection_id)?;
-    assert_eq!(
-        inspection.data().file_name.as_deref(),
-        Some("postgres.parquet")
-    );
+    assert_eq!(inspection.data().file_name.as_deref(), Some(label));
     let mapping = ["id", "label"]
         .iter()
         .enumerate()
