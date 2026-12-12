@@ -1,16 +1,12 @@
-//! Plan 031 step 4: native ClickHouse sessions.
-//!
-//! ClickHouse is reached over stateless HTTP, so a "session" is the resolved
-//! connection (stored record, cached secret and, for tunnelled connections,
-//! an owned SSH route) plus its safety policy. Opening one runs a single
-//! bounded `SELECT 1`; nothing reconnects or retries on its own. Every read is
-//! bounded by rows, bytes and time ([`crate::clickhouse::bounded`]), and every
-//! statement passes the connection's read-only/safe-mode policy first.
-//!
-//! The session holds no socket at rest. Closing it (or dropping the last
-//! handle) releases the route on the blocking pool.
-
-use std::collections::{HashMap, HashSet};
+//! ClickHouse over HTTP(S) or native TCP with optional TLS. An opened
+//! session owns its credentials, route, safety policy and driver. HTTP is
+//! stateless by default. Persistent sessions serialize calls and fail closed
+//! when a request is interrupted. No statement is retried.
+#[path = "clickhouse_management.rs"]
+mod management;
+use crate::clickhouse::driver::Driver;
+pub use management::ManagementView;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -23,7 +19,7 @@ use crate::safety::policy::{
     assert_permitted, resolve_policy, AuditDisposition, ResolvedSafetyPolicy, SafetyRefusal,
     WriteIntent,
 };
-use crate::{credentials, storage, DatabaseEngine, StoredConnection, TableStructure};
+use crate::{credentials, storage, DatabaseEngine, TableStructure};
 
 pub use crate::clickhouse::bounded::{
     ClickHouseColumn, ClickHouseError, ClickHouseErrorKind, ClickHouseRows, ClickHouseTruncation,
@@ -56,7 +52,7 @@ pub struct ClickHouseSession(Arc<Session>);
 
 struct Session {
     id: String,
-    connection: StoredConnection,
+    connection: Driver,
     policy: ResolvedSafetyPolicy,
     pool: sqlx::SqlitePool,
     backend: Weak<Inner>,
@@ -66,7 +62,7 @@ struct Session {
     /// Query ids of requests in flight. Whoever removes an id (the request
     /// finishing, being dropped, an explicit cancel, or close) decides
     /// whether a `KILL QUERY` is sent, so each id is killed at most once.
-    running: std::sync::Mutex<HashSet<String>>,
+    running: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     /// `(database, table)` → `system.tables.sorting_key` (empty when none).
     sorting_keys: std::sync::Mutex<HashMap<(String, String), String>>,
 }
@@ -76,7 +72,7 @@ impl Session {
     fn take_running(&self, query_id: &str) -> bool {
         self.running
             .lock()
-            .map(|mut running| running.remove(query_id))
+            .map(|mut running| running.remove(query_id).is_some())
             .unwrap_or(false)
     }
 
@@ -85,7 +81,7 @@ impl Session {
     fn spawn_kill(self: &Arc<Self>, query_id: String) {
         let session = Arc::clone(self);
         self.runtime.spawn(async move {
-            bounded::kill(&session.connection, &query_id).await;
+            session.connection.kill(&query_id).await;
         });
     }
 }
@@ -98,18 +94,46 @@ struct Running {
     session: Arc<Session>,
     query_id: String,
     settled: bool,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Running {
-    fn new(session: &Arc<Session>, query_id: &str) -> Self {
-        if let Ok(mut running) = session.running.lock() {
-            running.insert(query_id.to_owned());
+    fn new(session: &Arc<Session>, query_id: &str) -> Result<Self, ClickHouseError> {
+        if query_id.is_empty() || query_id.len() > 1024 || query_id.chars().any(char::is_control) {
+            return Err(ClickHouseError::refused("Invalid ClickHouse query id"));
         }
-        Self {
+        let (signal, cancelled) = tokio::sync::oneshot::channel();
+        let mut running = session
+            .running
+            .lock()
+            .map_err(|_| ClickHouseError::refused("ClickHouse session is unavailable"))?;
+        if running.contains_key(query_id) {
+            return Err(ClickHouseError::refused(
+                "ClickHouse query id is already in use",
+            ));
+        }
+        running.insert(query_id.to_owned(), signal);
+        Ok(Self {
             session: Arc::clone(session),
             query_id: query_id.to_owned(),
             settled: false,
-        }
+            cancelled,
+        })
+    }
+
+    /// Dropping the sender interrupts queued work before it reaches the
+    /// socket, even when the host cancels without aborting its task.
+    async fn wait<T>(
+        mut self,
+        operation: impl std::future::Future<Output = Result<T, ClickHouseError>>,
+    ) -> Result<T, ClickHouseError> {
+        let result = tokio::select! {
+            biased;
+            _=&mut self.cancelled=>Err(ClickHouseError::refused("ClickHouse request cancelled")),
+            result=operation=>result,
+        };
+        self.finish(&result);
+        result
     }
 
     fn finish<T>(mut self, result: &Result<T, ClickHouseError>) {
@@ -286,13 +310,13 @@ impl Backend {
         let session = ClickHouseSession(Arc::new(Session {
             id,
             policy: resolve_policy(connection.policy()),
-            connection,
+            connection: Driver::new(connection)?,
             pool,
             backend: inner,
             route: std::sync::Mutex::new(Some(route)),
             closed: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
-            running: std::sync::Mutex::new(HashSet::new()),
+            running: std::sync::Mutex::new(HashMap::new()),
             sorting_keys: std::sync::Mutex::new(HashMap::new()),
         }));
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -301,7 +325,13 @@ impl Backend {
             max_bytes: 4096,
             timeout: remaining.max(Duration::from_millis(1)),
         };
-        if let Err(error) = bounded::run(&session.0.connection, "SELECT 1", None, limits).await {
+        if let Err(error) = session
+            .0
+            .connection
+            .run("SELECT 1", None, limits, true)
+            .await
+            .and_then(|rows| crate::clickhouse::check_probe(&rows))
+        {
             session.close().await;
             return Err(connect_failure(&error));
         }
@@ -522,10 +552,10 @@ impl ClickHouseSession {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.0.closed.load(Ordering::SeqCst)
+        self.0.closed.load(Ordering::SeqCst) || self.0.connection.is_closed()
     }
 
-    fn admit(&self) -> Result<&StoredConnection, ClickHouseError> {
+    fn admit(&self) -> Result<&Driver, ClickHouseError> {
         let backend_closing = self
             .0
             .backend
@@ -554,6 +584,9 @@ impl ClickHouseSession {
         query_id: &str,
     ) -> Result<ClickHouseQueryOutcome, ClickHouseError> {
         let connection = self.admit()?;
+        if sql.len() > 1024 * 1024 {
+            return Err(ClickHouseError::refused("ClickHouse query exceeds 1 MiB"));
+        }
         let classes = classify(sql);
         match classes.len() {
             0 => return Err(ClickHouseError::refused("Nothing to run")),
@@ -579,10 +612,10 @@ impl ClickHouseSession {
             max_bytes: QUERY_MAX_BYTES,
             timeout: QUERY_TIMEOUT,
         };
-        let running = Running::new(&self.0, query_id);
-        let result = bounded::run(connection, sql, Some(query_id), limits).await;
-        running.finish(&result);
-        let rows = result?;
+        let running = Running::new(&self.0, query_id)?;
+        let rows = running
+            .wait(connection.run(sql, Some(query_id), limits, true))
+            .await?;
         if authorization.audit_disposition() == AuditDisposition::RequiredAfterSuccess {
             gate::record_override(&self.0.pool, &self.0.id, AUDIT_COMMAND, &intent).await;
         }
@@ -595,7 +628,7 @@ impl ClickHouseSession {
     /// already killed, sends nothing.
     pub async fn cancel(&self, query_id: &str) {
         if self.0.take_running(query_id) {
-            bounded::kill(&self.0.connection, query_id).await;
+            self.0.connection.kill(query_id).await;
         }
     }
 
@@ -617,35 +650,34 @@ impl ClickHouseSession {
     ) -> Result<ClickHouseRows, ClickHouseError> {
         let connection = self.admit()?;
         let deadline = tokio::time::Instant::now() + BROWSE_TIMEOUT;
-        let running = Running::new(&self.0, query_id);
-        let result = async {
-            // Server-config dictionaries are not in system.tables.
-            let sorting_key = if database.is_empty() {
-                String::new()
-            } else {
-                self.sorting_key(connection, database, table, query_id, deadline)
-                    .await?
-            };
-            let sql = browse_sql(database, table, order, &sorting_key, offset, limit);
-            let limits = Limits {
-                max_rows: limit.clamp(1, BROWSE_PAGE_ROWS),
-                max_bytes: BROWSE_MAX_BYTES,
-                timeout: remaining(deadline)?,
-            };
-            let mut rows = bounded::run(connection, &sql, Some(query_id), limits).await?;
-            rows.approximate_order = order.is_none() && sorting_key.is_empty();
-            Ok::<_, ClickHouseError>(rows)
-        }
-        .await;
-        running.finish(&result);
-        result
+        let running = Running::new(&self.0, query_id)?;
+        running
+            .wait(async {
+                // Server-config dictionaries are not in system.tables.
+                let sorting_key = if database.is_empty() {
+                    String::new()
+                } else {
+                    self.sorting_key(connection, database, table, query_id, deadline)
+                        .await?
+                };
+                let sql = browse_sql(database, table, order, &sorting_key, offset, limit);
+                let limits = Limits {
+                    max_rows: limit.clamp(1, BROWSE_PAGE_ROWS),
+                    max_bytes: BROWSE_MAX_BYTES,
+                    timeout: remaining(deadline)?,
+                };
+                let mut rows = bounded::run(connection, &sql, Some(query_id), limits).await?;
+                rows.approximate_order = order.is_none() && sorting_key.is_empty();
+                Ok::<_, ClickHouseError>(rows)
+            })
+            .await
     }
 
     /// The table's sorting key expression (empty when it has none), cached
     /// for the session's lifetime.
     async fn sorting_key(
         &self,
-        connection: &StoredConnection,
+        connection: &Driver,
         database: &str,
         table: &str,
         query_id: &str,
@@ -697,53 +729,53 @@ impl ClickHouseSession {
     ) -> Result<ClickHouseStructure, ClickHouseError> {
         let connection = self.admit()?;
         let deadline = tokio::time::Instant::now() + STRUCTURE_TIMEOUT;
-        let running = Running::new(&self.0, query_id);
-        let result = async {
-            if database.is_empty() {
-                return config_dictionary_structure(connection, table, query_id, deadline).await;
-            }
-            let meta = bounded::run(
-                connection,
-                &format!(
-                    "SELECT engine, create_table_query, toString(total_rows), \
+        let running = Running::new(&self.0, query_id)?;
+        running
+            .wait(async {
+                if database.is_empty() {
+                    return config_dictionary_structure(connection, table, query_id, deadline)
+                        .await;
+                }
+                let meta = bounded::run(
+                    connection,
+                    &format!(
+                        "SELECT engine, create_table_query, toString(total_rows), \
                      toString(total_bytes) FROM system.tables WHERE database = {} AND name = {}",
-                    literal(database),
-                    literal(table)
-                ),
-                Some(query_id),
-                Limits {
-                    max_rows: 1,
-                    max_bytes: 4 * 1024 * 1024,
-                    timeout: remaining(deadline)?,
-                },
-            )
-            .await?;
-            let Some(row) = meta.rows.into_iter().next() else {
-                return Err(ClickHouseError::new(
-                    ClickHouseErrorKind::Server,
-                    format!("{database}.{table} no longer exists"),
-                ));
-            };
-            let cell = |index: usize| row.get(index).cloned().flatten();
-            let structure = crate::clickhouse::fetch_table_structure_bounded(
-                connection,
-                database,
-                table,
-                Some(query_id),
-                deadline,
-            )
-            .await?;
-            Ok::<_, ClickHouseError>(ClickHouseStructure {
-                engine: cell(0).unwrap_or_default(),
-                ddl: cell(1).unwrap_or_default(),
-                total_rows: cell(2).and_then(|value| value.parse().ok()),
-                total_bytes: cell(3).and_then(|value| value.parse().ok()),
-                ..structure_of(structure)
+                        literal(database),
+                        literal(table)
+                    ),
+                    Some(query_id),
+                    Limits {
+                        max_rows: 1,
+                        max_bytes: 4 * 1024 * 1024,
+                        timeout: remaining(deadline)?,
+                    },
+                )
+                .await?;
+                let Some(row) = meta.rows.into_iter().next() else {
+                    return Err(ClickHouseError::new(
+                        ClickHouseErrorKind::Server,
+                        format!("{database}.{table} no longer exists"),
+                    ));
+                };
+                let cell = |index: usize| row.get(index).cloned().flatten();
+                let structure = crate::clickhouse::fetch_table_structure_bounded(
+                    connection,
+                    database,
+                    table,
+                    Some(query_id),
+                    deadline,
+                )
+                .await?;
+                Ok::<_, ClickHouseError>(ClickHouseStructure {
+                    engine: cell(0).unwrap_or_default(),
+                    ddl: cell(1).unwrap_or_default(),
+                    total_rows: cell(2).and_then(|value| value.parse().ok()),
+                    total_bytes: cell(3).and_then(|value| value.parse().ok()),
+                    ..structure_of(structure)
+                })
             })
-        }
-        .await;
-        running.finish(&result);
-        result
+            .await
     }
 
     /// Marks the session closed, sends a best-effort `KILL QUERY` for every
@@ -751,19 +783,16 @@ impl ClickHouseSession {
     /// route. Idempotent.
     pub async fn close(&self) {
         self.0.closed.store(true, Ordering::SeqCst);
+        self.0.connection.close();
         let running = self
             .0
             .running
             .lock()
-            .map(|mut running| running.drain().collect::<Vec<_>>())
+            .map(|mut running| running.drain().map(|(id, _)| id).collect::<Vec<_>>())
             .unwrap_or_default();
         let connection = &self.0.connection;
-        futures_util::future::join_all(
-            running
-                .iter()
-                .map(|query_id| bounded::kill(connection, query_id)),
-        )
-        .await;
+        futures_util::future::join_all(running.iter().map(|query_id| connection.kill(query_id)))
+            .await;
         let route = self.0.route.lock().ok().and_then(|mut route| route.take());
         if let Some(route) = route {
             let _ = tokio::task::spawn_blocking(move || drop(route)).await;
@@ -809,7 +838,7 @@ fn browse_sql(
 /// database, `system.tables` row or stored DDL, so its columns come from
 /// `DESCRIBE TABLE dictionary('name')`.
 async fn config_dictionary_structure(
-    connection: &StoredConnection,
+    connection: &Driver,
     name: &str,
     query_id: &str,
     deadline: tokio::time::Instant,

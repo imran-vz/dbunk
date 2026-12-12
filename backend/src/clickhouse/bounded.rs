@@ -110,18 +110,32 @@ fn transport(error: reqwest::Error) -> ClickHouseError {
     )
 }
 
-/// Runs one statement and reads at most `limits` of its result.
+/// Bounded, generated catalog or browse statement. Editor-only settings do
+/// not affect metadata, the safety controls or cancellation.
 pub(crate) async fn run(
-    connection: &StoredConnection,
+    driver: &super::driver::Driver,
     query: &str,
     query_id: Option<&str>,
     limits: Limits,
 ) -> Result<ClickHouseRows, ClickHouseError> {
+    driver.run(query, query_id, limits, false).await
+}
+
+fn request_url(
+    connection: &StoredConnection,
+    query_id: Option<&str>,
+    user: bool,
+    session: Option<(&str, bool)>,
+) -> Result<reqwest::Url, ClickHouseError> {
     let ch = super::as_ch(connection).map_err(ClickHouseError::refused)?;
     let mut url = super::url(connection).map_err(ClickHouseError::refused)?;
     let pairs = url
         .query_pairs()
-        .filter(|(key, _)| key != "default_format")
+        .filter(|(key, _)| match key.as_ref() {
+            "default_format" => false,
+            "database" => !matches!(session, Some((_, true))),
+            _ => user,
+        })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect::<Vec<_>>();
     {
@@ -132,7 +146,33 @@ pub(crate) async fn run(
         if let Some(id) = query_id {
             query_pairs.append_pair("query_id", id);
         }
+        if let Some((id, established)) = session {
+            query_pairs.append_pair("session_id", id);
+            if established {
+                query_pairs.append_pair("session_check", "1");
+            }
+        }
+        if user {
+            for (key, value) in super::settings::parse(ch.options.clickhouse_settings.as_deref())
+                .map_err(ClickHouseError::refused)?
+            {
+                query_pairs.append_pair(key, value);
+            }
+        }
     }
+    Ok(url)
+}
+
+pub(super) async fn http(
+    connection: &StoredConnection,
+    query: &str,
+    query_id: Option<&str>,
+    limits: Limits,
+    user: bool,
+    session: Option<(&str, bool)>,
+) -> Result<ClickHouseRows, ClickHouseError> {
+    let ch = super::as_ch(connection).map_err(ClickHouseError::refused)?;
+    let url = request_url(connection, query_id, user, session)?;
     let started = Instant::now();
     let request = tokio::time::timeout(limits.timeout, super::http::request(ch, url))
         .await
@@ -162,6 +202,14 @@ pub(crate) async fn run(
             }
         }
         let text = String::from_utf8_lossy(&body).trim().to_string();
+        if session.is_some()
+            && (text.contains("SESSION_NOT_FOUND") || text.contains("SESSION_IS_LOCKED"))
+        {
+            return Err(ClickHouseError::new(
+                ClickHouseErrorKind::Lost,
+                "The ClickHouse HTTP session has expired or is busy. Reconnect to continue",
+            ));
+        }
         return Err(ClickHouseError::new(
             ClickHouseErrorKind::Server,
             if text.is_empty() {
@@ -181,37 +229,6 @@ pub(crate) async fn run(
     rows.runtime_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     rows.written_rows = written_rows;
     Ok(rows)
-}
-
-/// Best-effort `KILL QUERY` for a cancelled request, bounded and never retried.
-pub(crate) async fn kill(connection: &StoredConnection, query_id: &str) {
-    let statement = format!(
-        "KILL QUERY WHERE query_id = '{}' ASYNC",
-        super::escape(query_id)
-    );
-    let limits = Limits {
-        max_rows: 16,
-        max_bytes: 64 * 1024,
-        timeout: Duration::from_secs(5),
-    };
-    if let Err(error) = run(connection, &statement, None, limits).await {
-        log::debug!(
-            "ClickHouse KILL QUERY was not accepted: {}",
-            error.kind_label()
-        );
-    }
-}
-
-impl ClickHouseError {
-    fn kind_label(&self) -> &'static str {
-        match self.kind {
-            ClickHouseErrorKind::Lost => "lost",
-            ClickHouseErrorKind::Timeout => "timeout",
-            ClickHouseErrorKind::Server => "server",
-            ClickHouseErrorKind::Refused => "refused",
-            ClickHouseErrorKind::Protocol => "protocol",
-        }
-    }
 }
 
 fn written_rows(summary: &str) -> Option<u64> {
@@ -405,6 +422,33 @@ mod tests {
             }
         }
         reader.finish()
+    }
+
+    #[test]
+    fn http_session_checks_existing_state_without_overwriting_use_or_leaking_editor_settings() {
+        let record=serde_json::from_value(serde_json::json!({
+            "engine":"ClickHouse","id":"h","name":"h","role":"","host":"db.local","port":8123,"user":"u","password":"","database":"events",
+            "options":{"clickhouseSettings":"join_use_nulls=1","maxThreads":3}
+        })).unwrap();
+        let pairs = |user, session| {
+            request_url(&record, None, user, session)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let initial = pairs(true, Some(("session", false)));
+        assert_eq!(initial["database"], "events");
+        assert_eq!(initial["join_use_nulls"], "1");
+        assert_eq!(initial["max_threads"], "3");
+        assert!(!initial.contains_key("session_check"));
+        let later = pairs(false, Some(("session", true)));
+        assert_eq!(later["session_id"], "session");
+        assert_eq!(later["session_check"], "1");
+        for key in ["database", "join_use_nulls", "max_threads"] {
+            assert!(!later.contains_key(key));
+        }
+        assert!(!pairs(false, None).contains_key("session_id"));
     }
 
     #[test]

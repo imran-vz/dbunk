@@ -1,41 +1,18 @@
-//! ClickHouse-specific implementations.
-//!
-//! Unlike the other engines (PostgreSQL/MySQL/SQLite via sqlx), ClickHouse
-//! is reached over HTTP using its `JSONCompact` response format. This
-//! module owns the URL building, request execution, JSON parsing, and
-//! schema-explorer + structure + overview probes used by the dispatchers
-//! in `lib.rs`.
-//!
-//! ## Public surface
-//!
-//! - [`run_query`] — execute one statement; SELECTs come back with column
-//!   names + row strings, DML returns 0 rows. Routes by HTTP POST.
-//! - [`fetch_schema_explorer`] — every permitted database with its tables,
-//!   views and materialized views, from [`catalog`].
-//! - [`bounded`] / [`catalog`] — row-, byte- and time-bounded streaming reads
-//!   and the server-wide object catalog used by native sessions.
-//! - [`fetch_table_structure`] — full structure (columns, sorting key as
-//!   PK analogue, skip indices, constraints) from `system.*`.
-//! - [`fetch_database_overview_stats`] — aggregate sizes + counts from
-//!   `system.parts` + `system.data_skipping_indices` + `system.processes`.
-//! - [`fetch_schema_relationships`] — list tables + columns; foreign keys
-//!   are always empty (CH has no FKs by design).
-//!
-//! ## Internals
-//!
-//! - [`url`] composes the connection's HTTP endpoint with `default_format`
-//!   and an optional `database` query param. Honours `useHttps` and
-//!   `urlPath` from the stored connection.
-//! - [`escape`] doubles backslashes and single quotes for embedding into SQL string
-//!   literals (CH catalog queries use string-literal database names rather
-//!   than parameter binding).
-//! - [`parse_response`] decodes the `JSONCompact` envelope into the shared
-//!   `QueryResult` shape.
-//! - [`http`] configures TLS, SSH routing, authentication and pooling.
+//! ClickHouse query execution, schema inspection and management.
+//! The session driver routes all operations over the selected protocol.
+//! HTTP requests use bounded JSON streams and native TCP uses typed blocks.
 
 pub(crate) mod bounded;
 pub(crate) mod catalog;
+pub(crate) mod driver;
 mod http;
+mod native;
+mod settings;
+use driver::Driver;
+
+pub(crate) fn validate_options(ch: &ClickHouseStoredConnection) -> Result<(), String> {
+    settings::validate(ch)
+}
 
 use std::time::Instant;
 
@@ -152,91 +129,45 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
 }
 
 // ---------------------------------------------------------------------------
-// JSON response parsing
-// ---------------------------------------------------------------------------
-
-fn json_value_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::String(value) => value.clone(),
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => value.to_string(),
-    }
-}
-
-fn parse_response(payload: serde_json::Value, runtime_ms: u64) -> Result<QueryResult, String> {
-    let columns = payload
-        .get("meta")
-        .and_then(|value| value.as_array())
-        .map(|meta| {
-            meta.iter()
-                .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let rows = payload
-        .get("data")
-        .and_then(|value| value.as_array())
-        .map(|data| {
-            data.iter()
-                .map(|row| {
-                    row.as_array()
-                        .map(|cells| cells.iter().map(json_value_to_string).collect::<Vec<_>>())
-                        .unwrap_or_default()
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let row_count = payload
-        .get("rows")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(rows.len() as u64);
-
-    Ok(QueryResult {
-        columns,
-        rows,
-        runtime_ms,
-        row_count,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Public surface — query execution
 // ---------------------------------------------------------------------------
 
-/// Run an ad-hoc query against ClickHouse over HTTP.
-///
-/// Successful responses come back as `JSONCompact` and are decoded into
-/// columns + rows; non-2xx responses surface the body verbatim as the
-/// error so the user sees whatever ClickHouse said. Bodies that aren't
-/// JSON (DML statements with no result set) collapse to an empty
-/// `QueryResult` with `runtime_ms` populated.
+/// One-shot query used by probes and legacy operations. Never discard a
+/// truncation marker when converting to the older string-only shape.
 pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<QueryResult, String> {
-    let ch = as_ch(connection)?;
-    let url = url(connection)?;
-    let start = Instant::now();
-    let request = http::request(ch, url).await?.body(query.to_owned());
-    let response = request.send().await.map_err(|error| error.to_string())?;
-    let status = response.status();
-    let text = response.text().await.map_err(|error| error.to_string())?;
-    if !status.is_success() {
-        return Err(text);
+    let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
+    let limits = bounded::Limits {
+        max_rows: 10_000,
+        max_bytes: 32 * 1024 * 1024,
+        timeout: std::time::Duration::from_secs(300),
+    };
+    let rows = driver
+        .run(query, None, limits, true)
+        .await
+        .map_err(|e| e.message)?;
+    if rows.truncated.is_some() {
+        return Err("ClickHouse result exceeds the query budget".into());
     }
-    let runtime_ms = start.elapsed().as_millis() as u64;
-    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&text) {
-        parse_response(payload, runtime_ms)
-    } else {
-        Ok(QueryResult {
-            columns: vec![],
-            rows: vec![],
-            runtime_ms,
-            row_count: 0,
-        })
+    if query == "SELECT 1" {
+        check_probe(&rows).map_err(|e| e.message)?;
     }
+    Ok(string_rows(rows))
+}
+
+pub(crate) fn check_probe(rows: &bounded::ClickHouseRows) -> Result<(), bounded::ClickHouseError> {
+    if rows.truncated.is_some()
+        || rows.columns.len() != 1
+        || rows.columns[0].type_name.is_empty()
+        || rows.rows.len() != 1
+        || rows.rows[0].len() != 1
+        || rows.rows[0][0].as_deref() != Some("1")
+    {
+        return Err(bounded::ClickHouseError::new(
+            bounded::ClickHouseErrorKind::Protocol,
+            "Invalid ClickHouse probe response",
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +179,8 @@ pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<Que
 pub async fn fetch_schema_explorer(
     connection: &StoredConnection,
 ) -> Result<Vec<SchemaExplorer>, String> {
-    let catalog = catalog::fetch(connection)
+    let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
+    let catalog = catalog::fetch(&driver)
         .await
         .map_err(|error| error.message)?;
     Ok(catalog
@@ -335,7 +267,8 @@ pub async fn fetch_table_structure(
     table: &str,
 ) -> Result<TableStructure, String> {
     let deadline = tokio::time::Instant::now() + STRUCTURE_TIMEOUT;
-    fetch_table_structure_bounded(connection, schema, table, None, deadline)
+    let driver = Driver::new(connection.clone()).map_err(|e| e.message)?;
+    fetch_table_structure_bounded(&driver, schema, table, None, deadline)
         .await
         .map_err(|error| error.message)
 }
@@ -352,7 +285,7 @@ const STRUCTURE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// as `"NULL"`, as `JSONCompact` did). A result cut short by a bound is an
 /// error rather than a silently partial structure.
 async fn structure_read(
-    connection: &StoredConnection,
+    connection: &Driver,
     sql: &str,
     query_id: Option<&str>,
     deadline: tokio::time::Instant,
@@ -376,7 +309,11 @@ async fn structure_read(
             "Structure is larger than dbunk reads",
         ));
     }
-    Ok(QueryResult {
+    Ok(string_rows(rows))
+}
+
+fn string_rows(rows: bounded::ClickHouseRows) -> QueryResult {
+    QueryResult {
         columns: rows.columns.into_iter().map(|column| column.name).collect(),
         row_count: rows.rows.len() as u64,
         rows: rows
@@ -389,13 +326,13 @@ async fn structure_read(
             })
             .collect(),
         runtime_ms: rows.runtime_ms,
-    })
+    }
 }
 
 /// [`fetch_table_structure`] with an optional `query_id` (so a stop can
 /// `KILL` it) and a caller-owned deadline shared by every read.
 pub(crate) async fn fetch_table_structure_bounded(
-    connection: &StoredConnection,
+    connection: &Driver,
     schema: &str,
     table: &str,
     query_id: Option<&str>,
@@ -577,7 +514,7 @@ pub(crate) async fn fetch_table_structure_bounded(
 }
 
 async fn fetch_constraints(
-    connection: &StoredConnection,
+    connection: &Driver,
     escaped_schema: &str,
     escaped_table: &str,
     query_id: Option<&str>,
@@ -1475,56 +1412,6 @@ mod tests {
         ch_mut(&mut connection).url_path = "clickhouse".to_string();
         let built = url(&connection).expect("url");
         assert_eq!(built.path(), "/clickhouse");
-    }
-
-    #[test]
-    fn parse_response_extracts_columns_rows_and_runtime() {
-        let payload = serde_json::json!({
-            "meta": [{ "name": "id" }, { "name": "name" }],
-            "data": [["1", "Alice"], ["2", "Bob"]],
-            "rows": 2
-        });
-        let result = parse_response(payload, 42).expect("parse");
-        assert_eq!(result.columns, vec!["id", "name"]);
-        assert_eq!(result.rows, vec![vec!["1", "Alice"], vec!["2", "Bob"]]);
-        assert_eq!(result.row_count, 2);
-        assert_eq!(result.runtime_ms, 42);
-    }
-
-    #[test]
-    fn parse_response_falls_back_to_data_length_when_rows_missing() {
-        // Some CH responses elide the top-level `rows` field; we should
-        // still report a row count so the caller can show "n rows".
-        let payload = serde_json::json!({
-            "meta": [{ "name": "x" }],
-            "data": [["a"], ["b"], ["c"]]
-        });
-        let result = parse_response(payload, 0).expect("parse");
-        assert_eq!(result.row_count, 3);
-    }
-
-    #[test]
-    fn parse_response_handles_null_and_nested_values() {
-        let payload = serde_json::json!({
-            "meta": [{ "name": "x" }, { "name": "y" }, { "name": "z" }],
-            "data": [[null, true, [1, 2, 3]]],
-            "rows": 1
-        });
-        let result = parse_response(payload, 0).expect("parse");
-        // NULL → "NULL"; bool → "true"; array → JSON-encoded string.
-        assert_eq!(result.rows[0][0], "NULL");
-        assert_eq!(result.rows[0][1], "true");
-        assert_eq!(result.rows[0][2], "[1,2,3]");
-    }
-
-    #[test]
-    fn parse_response_returns_empty_for_missing_meta_and_data() {
-        // Defensive: malformed responses shouldn't panic.
-        let payload = serde_json::json!({});
-        let result = parse_response(payload, 0).expect("parse");
-        assert!(result.columns.is_empty());
-        assert!(result.rows.is_empty());
-        assert_eq!(result.row_count, 0);
     }
 
     #[test]

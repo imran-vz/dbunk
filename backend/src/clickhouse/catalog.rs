@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::bounded::{self, ClickHouseError, ClickHouseRows, Limits};
-use crate::StoredConnection;
+use super::driver::Driver;
 
 /// Most objects (tables, views, dictionaries) read in one catalog.
 pub(crate) const MAX_OBJECTS: usize = 20_000;
@@ -94,9 +94,7 @@ fn text(row: &[Option<String>], index: usize) -> String {
     row.get(index).cloned().flatten().unwrap_or_default()
 }
 
-pub(crate) async fn fetch(
-    connection: &StoredConnection,
-) -> Result<ClickHouseCatalog, ClickHouseError> {
+pub(crate) async fn fetch(connection: &Driver) -> Result<ClickHouseCatalog, ClickHouseError> {
     let databases = bounded::run(
         connection,
         "SELECT name, engine FROM system.databases ORDER BY name",
