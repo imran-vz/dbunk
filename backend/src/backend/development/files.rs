@@ -61,6 +61,10 @@ fn validate_directory(path: &Path) -> Result<(), String> {
 }
 
 fn validate_file(file: &File) -> Result<(), String> {
+    validate_open_file(file, None)
+}
+
+fn validate_open_file(file: &File, _transient_path: Option<&Path>) -> Result<(), String> {
     let metadata = file
         .metadata()
         .map_err(|_| "Development profile file is unavailable")?;
@@ -70,7 +74,14 @@ fn validate_file(file: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1
+        // Closing the SQLite pool may unlink a WAL/SHM after open but
+        // before fstat. Only accept a vanished path, never a replacement.
+        let unlinked = metadata.nlink() == 0
+            && _transient_path.is_some_and(|path| {
+                path.symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
+        if (metadata.nlink() != 1 && !unlinked)
             || metadata.mode() & 0o777 != 0o600
             || metadata.uid() != unsafe { libc::geteuid() }
         {
@@ -157,7 +168,7 @@ pub(in crate::backend) fn validate_files(path: &Path, marker_name: &str) -> Resu
             Err(error) if vanished(&error) => continue,
             Err(_) => return Err("Development profile file is unavailable".into()),
         };
-        validate_file(&file)?;
+        validate_open_file(&file, transient.then(|| entry.path()).as_deref())?;
     }
     lock(path)
 }
@@ -198,4 +209,22 @@ pub(in crate::backend) fn sync_directory(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(|_| "Development directory could not be committed".into())
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn only_vanished_sqlite_sidecars_may_have_zero_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dbunk.sqlite-wal");
+    write_new(&path, b"").unwrap();
+    let file = File::open(&path).unwrap();
+    let alias = dir.path().join("held");
+    std::fs::hard_link(&path, &alias).unwrap();
+    assert!(validate_open_file(&file, Some(&path)).is_err());
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(validate_file(&file).is_err());
+    validate_open_file(&file, Some(&path)).unwrap();
+    std::os::unix::fs::symlink(&alias, &path).unwrap();
+    assert!(validate_open_file(&file, Some(&path)).is_err());
 }
