@@ -87,6 +87,27 @@ pub(crate) fn mysql_encoding(
     Ok((charset, collation))
 }
 
+/// Server selection is independent of the client's read-only safety policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MySqlTarget {
+    Any,
+    ReadWrite,
+    ReadOnly,
+}
+
+pub(crate) fn mysql_target(options: &AdapterOptions) -> Result<MySqlTarget, String> {
+    match options.mysql_target.as_deref() {
+        None | Some("any") => Ok(MySqlTarget::Any),
+        Some("read-write") => Ok(MySqlTarget::ReadWrite),
+        Some("read-only") => Ok(MySqlTarget::ReadOnly),
+        _ => Err("MySQL target must be any, read-write or read-only".into()),
+    }
+}
+
+pub(crate) fn mysql_selects_peer(options: &AdapterOptions) -> Result<bool, String> {
+    Ok(mysql_target(options)? != MySqlTarget::Any || options.mysql_balance_hosts)
+}
+
 /// Hostnames and bare IPv6 addresses inherit the configured port. An explicit
 /// port on an IPv6 address requires brackets.
 pub(crate) fn mysql_hosts(connection: &MySqlStoredConnection) -> Result<Vec<(&str, u16)>, String> {
@@ -109,16 +130,19 @@ pub(crate) fn mysql_hosts(connection: &MySqlStoredConnection) -> Result<Vec<(&st
     } else {
         connection.port
     };
+    let routing =
+        mysql_selects_peer(&connection.options)? || connection.options.mysql_hosts.is_some();
+    if routing
+        && (connection.options.mysql_socket.is_some()
+            || connection.ssh_tunnel.enabled
+            || connection.options.tunnel_server_name.is_some())
+    {
+        return Err("MySQL host selection requires a direct TCP connection".into());
+    }
     let mut targets = vec![(host(&connection.host)?, port)];
     let Some(hosts) = connection.options.mysql_hosts.as_deref() else {
         return Ok(targets);
     };
-    if connection.options.mysql_socket.is_some()
-        || connection.ssh_tunnel.enabled
-        || connection.options.tunnel_server_name.is_some()
-    {
-        return Err("MySQL alternate hosts require a direct TCP connection".into());
-    }
     if hosts.len() > 4096 || hosts.split(',').count() > 8 {
         return Err("Use up to eight MySQL alternate hosts".into());
     }
@@ -135,7 +159,10 @@ pub(crate) fn mysql_hosts(connection: &MySqlStoredConnection) -> Result<Vec<(&st
         } else {
             (host(entry)?, port)
         };
-        if !targets.contains(&target) {
+        if !targets
+            .iter()
+            .any(|&(host, port)| port == target.1 && host.eq_ignore_ascii_case(target.0))
+        {
             targets.push(target);
         }
     }
@@ -179,7 +206,7 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
             return Err("A MySQL TLS server name requires TLS and a valid DNS name or IP".into());
         }
     }
-    if options.mysql_hosts.is_some() {
+    if mysql_selects_peer(options)? || options.mysql_hosts.is_some() {
         mysql_hosts(connection)?;
     }
     validate_material(

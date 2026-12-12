@@ -204,6 +204,7 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
             let port = if c.port == 0 { 3306 } else { c.port };
             let mode = super::transport::mysql_mode(c)?;
             if c.options.mysql_hosts.is_some()
+                || super::transport::mysql_selects_peer(&c.options)?
                 || c.options
                     .server_name
                     .as_deref()
@@ -1590,6 +1591,23 @@ mod tests {
             dsn,
             "mysql://user%40name:p%3Aa%2Fs%25@db.example:3306/app%2Fdb?ssl-mode=preferred"
         );
+    }
+
+    #[test]
+    fn mysql_catalog_cannot_bypass_native_peer_selection() {
+        let mut connection = mysql_connection("user", "", "app");
+        for (balance, target) in [
+            (true, None),
+            (false, Some("read-write")),
+            (false, Some("read-only")),
+        ] {
+            let StoredConnection::MySQL(mysql) = &mut connection else {
+                unreachable!()
+            };
+            mysql.options.mysql_balance_hosts = balance;
+            mysql.options.mysql_target = target.map(str::to_owned);
+            assert!(sqlx_dsn(&connection).is_err());
+        }
     }
 
     #[test]

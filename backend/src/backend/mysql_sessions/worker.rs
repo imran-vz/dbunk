@@ -61,18 +61,13 @@ pub(super) async fn configure(
     Ok(())
 }
 
-/// Connects and captures the server facts. A read-only record also makes the
-/// server session read-only, in addition to the statement policy.
-pub(super) async fn connect(
-    options: &MySqlConnectOptions,
+/// Apply session policy only on the same authenticated connection that
+/// passed host selection. A failed setup cannot trigger another login.
+pub(super) async fn start_session(
+    mut connection: MySqlConnection,
     settings: &crate::AdapterOptions,
     read_only: bool,
 ) -> Result<Session, MySqlSessionError> {
-    let host = options.get_host().to_owned();
-    let port = options.get_port();
-    let mut connection = options.connect().await.map_err(|error| {
-        MySqlSessionError::Unavailable(crate::dispatch::friendly_sqlx_error(error, &host, port))
-    })?;
     configure(&mut connection, settings, read_only)
         .await
         .map_err(MySqlSessionError::Unavailable)?;

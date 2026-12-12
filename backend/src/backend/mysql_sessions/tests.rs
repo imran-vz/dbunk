@@ -1137,3 +1137,100 @@ async fn tcp_failure_can_select_a_replica_without_overriding_the_tls_name() {
     assert_eq!(prepared.options.get_port(), address.port());
     assert!(prepared.resolved.options.mysql_hosts.is_none());
 }
+
+#[tokio::test]
+async fn target_selection_never_bypasses_unsupported_routes_or_seed_jobs() {
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    for (balance, target) in [
+        (true, None),
+        (false, Some("read-only")),
+        (false, Some("read-write")),
+    ] {
+        mysql.options.mysql_balance_hosts = balance;
+        mysql.options.mysql_target = target.map(str::to_owned);
+        assert!(prepare(&mysql).await.is_err());
+        mysql.ssh_tunnel.enabled = true;
+        assert!(connect_options(&mysql).await.is_err());
+        mysql.ssh_tunnel.enabled = false;
+        mysql.options.mysql_socket = Some("/tmp/mysql.sock".into());
+        assert!(connect_options(&mysql).await.is_err());
+        mysql.options.mysql_socket = None;
+    }
+    mysql.options.mysql_target = Some("primary".into());
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.mysql_target = Some("any".into());
+    assert!(connect_options(&mysql).await.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_host_supplies_the_tls_identity_and_side_connections_stay_pinned() {
+    use tokio::net::TcpListener;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.host = "127.0.0.1".into();
+    mysql.port = first.local_addr().unwrap().port();
+    let port = next.local_addr().unwrap().port();
+    mysql.options.mysql_hosts = Some(format!("localhost:{port}"));
+    mysql.options.mysql_target = Some("read-write".into());
+    mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
+    let prepared = routing::select(&mysql, Duration::from_secs(3), |candidate| async move {
+        assert!(matches!(
+            candidate.options.get_ssl_mode(),
+            MySqlSslMode::VerifyIdentity
+        ));
+        Ok((candidate.options.get_port() == port).then_some(candidate))
+    })
+    .await
+    .unwrap();
+    assert_eq!(prepared.selected_peer, Some(next.local_addr().unwrap()));
+    assert_eq!(prepared.options.get_host(), "localhost");
+    assert_eq!(prepared.resolved.host, "localhost");
+    assert!(prepared.resolved.options.mysql_target.is_none());
+    assert!(prepared.resolved.options.mysql_hosts.is_none());
+    assert!(prepared.resolved.options.mysql_socket.is_some());
+    assert_eq!(mysql.options.mysql_target.as_deref(), Some("read-write"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_login_or_unreadable_role_cannot_try_the_next_endpoint() {
+    use tokio::net::TcpListener;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.host = "127.0.0.1".into();
+    mysql.port = first.local_addr().unwrap().port();
+    mysql.options.mysql_hosts = Some(next.local_addr().unwrap().to_string());
+    mysql.options.mysql_target = Some("read-write".into());
+    for error in [
+        "access denied",
+        "TLS handshake failed",
+        "incomplete role check",
+    ] {
+        let result = routing::select(&mysql, Duration::from_secs(2), |candidate| async move {
+            assert_eq!(candidate.options.get_host(), "127.0.0.1");
+            Err::<Option<()>, _>(error.to_owned())
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), error);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), next.accept())
+            .await
+            .is_err()
+    );
+}

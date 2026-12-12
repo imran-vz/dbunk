@@ -17,6 +17,7 @@
 //! are resolved and the socket opens, so a concurrent edit cannot be
 //! overtaken. The route then lives exactly as long as the worker.
 mod bridge;
+mod routing;
 mod rows;
 mod worker;
 
@@ -834,83 +835,25 @@ pub(super) struct Prepared {
     bridge: Option<bridge::Bridge>,
 }
 
-/// Try another host only before the first successful TCP dial. No MySQL
-/// packet, credential, TLS exchange or command has been sent at this point.
-async fn dial<'a>(
-    hosts: &[(&'a str, u16)],
-    deadline: Duration,
-) -> Result<(&'a str, tokio::net::TcpStream), String> {
-    let budget = deadline / hosts.len().max(1) as u32;
-    for &(host, port) in hosts {
-        if let Ok(Ok(stream)) =
-            tokio::time::timeout(budget, tokio::net::TcpStream::connect((host, port))).await
-        {
-            return Ok((host, stream));
-        }
-    }
-    Err("Could not connect to any configured MySQL host".into())
-}
-
+/// Seed inspection and application open separate connections from these
+/// options. They cannot guarantee a selected server role across both jobs.
 pub(super) async fn prepare(connection: &crate::MySqlStoredConnection) -> Result<Prepared, String> {
-    prepare_with_budget(connection, Duration::from_secs(6)).await
-}
-
-async fn prepare_with_budget(
-    connection: &crate::MySqlStoredConnection,
-    budget: Duration,
-) -> Result<Prepared, String> {
-    let mut options = connect_options(connection).await?;
-    let mut resolved = connection.clone();
-    let multiple = resolved.options.mysql_hosts.take().is_some();
-    let custom_name = resolved.options.server_name.take();
-    let remote_name = resolved.options.tunnel_server_name.take();
-    let name = custom_name
-        .or(remote_name)
-        .filter(|_| !matches!(options.get_ssl_mode(), MySqlSslMode::Disabled));
-    let mut bridge = None;
-    let mut selected_peer = None;
-    let separate_name = name.as_deref().is_some_and(|name| name != connection.host);
-    if multiple || (separate_name && connection.options.mysql_socket.is_none()) {
-        let hosts = crate::dispatch::transport::mysql_hosts(connection)?;
-        let (host, first) = dial(&hosts, budget).await?;
-        let peer = first
-            .peer_addr()
-            .map_err(|_| "Could not identify the MySQL peer")?;
-        let forward = bridge::Bridge::start(first, peer).await?;
-        let path = forward.path()?;
-        resolved.host = name.unwrap_or_else(|| host.to_owned());
-        resolved.port = peer.port();
-        resolved.options.mysql_socket = Some(path.clone());
-        // The worker holds the already established tunnel. SQLx introspection
-        // opens the owned socket, never a new SSH route.
-        resolved.ssh_tunnel = crate::SshTunnelConfig::default();
-        options = options.host(&resolved.host).port(peer.port()).socket(path);
-        selected_peer = multiple.then_some(peer);
-        bridge = Some(forward);
-    } else if let Some(name) = name {
-        // An explicitly configured Unix socket already separates TCP from TLS.
-        resolved.host = name;
-        options = options.host(&resolved.host);
+    if crate::dispatch::transport::mysql_selects_peer(&connection.options)? {
+        return Err("MySQL table seeding does not support balancing or target selection".into());
     }
-    Ok(Prepared {
-        options,
-        selected_peer,
-        resolved,
-        bridge,
+    routing::select(connection, Duration::from_secs(6), |prepared| async move {
+        Ok(Some(prepared))
     })
+    .await
 }
 
 pub(super) async fn probe(
     connection: &crate::MySqlStoredConnection,
     timeout: Duration,
 ) -> Result<(), String> {
-    use sqlx::{ConnectOptions, Connection};
-    let prepared = prepare_with_budget(connection, timeout.min(Duration::from_secs(6))).await?;
-    let mut client = prepared
-        .options
-        .connect()
-        .await
-        .map_err(|error| error.to_string())?;
+    use sqlx::Connection;
+    // The guard owns the selected peer until the probe closes its connection.
+    let (_prepared, mut client) = routing::open(connection, timeout).await?;
     worker::configure(&mut client, &connection.options, connection.read_only).await?;
     client.ping().await.map_err(|error| error.to_string())?;
     // COM_QUIT has no reply. A server that closes before the TLS close
@@ -930,8 +873,8 @@ pub(super) async fn probe(
 }
 
 impl Backend {
-    /// Opens one dedicated MySQL session. Alternate hosts participate only
-    /// in the initial TCP dial. A failed MySQL handshake is never retried.
+    /// Select a peer during startup only. Never retry a failed handshake,
+    /// role probe or application statement.
     pub async fn open_mysql_session(
         &self,
         connection_id: String,
@@ -951,9 +894,12 @@ impl Backend {
                 else {
                     return Err(unavailable("Connection no longer exists"));
                 };
-                if !matches!(connection, StoredConnection::MySQL(_)) {
+                let StoredConnection::MySQL(profile) = &connection else {
                     return Err(unavailable("Connection is not a MySQL connection"));
-                }
+                };
+                // Check stored routing constraints before any SSH forward opens.
+                crate::dispatch::transport::mysql_mode(profile)
+                    .map_err(MySqlSessionError::Unavailable)?;
                 if !credentials::onboarding_completed(&state.pool)
                     .await
                     .map_err(MySqlSessionError::Unavailable)?
@@ -977,13 +923,15 @@ impl Backend {
                 let StoredConnection::MySQL(mysql) = &resolved else {
                     unreachable!("route keeps the engine");
                 };
-                let prepared = tokio::time::timeout_at(deadline, prepare(mysql))
-                    .await
-                    .map_err(|_| unavailable("Loading MySQL options timed out"))?
-                    .map_err(MySqlSessionError::Unavailable)?;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let (prepared, connection) =
+                    tokio::time::timeout_at(deadline, routing::open(mysql, remaining))
+                        .await
+                        .map_err(|_| unavailable("Connecting to MySQL timed out"))?
+                        .map_err(MySqlSessionError::Unavailable)?;
                 let opened = tokio::time::timeout_at(
                     deadline,
-                    worker::connect(&prepared.options, &mysql.options, mysql.read_only),
+                    worker::start_session(connection, &mysql.options, mysql.read_only),
                 )
                 .await
                 .map_err(|_| unavailable("Connecting to MySQL timed out"))??;
