@@ -294,6 +294,7 @@ impl Form {
         form.safe = data.safe_mode;
         form.tls = data.tls.mode;
         form.toggles.pg_ticket = data.driver_options.kerberos_service.is_some();
+        form.toggles.pg_passfile = data.driver_options.passfile.is_some();
         form.read_only = data.read_only;
         let mut engine_values = Vec::new();
         if let Some(settings) = &settings {
@@ -334,6 +335,11 @@ impl Form {
             ),
             ("pg-service", "Service name", String::new()),
             (
+                "pg-passfile",
+                "Password file",
+                data.driver_options.passfile.unwrap_or_default(),
+            ),
+            (
                 "pg-kerberos",
                 "Kerberos service",
                 data.driver_options
@@ -372,6 +378,17 @@ impl Form {
                 String::new(),
             ),
             ("sql-key-alias", "Trusted key alias", String::new()),
+            (
+                "sql-vault-key",
+                "Azure Key Vault key URL with version",
+                String::new(),
+            ),
+            ("sql-vault-tenant", "Azure tenant ID", String::new()),
+            (
+                "sql-enclave-hgs",
+                "Enclave attestation URL (HGS)",
+                String::new(),
+            ),
             ("sql-key-password", "Keystore password", String::new()),
             ("sql-app", "Application name", String::new()),
             ("sql-language", "Language", String::new()),
@@ -392,6 +409,13 @@ impl Form {
                 String::new(),
             ),
             ("cipher-page", "Cipher page size (bytes)", String::new()),
+            ("cipher-header", "Plaintext header (bytes)", String::new()),
+            (
+                "cipher-salt",
+                "External salt (32 hex digits)",
+                String::new(),
+            ),
+            ("cipher-use-hmac", "Page HMAC (on / off)", String::new()),
             ("cipher-iter", "KDF iterations", String::new()),
             (
                 "cipher-kdf",
@@ -403,6 +427,8 @@ impl Form {
                 "HMAC hash (SHA1, SHA256, SHA512)",
                 String::new(),
             ),
+            ("copy-source", "Copy from file (optional)", String::new()),
+            ("copy-key", "Source key (if encrypted)", String::new()),
             ("attachments", "Attachments (JSON)", String::new()),
             ("attachment-keys", "Attachment keys (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
@@ -547,7 +573,11 @@ impl Form {
                 value,
                 matches!(
                     key,
-                    "password" | "sentinel-password" | "sql-key-password" | "attachment-keys"
+                    "password"
+                        | "sentinel-password"
+                        | "sql-key-password"
+                        | "attachment-keys"
+                        | "copy-key"
                 ),
                 window,
                 cx,
@@ -703,6 +733,12 @@ impl Form {
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
                 ssl_negotiation: optional("pg-negotiation"),
+                passfile:match (self.toggles.pg_passfile,optional("pg-passfile")){
+                    (true, Some(path))=>Some(path),
+                    (true,None)=>return Err("Choose a PostgreSQL password file".into()),
+                    (false,Some(_))=>return Err("Review the password file path, then select Use password file or clear the path".into()),
+                    (false,None)=>None,
+                },
                 kerberos_service: if self.toggles.pg_ticket {
                     Some(optional("pg-kerberos").ok_or("Enter the Kerberos service name")?)
                 } else {
@@ -775,6 +811,7 @@ impl Form {
             }
         }
         self.toggles.pg_ticket = false;
+        self.toggles.pg_passfile = false;
         self.toggles.cql_bundle = false;
         self.toggles.always_encrypted = false;
         self.engine = to;
@@ -782,11 +819,17 @@ impl Form {
         // engine. Fresh editors also keep secrets out of the new undo stack.
         for key in [
             "password",
+            "pg-passfile",
             "cql-bundle",
             "sql-keystore",
             "sql-key-alias",
+            "sql-vault-key",
+            "sql-vault-tenant",
+            "sql-enclave-hgs",
             "sql-key-password",
             "attachment-keys",
+            "copy-source",
+            "copy-key",
             "sentinel-password",
             "root-cert",
             "client-cert",
@@ -1087,12 +1130,17 @@ impl Form {
                 {
                     self.replace_field("port", self.toggles.clickhouse_port().into(), window, cx);
                 }
+                if toggle == engine::Toggle::CreateFile && !self.toggles.create_file {
+                    self.replace_field("copy-source", String::new(), window, cx);
+                    self.replace_field("copy-key", String::new(), window, cx);
+                }
                 if toggle == engine::Toggle::RedisCluster {
                     self.replace_field("sentinel-password", String::new(), window, cx);
                 }
                 if matches!(
                     toggle,
                     engine::Toggle::PgTicket
+                        | engine::Toggle::PgPassfile
                         | engine::Toggle::AlwaysEncrypted
                         | engine::Toggle::CqlBundle
                         | engine::Toggle::EntraToken
@@ -1204,6 +1252,18 @@ impl Form {
                 let create = id.is_none()
                     && self.engine == engine::Engine::Sqlite
                     && self.toggles.create_file;
+                let source = if create {
+                    let source = self.value("copy-source", cx);
+                    let key = self.value("copy-key", cx);
+                    if source.trim().is_empty() && !key.is_empty() {
+                        self.fail("Choose a source file or clear its key");
+                        cx.notify();
+                        return;
+                    }
+                    (!source.trim().is_empty()).then_some((source, key))
+                } else {
+                    None
+                };
                 let secondary = self.secondary_password(cx);
                 let password = if self.shows_field("password") {
                     password
@@ -1220,10 +1280,11 @@ impl Form {
                     if create
                         && let DevelopmentEngineConnection::SQLite(sqlite) = &form
                         && let Err(error) = backend
-                            .create_sqlite_with_keys(
+                            .create_sqlite_from(
                                 sqlite.clone(),
                                 password.clone(),
                                 secondary.clone(),
+                                source,
                             )
                             .await
                     {

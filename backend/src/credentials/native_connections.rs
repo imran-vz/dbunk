@@ -103,8 +103,8 @@ pub(crate) async fn mutate(
         } => {
             let previous = all.iter().find(|old| old.id() == connection.id());
             let changed = previous.is_some_and(|old| !destination_matches(connection, old));
-            if super::uses_pg_ticket(connection) && !password.is_empty() {
-                return Err("Clear the password before using a Kerberos ticket".into());
+            if super::external_postgres_login(connection) && !password.is_empty() {
+                return Err("Clear the password before using a ticket or password file".into());
             }
             if matches!(connection,StoredConnection::Cassandra(c) if c.options.cassandra_bundle.is_some())
                 && password.is_empty()
@@ -112,7 +112,7 @@ pub(crate) async fn mutate(
             {
                 return Err("Enter the database token for this Cassandra bundle".into());
             }
-            let remove = super::uses_pg_ticket(connection)
+            let remove = super::external_postgres_login(connection)
                 || matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
                 || matches!(connection, StoredConnection::SQLite(sql) if !sql.options.sqlcipher
                     && previous.is_some_and(|old| old.adapter_options().is_some_and(|o| o.sqlcipher)));

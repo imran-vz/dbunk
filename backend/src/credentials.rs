@@ -653,8 +653,8 @@ pub async fn hydrate(
 }
 
 #[cfg(feature = "isolated-profile")]
-pub(crate) fn uses_pg_ticket(connection: &StoredConnection) -> bool {
-    matches!(connection,StoredConnection::PostgreSQL(pg) if pg.driver_options.as_ref().is_some_and(|o|o.kerberos_service.is_some()))
+pub(crate) fn external_postgres_login(connection: &StoredConnection) -> bool {
+    matches!(connection,StoredConnection::PostgreSQL(pg) if pg.driver_options.as_ref().is_some_and(|o|o.kerberos_service.is_some() || o.passfile.is_some()))
 }
 
 /// Reusing a stored password is safe only while the caller-controlled
@@ -687,6 +687,9 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.cassandra_bundle != b.cassandra_bundle
             || a.cassandra_bundle_sha256 != b.cassandra_bundle_sha256
             || a.sql_strict != b.sql_strict
+            || a.sql_vault_key != b.sql_vault_key
+            || a.sql_vault_tenant != b.sql_vault_tenant
+            || a.sql_enclave_hgs != b.sql_enclave_hgs
             || a.sql_keystore != b.sql_keystore
             || a.sql_keystore_sha256 != b.sql_keystore_sha256
             || a.sql_key_alias != b.sql_key_alias
@@ -731,6 +734,12 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
                         .as_ref()
                         .and_then(|o| o.ssl_negotiation.as_deref())
                         .unwrap_or("postgres")
+                && a.driver_options
+                    .as_ref()
+                    .and_then(|o| o.passfile.as_deref())
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.passfile.as_deref())
                 && a.driver_options
                     .as_ref()
                     .and_then(|o| o.kerberos_service.as_deref())

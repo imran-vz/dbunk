@@ -528,6 +528,9 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.cipher_compatibility.is_some()
                 || o.cipher_raw_key
                 || o.cipher_page_size.is_some()
+                || o.cipher_plaintext_header_size.is_some()
+                || o.cipher_salt.is_some()
+                || o.cipher_use_hmac.is_some()
                 || o.cipher_kdf_iter.is_some()
                 || o.cipher_kdf_hash.is_some()
                 || o.cipher_hmac_hash.is_some()
@@ -572,6 +575,9 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.sql_azure_cli
                 || o.sql_managed_identity
                 || o.sql_strict
+                || o.sql_vault_key.is_some()
+                || o.sql_vault_tenant.is_some()
+                || o.sql_enclave_hgs.is_some()
                 || o.sql_keystore.is_some()
                 || o.sql_key_alias.is_some()
                 || o.sql_keystore_sha256.is_some()

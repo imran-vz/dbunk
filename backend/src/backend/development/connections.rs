@@ -73,6 +73,8 @@ pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passfile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_balance_hosts: Option<String>,
@@ -809,10 +811,10 @@ async fn prepare_engine_probe(
     require_supported(&connection, authority)?;
     // A new authentication boundary must never receive an old credential.
     // A ticket or plain file does not use the credential it replaces.
-    if credentials::uses_pg_ticket(&connection) && !password.is_empty() {
-        return Err("Clear the password before using a Kerberos ticket".into());
+    if credentials::external_postgres_login(&connection) && !password.is_empty() {
+        return Err("Clear the password before using a ticket or password file".into());
     }
-    let passwordless = credentials::uses_pg_ticket(&connection)
+    let passwordless = credentials::external_postgres_login(&connection)
         || matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
         || matches!(&connection, StoredConnection::SQLite(file) if !file.options.sqlcipher);
     if !passwordless
@@ -1165,6 +1167,7 @@ impl DevelopmentPostgresConnection {
                 channel_binding: options.channel_binding,
                 ssl_negotiation: options.ssl_negotiation,
                 kerberos_service: options.kerberos_service,
+                passfile: options.passfile,
                 target_session_attrs: options.target_session_attrs,
                 load_balance_hosts: options.load_balance_hosts,
                 application_name: options.application_name,
@@ -1251,6 +1254,7 @@ impl DevelopmentPostgresConnection {
                 channel_binding: self.driver_options.channel_binding,
                 ssl_negotiation: self.driver_options.ssl_negotiation,
                 kerberos_service: self.driver_options.kerberos_service,
+                passfile: self.driver_options.passfile,
                 target_session_attrs: self.driver_options.target_session_attrs,
                 load_balance_hosts: self.driver_options.load_balance_hosts,
                 application_name: self.driver_options.application_name,

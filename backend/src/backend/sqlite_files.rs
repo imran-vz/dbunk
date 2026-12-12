@@ -7,6 +7,7 @@ use crate::{AdapterOptions, AttachmentKey, SqliteStoredConnection};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::Path;
+mod copy;
 
 pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     if options
@@ -18,6 +19,9 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     if !options.sqlcipher
         && (options.cipher_raw_key
             || options.cipher_page_size.is_some()
+            || options.cipher_plaintext_header_size.is_some()
+            || options.cipher_salt.is_some()
+            || options.cipher_use_hmac.is_some()
             || options.cipher_kdf_iter.is_some()
             || options.cipher_kdf_hash.is_some()
             || options.cipher_hmac_hash.is_some())
@@ -38,6 +42,34 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     }
     if options.cipher_raw_key && options.cipher_kdf_iter.is_some() {
         return Err("SQLCipher raw keys bypass passphrase iterations".into());
+    }
+    let header = options.cipher_plaintext_header_size.unwrap_or(0);
+    if header != 0 {
+        let default_page = if matches!(options.cipher_compatibility, Some(1..=3)) {
+            1024
+        } else {
+            4096
+        };
+        let page = options.cipher_page_size.unwrap_or(default_page);
+        if !header.is_multiple_of(16) || header >= page.saturating_sub(16) {
+            return Err(
+                "Use a plaintext header in 16-byte blocks smaller than the usable first page"
+                    .into(),
+            );
+        }
+        if options.cipher_salt.is_none() && !options.cipher_raw_key {
+            return Err("A plaintext header needs an external 16-byte salt".into());
+        }
+    }
+    if let Some(salt) = &options.cipher_salt {
+        if header == 0 || salt.len() != 32 || !salt.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "Use 32 hex digits for the salt only with a plaintext SQLCipher header".into(),
+            );
+        }
+    }
+    if options.cipher_use_hmac == Some(false) && options.cipher_hmac_hash.is_some() {
+        return Err("Remove the HMAC hash when page authentication is off".into());
     }
     if options.sqlite_attachments.len() > 10 {
         return Err("Attach up to ten databases".into());
@@ -125,12 +157,32 @@ fn configured(
         if let Some(version) = settings.cipher_compatibility {
             first.push_str(&format!("; PRAGMA cipher_compatibility = {version}"));
         }
+        if let Some(page) = settings.cipher_page_size {
+            // SQLCipher checks the header size against the current page size.
+            first.push_str(&format!("; PRAGMA cipher_page_size = {page}"));
+        }
+        if let Some(enabled) = settings.cipher_use_hmac {
+            first.push_str(if enabled {
+                "; PRAGMA cipher_use_hmac = ON"
+            } else {
+                "; PRAGMA cipher_use_hmac = OFF"
+            });
+        }
+        if let Some(header) = settings.cipher_plaintext_header_size.filter(|n| *n > 0) {
+            if settings.cipher_raw_key && (secret.len() == 96) == settings.cipher_salt.is_some() {
+                return Err(
+                    "Supply the salt once, either after the raw key or in the header salt field"
+                        .into(),
+                );
+            }
+            config = config.pragma("cipher_plaintext_header_size", header.to_string());
+            if let Some(salt) = &settings.cipher_salt {
+                config = config.pragma("cipher_salt", format!("\"x'{salt}'\""));
+            }
+        }
         config = config.disable_statement_logging().pragma("key", first);
         if let Some(n) = settings.cipher_kdf_iter {
             config = config.pragma("kdf_iter", n.to_string());
-        }
-        if let Some(n) = settings.cipher_page_size {
-            config = config.pragma("cipher_page_size", n.to_string());
         }
         if let Some(hash) = settings.cipher_kdf_hash {
             config = config.pragma(
@@ -235,6 +287,15 @@ pub(super) async fn probe(c: &SqliteStoredConnection) -> Result<(), String> {
 }
 
 async fn create(path: &Path, settings: &AdapterOptions, password: &str) -> Result<(), String> {
+    create_from(path, settings, password, None).await
+}
+
+async fn create_from(
+    path: &Path,
+    settings: &AdapterOptions,
+    password: &str,
+    source: Option<(String, String)>,
+) -> Result<(), String> {
     if path
         .try_exists()
         .map_err(|_| "Cannot inspect the database path")?
@@ -249,14 +310,18 @@ async fn create(path: &Path, settings: &AdapterOptions, password: &str) -> Resul
     let config = SqliteConnectOptions::new()
         .filename(temp.path())
         .create_if_missing(false);
-    let mut conn = open(config, settings, password, false).await?;
-    sqlx::query("VACUUM main")
-        .execute(&mut conn)
-        .await
-        .map_err(|_| "Could not initialize the SQLite file")?;
-    conn.close()
-        .await
-        .map_err(|_| "Could not close the new file")?;
+    if let Some((source, key)) = source {
+        copy::snapshot(config, settings, password, &source, &key).await?;
+    } else {
+        let mut conn = open(config, settings, password, false).await?;
+        sqlx::query("VACUUM main")
+            .execute(&mut conn)
+            .await
+            .map_err(|_| "Could not initialize the SQLite file")?;
+        conn.close()
+            .await
+            .map_err(|_| "Could not close the new file")?;
+    }
     temp.as_file()
         .sync_all()
         .map_err(|_| "Could not flush the new file")?;
@@ -278,9 +343,21 @@ impl super::Backend {
 
     pub async fn create_sqlite_with_keys(
         &self,
+        form: super::DevelopmentSqliteConnection,
+        password: String,
+        keys: String,
+    ) -> Result<(), String> {
+        self.create_sqlite_from(form, password, keys, None).await
+    }
+
+    /// Source credentials are used only while creating this file. They never
+    /// become part of the destination profile or the SQL history.
+    pub async fn create_sqlite_from(
+        &self,
         mut form: super::DevelopmentSqliteConnection,
         password: String,
         keys: String,
+        source: Option<(String, String)>,
     ) -> Result<(), String> {
         set_attachment_keys(&mut form.options, &keys)?;
         if self.development()?.kind() != super::NativeProfileKind::GeneralPostgres || form.read_only
@@ -288,7 +365,12 @@ impl super::Backend {
             return Err("Creating a database needs a writable local profile".into());
         }
         validate_sqlite_path(&form.path)?;
-        create(Path::new(&form.path), &form.options, &password).await
+        let path = Path::new(&form.path);
+        if source.is_some() {
+            create_from(path, &form.options, &password, source).await
+        } else {
+            create(path, &form.options, &password).await
+        }
     }
 }
 
@@ -330,6 +412,68 @@ mod tests {
             ..settings
         };
         assert!(open(config(), &wrong, "custom", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn public_header_requires_the_original_external_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ios.sqlite");
+        let mut opts = AdapterOptions {
+            sqlcipher: true,
+            cipher_plaintext_header_size: Some(32),
+            ..Default::default()
+        };
+        assert!(validate(&opts).is_err());
+        opts.cipher_salt = Some("5f".repeat(16));
+        create(&path, &opts, "test-passphrase").await.unwrap();
+        assert!(std::fs::read(&path)
+            .unwrap()
+            .starts_with(b"SQLite format 3\0"));
+        let config = || SqliteConnectOptions::new().filename(&path);
+        let mut conn = open(config(), &opts, "test-passphrase", false)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE secret_records(id INTEGER)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+        let mut reopened = open(config(), &opts, "test-passphrase", true)
+            .await
+            .unwrap();
+        sqlx::query("SELECT id FROM secret_records")
+            .fetch_all(&mut reopened)
+            .await
+            .unwrap();
+        reopened.close().await.unwrap();
+        opts.cipher_salt = Some("61".repeat(16));
+        assert!(open(config(), &opts, "test-passphrase", true)
+            .await
+            .is_err());
+        opts.cipher_plaintext_header_size = Some(33);
+        assert!(validate(&opts).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_hmac_override_is_explicit_and_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let mut options = AdapterOptions {
+            sqlcipher: true,
+            cipher_use_hmac: Some(false),
+            ..Default::default()
+        };
+        create(&path, &options, "legacy").await.unwrap();
+        let config = || SqliteConnectOptions::new().filename(&path);
+        let mut conn = open(config(), &options, "legacy", true).await.unwrap();
+        let hmac: String = sqlx::query_scalar("PRAGMA cipher_use_hmac")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(hmac, "0");
+        conn.close().await.unwrap();
+        options.cipher_use_hmac = None;
+        assert!(open(config(), &options, "legacy", true).await.is_err());
     }
 
     #[tokio::test]

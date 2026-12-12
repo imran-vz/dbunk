@@ -772,6 +772,32 @@ async fn verify_pg_ticket_credentials(backend: &Backend) {
         .save_development_connection(None, pg.clone(), "sample".into())
         .await
         .unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut file_login = pg.clone();
+    file_login.driver_options.passfile = Some(file.path().to_string_lossy().into_owned());
+    assert!(backend
+        .save_development_connection(Some(saved.id.clone()), file_login.clone(), "ignored".into())
+        .await
+        .is_err());
+    let external = backend
+        .save_development_connection(Some(saved.id.clone()), file_login.clone(), String::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        external.postgres.unwrap().driver_options.passfile,
+        file_login.driver_options.passfile
+    );
+    let values = credentials::read_all(
+        &backend.0.state.credentials,
+        crate::CredentialStorageMode::PlainSqlite,
+    )
+    .await
+    .unwrap();
+    assert!(!values.contains_key(&saved.id));
+    backend
+        .save_development_connection(Some(saved.id.clone()), pg.clone(), "sample".into())
+        .await
+        .unwrap();
     pg.driver_options.kerberos_service = Some("postgres".into());
     assert!(backend
         .save_development_connection(Some(saved.id.clone()), pg.clone(), "sample".into())

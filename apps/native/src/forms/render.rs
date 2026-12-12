@@ -534,6 +534,12 @@ impl Form {
                 self.toggles.pg_ticket,
                 cx,
             )));
+            endpoint = endpoint.child(div().col_span(2).child(self.button(
+                "Use password file",
+                FormAction::EngineToggle(engine::Toggle::PgPassfile),
+                self.toggles.pg_passfile,
+                cx,
+            )));
         }
         if engine == Engine::SqlServer && !self.toggles.always_encrypted {
             endpoint = endpoint.child(div().col_span(2).child(self.button(
@@ -591,7 +597,13 @@ impl Form {
             if let Some(store) = self.text_field_with("sql-keystore", errors, false, Some(pick)) {
                 endpoint = endpoint.child(store.col_span_full());
             }
-            for key in ["sql-key-alias", "sql-key-password"] {
+            for key in [
+                "sql-key-alias",
+                "sql-key-password",
+                "sql-vault-key",
+                "sql-vault-tenant",
+                "sql-enclave-hgs",
+            ] {
                 if let Some(f) = field(self, key) {
                     endpoint = endpoint.child(f.col_span(2));
                 }
@@ -624,10 +636,27 @@ impl Form {
             section = section
                 .child(buttons)
                 .child(hint(if self.toggles.create_file {
-                    "Enter a new absolute path. Existing files are never replaced."
+                    "Choose a new path. Copying leaves the source unchanged. SQLCipher controls destination encryption."
                 } else {
                     "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
                 }));
+            if self.toggles.create_file {
+                let pick = self.button("Choose source", FormAction::Pick("copy-source"), false, cx);
+                if let Some(input) = self.text_field_with("copy-source", errors, false, Some(pick))
+                {
+                    section = section.child(input);
+                }
+                if let Some(input) = field(self, "copy-key") {
+                    section = section.child(input);
+                }
+                if !self.toggles.sqlcipher && !self.value("copy-source", cx).is_empty() {
+                    section = section.child(hint("The new copy will be unencrypted."));
+                }
+            }
+        } else if engine == Engine::Postgres && self.toggles.pg_passfile {
+            section = section.child(hint(
+                "Use a private local password file. Saving removes the stored password.",
+            ));
         } else if engine == Engine::Postgres && self.toggles.pg_ticket {
             section=section.child(hint("Uses your current macOS ticket. Enter the server’s full DNS name and your PostgreSQL user."));
         } else if engine == Engine::Redis && self.value("host", cx).trim().starts_with('/') {
@@ -643,7 +672,7 @@ impl Form {
                 "SSH requires one host, a separate port and Contact points only.",
             ));
         } else if engine == Engine::SqlServer && self.toggles.always_encrypted {
-            section=section.child(hint("Uses Microsoft JDBC with a local JDK 17 or newer. Decrypted results can appear in the grid and exports."));
+            section=section.child(hint("Choose a local keystore or Azure Key Vault via Azure CLI. Requires JDK 17+. Decrypted values appear in results and exports."));
         } else if engine == Engine::SqlServer && self.toggles.managed_identity {
             section = section.child(hint(
                 "Uses this Azure VM’s identity to connect directly to Azure SQL. Leave the client ID blank for the system identity.",
@@ -700,6 +729,9 @@ impl Form {
                 "sqlite-mmap",
                 "cipher-compatibility",
                 "cipher-page",
+                "cipher-header",
+                "cipher-salt",
+                "cipher-use-hmac",
                 "cipher-iter",
                 "cipher-kdf",
                 "cipher-hmac",
@@ -768,11 +800,35 @@ impl Form {
                 ));
             }
             for key in driver_fields {
+                if *key == "pg-passfile" && self.shows_field(key) {
+                    let pick =
+                        self.button("Choose file", FormAction::Pick("pg-passfile"), false, cx);
+                    if let Some(path) =
+                        self.text_field_with("pg-passfile", errors, false, Some(pick))
+                    {
+                        driver = driver.child(path.col_span_full());
+                    }
+                    continue;
+                }
                 if let Some(input) = field(self, key) {
                     driver = driver.child(input);
                 }
             }
             if engine == Engine::Sqlite {
+                if self.toggles.sqlcipher
+                    && matches!(
+                        self.value("cipher-use-hmac", cx)
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "off" | "0"
+                    )
+                {
+                    driver = driver.child(
+                        hint("HMAC off disables page authentication. Use only for legacy files.")
+                            .col_span_full(),
+                    );
+                }
                 let toggle = engine::Toggle::ForeignKeys;
                 driver = driver.child(self.button(
                     "Enforce foreign keys",

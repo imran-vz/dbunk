@@ -26,6 +26,7 @@ pub(super) enum Toggle {
     RedisVerify,
     RedisResp3,
     PgTicket,
+    PgPassfile,
     BalanceMySql,
     SqlStrict,
     AlwaysEncrypted,
@@ -59,6 +60,7 @@ pub(super) struct Toggles {
     pub(super) redis_verify: bool,
     redis_resp3: bool,
     pub(super) pg_ticket: bool,
+    pub(super) pg_passfile: bool,
     pub(super) sql_strict: bool,
     pub(super) always_encrypted: bool,
     pub(super) cql_bundle: bool,
@@ -92,6 +94,7 @@ impl Default for Toggles {
             redis_verify: true,
             redis_resp3: false,
             pg_ticket: false,
+            pg_passfile: false,
             sql_strict: false,
             always_encrypted: false,
             cql_bundle: false,
@@ -138,7 +141,8 @@ impl Toggles {
             }
             DevelopmentEngineConnection::SqlServer(c) => {
                 toggles.sql_strict = c.options.sql_strict;
-                toggles.always_encrypted = c.options.sql_keystore.is_some();
+                toggles.always_encrypted =
+                    c.options.sql_keystore.is_some() || c.options.sql_vault_key.is_some();
                 toggles.sql_tls = c.use_tls;
                 toggles.sql_verify = c.verify_tls_cert;
                 toggles.aad_token = c.options.aad_token;
@@ -159,6 +163,7 @@ impl Toggles {
                 toggles.cipher_raw_key = c.options.cipher_raw_key;
             }
             DevelopmentEngineConnection::PostgreSQL(pg) => {
+                toggles.pg_passfile = pg.driver_options.passfile.is_some();
                 toggles.pg_ticket = pg.driver_options.kerberos_service.is_some()
             }
         }
@@ -189,6 +194,7 @@ impl Toggles {
             Toggle::RedisResp3 => self.redis_resp3,
             Toggle::BalanceMySql => self.mysql_balance,
             Toggle::PgTicket => self.pg_ticket,
+            Toggle::PgPassfile => self.pg_passfile,
             Toggle::AlwaysEncrypted => self.always_encrypted,
             Toggle::SqlStrict => self.sql_strict,
             Toggle::CqlBundle => self.cql_bundle,
@@ -220,7 +226,18 @@ impl Toggles {
             Toggle::RedisVerify => self.redis_verify = value,
             Toggle::RedisResp3 => self.redis_resp3 = value,
             Toggle::BalanceMySql => self.mysql_balance = value,
-            Toggle::PgTicket => self.pg_ticket = value,
+            Toggle::PgTicket => {
+                self.pg_ticket = value;
+                if value {
+                    self.pg_passfile = false;
+                }
+            }
+            Toggle::PgPassfile => {
+                self.pg_passfile = value;
+                if value {
+                    self.pg_ticket = false;
+                }
+            }
             Toggle::AlwaysEncrypted => {
                 self.always_encrypted = value;
                 if value {
@@ -300,8 +317,11 @@ impl Toggles {
             return false;
         }
         match key {
-            "sql-keystore" | "sql-key-alias" | "sql-key-password" => self.always_encrypted,
+            "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
+            | "sql-vault-tenant" | "sql-enclave-hgs" => self.always_encrypted,
             "pg-kerberos" => self.pg_ticket,
+            "pg-passfile" => !self.pg_ticket,
+            "password" if engine == Engine::Postgres && self.pg_passfile => false,
             "cql-bundle" => self.cql_bundle,
             "host" | "port" | "local-dc" | "peers" | "rack"
                 if engine == Engine::Cassandra && self.cql_bundle =>
@@ -318,8 +338,16 @@ impl Toggles {
             {
                 false
             }
+            "copy-source" | "copy-key" => self.create_file,
             "cipher-iter" => self.sqlcipher && !self.cipher_raw_key,
-            "password" | "cipher-compatibility" | "cipher-page" | "cipher-kdf" | "cipher-hmac"
+            "password"
+            | "cipher-compatibility"
+            | "cipher-page"
+            | "cipher-header"
+            | "cipher-salt"
+            | "cipher-use-hmac"
+            | "cipher-kdf"
+            | "cipher-hmac"
                 if engine == Engine::Sqlite =>
             {
                 self.sqlcipher
@@ -355,8 +383,9 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 15] = [
+pub(super) const POSTGRES_ONLY: [&str; 16] = [
     "pg-kerberos",
+    "pg-passfile",
     "pg-hosts",
     "channel-binding",
     "pg-negotiation",
@@ -425,16 +454,22 @@ impl Engine {
             "password" => true,
             "cipher-compatibility"
             | "cipher-page"
+            | "cipher-header"
+            | "cipher-salt"
+            | "cipher-use-hmac"
             | "cipher-iter"
             | "cipher-kdf"
             | "cipher-hmac"
             | "attachments"
-            | "attachment-keys" => self == Self::Sqlite,
+            | "attachment-keys"
+            | "copy-source"
+            | "copy-key" => self == Self::Sqlite,
             "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => {
                 self == Self::MySql
             }
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
-            "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-app" | "sql-language"
+            "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
+            | "sql-vault-tenant" | "sql-enclave-hgs" | "sql-app" | "sql-language"
             | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
             "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
@@ -526,6 +561,12 @@ pub(super) fn initial_values(
                     values.push((name, hash.name().into()));
                 }
             }
+            if let Some(salt) = &c.options.cipher_salt {
+                values.push(("cipher-salt", salt.clone()));
+            }
+            if let Some(on) = c.options.cipher_use_hmac {
+                values.push(("cipher-use-hmac", if on { "on" } else { "off" }.into()));
+            }
             if !c.options.sqlite_attachments.is_empty() {
                 values.push((
                     "attachments",
@@ -535,6 +576,7 @@ pub(super) fn initial_values(
             }
             for (key, number) in [
                 ("cipher-page", c.options.cipher_page_size),
+                ("cipher-header", c.options.cipher_plaintext_header_size),
                 ("cipher-iter", c.options.cipher_kdf_iter),
                 ("sqlite-cache", c.options.sqlite_cache_kib),
                 ("sqlite-mmap", c.options.sqlite_mmap_bytes),
@@ -603,6 +645,9 @@ pub(super) fn initial_values(
         ("redis-sentinel", &options.redis_sentinel),
         ("mysql-mode", &options.mysql_sql_mode),
         ("transaction-isolation", &options.transaction_isolation),
+        ("sql-vault-key", &options.sql_vault_key),
+        ("sql-vault-tenant", &options.sql_vault_tenant),
+        ("sql-enclave-hgs", &options.sql_enclave_hgs),
         ("sql-keystore", &options.sql_keystore),
         ("sql-key-alias", &options.sql_key_alias),
         ("sql-app", &options.sql_application_name),
@@ -689,8 +734,24 @@ pub(super) fn input(
         if ssh_tunnel.is_some() {
             return Err("Always Encrypted requires a direct connection".into());
         }
-        if value("sql-keystore").trim().is_empty() || value("sql-key-alias").trim().is_empty() {
-            return Err("Select a keystore and enter one trusted key alias".into());
+        let vault = !value("sql-vault-key").trim().is_empty()
+            || !value("sql-vault-tenant").trim().is_empty();
+        if vault {
+            if !value("sql-keystore").trim().is_empty()
+                || !value("sql-key-alias").trim().is_empty()
+                || !value("sql-key-password").is_empty()
+            {
+                return Err("Clear the local keystore fields before using Azure Key Vault".into());
+            }
+            if value("sql-vault-key").trim().is_empty()
+                || value("sql-vault-tenant").trim().is_empty()
+            {
+                return Err("Enter both the versioned key URL and the Azure tenant ID".into());
+            }
+        } else if value("sql-keystore").trim().is_empty()
+            || value("sql-key-alias").trim().is_empty()
+        {
+            return Err("Select a local keystore and alias or enter an Azure Key Vault key".into());
         }
     }
     let bundle = engine == Engine::Cassandra && toggles.cql_bundle;
@@ -760,6 +821,15 @@ pub(super) fn input(
         sqlcipher: engine == Engine::Sqlite && toggles.sqlcipher,
         cipher_raw_key: engine == Engine::Sqlite && toggles.sqlcipher && toggles.cipher_raw_key,
         cipher_page_size: number("cipher-page")?,
+        cipher_plaintext_header_size: number("cipher-header")?,
+        cipher_salt: optional("cipher-salt"),
+        cipher_use_hmac: optional("cipher-use-hmac")
+            .map(|v| match v.to_ascii_lowercase().as_str() {
+                "on" | "1" => Ok(true),
+                "off" | "0" => Ok(false),
+                _ => Err("Use on or off for page HMAC"),
+            })
+            .transpose()?,
         cipher_kdf_iter: number("cipher-iter")?,
         cipher_kdf_hash: optional("cipher-kdf")
             .map(|v| v.parse::<dbunk_lib::backend::CipherHash>())
@@ -808,6 +878,9 @@ pub(super) fn input(
         serial_consistency: optional("serial-consistency"),
         compression: optional("compression"),
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
+        sql_vault_key: optional("sql-vault-key"),
+        sql_vault_tenant: optional("sql-vault-tenant"),
+        sql_enclave_hgs: optional("sql-enclave-hgs"),
         sql_keystore: optional("sql-keystore"),
         sql_key_alias: optional("sql-key-alias"),
         sql_strict: engine == Engine::SqlServer && toggles.sql_strict,
@@ -1175,6 +1248,50 @@ mod tests {
                 !matches!(engine, Engine::SqlServer | Engine::Sqlite)
             );
         }
+    }
+
+    #[test]
+    fn vault_and_enclave_fields_round_trip_only_with_verified_always_encrypted() {
+        let key = "https://workspace.vault.azure.net/keys/orders/0123456789abcdef0123456789abcdef";
+        let hgs = "https://hgs.example.test/Attestation";
+        let fields = [
+            ("host", "db.example.test"),
+            ("port", "1433"),
+            ("user", "reader"),
+            ("sql-vault-key", key),
+            ("sql-vault-tenant", "86afdbe9-8ae1-43c7-a8da-d473791f7806"),
+            ("sql-enclave-hgs", hgs),
+        ];
+        let mut toggles = Toggles::default();
+        toggles.flip(Toggle::AlwaysEncrypted);
+        let saved = input(Engine::SqlServer, values(&fields), policy(), toggles, None).unwrap();
+        assert!(Toggles::from_settings(&saved).always_encrypted);
+        let restored = initial_values(&saved);
+        assert!(restored.contains(&("sql-vault-key", key.to_owned())));
+        assert!(restored.contains(&("sql-enclave-hgs", hgs.to_owned())));
+        let mut conflict = fields.to_vec();
+        conflict.push(("sql-key-password", "old secret"));
+        assert!(
+            input(
+                Engine::SqlServer,
+                values(&conflict),
+                policy(),
+                toggles,
+                None
+            )
+            .is_err()
+        );
+        toggles.flip(Toggle::AlwaysEncrypted);
+        let DevelopmentEngineConnection::SqlServer(off) =
+            input(Engine::SqlServer, values(&fields), policy(), toggles, None).unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            off.options.sql_vault_key.is_none()
+                && off.options.sql_vault_tenant.is_none()
+                && off.options.sql_enclave_hgs.is_none()
+        );
     }
 
     #[test]

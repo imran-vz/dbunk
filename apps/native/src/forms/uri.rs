@@ -124,6 +124,8 @@ impl Form {
             parsed.tls_defaulted,
         )?;
         self.toggles.pg_ticket = false;
+        // A pasted path is not consent to read a local credential file.
+        self.toggles.pg_passfile = false;
         self.read_only |= parsed.read_only;
         self.replace_field("pg-service", service, window, cx);
         let options = parsed.driver_options;
@@ -142,6 +144,7 @@ impl Form {
             ("client-key", parsed.tls.client_key_path.unwrap_or_default()),
             ("server-name", parsed.tls.server_name.unwrap_or_default()),
             ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
+            ("pg-passfile", options.passfile.unwrap_or_default()),
             (
                 "pg-negotiation",
                 options.ssl_negotiation.unwrap_or_default(),
@@ -230,6 +233,7 @@ impl Form {
                                     | "sentinel-password"
                                     | "sql-key-password"
                                     | "attachment-keys"
+                                    | "copy-key"
                             )
                         {
                             self.replace_field(key, value, window, cx);
@@ -283,6 +287,8 @@ impl Form {
             }
         };
         self.toggles.pg_ticket = false;
+        // A pasted path is not consent to read a local credential file.
+        self.toggles.pg_passfile = false;
         // The complete parse succeeds before any field changes. Fresh buffers
         // prevent repeated imports from retaining earlier passwords in undo.
         for (key, value) in [
@@ -291,6 +297,7 @@ impl Form {
             ("pg-target", parsed.target_session_attrs.unwrap_or_default()),
             ("pg-balance", parsed.load_balance_hosts.unwrap_or_default()),
             ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
+            ("pg-passfile", String::new()),
             ("pg-negotiation", parsed.ssl_negotiation.unwrap_or_default()),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
@@ -351,7 +358,7 @@ impl Form {
             .is_focused(window);
         let secret = matches!(
             key,
-            "password" | "sentinel-password" | "sql-key-password" | "attachment-keys"
+            "password" | "sentinel-password" | "sql-key-password" | "attachment-keys" | "copy-key"
         );
         let editor = self.field_editor(value, secret, window, cx);
         let field = &mut self.fields[index];

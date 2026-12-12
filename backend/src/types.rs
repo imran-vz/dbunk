@@ -539,6 +539,10 @@ pub struct AdapterOptions {
     pub cipher_compatibility: Option<u8>,
     pub cipher_raw_key: bool,
     pub cipher_page_size: Option<u32>,
+    pub cipher_plaintext_header_size: Option<u32>,
+    /// A non-secret, externally managed 16-byte salt for plaintext headers.
+    pub cipher_salt: Option<String>,
+    pub cipher_use_hmac: Option<bool>,
     pub cipher_kdf_iter: Option<u32>,
     pub cipher_kdf_hash: Option<CipherHash>,
     pub cipher_hmac_hash: Option<CipherHash>,
@@ -569,6 +573,9 @@ pub struct AdapterOptions {
     pub sql_azure_cli: bool,
     pub sql_managed_identity: bool,
     pub sql_strict: bool,
+    pub sql_vault_key: Option<String>,
+    pub sql_vault_tenant: Option<String>,
+    pub sql_enclave_hgs: Option<String>,
     pub sql_keystore: Option<String>,
     pub sql_keystore_sha256: Option<String>,
     pub sql_key_alias: Option<String>,
@@ -868,6 +875,8 @@ pub(crate) struct PgDriverOptions {
     pub ssl_negotiation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passfile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
