@@ -173,11 +173,20 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
             // `PgConnectOptions` directly; this string only serves the
             // sqlx-Any fallback below.
             let tls = crate::postgres::tls::ResolvedTls::from_postgres(c);
+            let host = if c.host.starts_with('/') {
+                percent_encode_url_component(&c.host)
+            } else if let Ok(ip) = c.host.parse::<std::net::Ipv6Addr>() {
+                format!("[{ip}]")
+            } else if c.host.contains(['@', '?', '#', '/', '\\']) {
+                return Err("Invalid PostgreSQL host".into());
+            } else {
+                c.host.clone()
+            };
 
             Ok(format!(
                 "postgres://{}@{}:{}/{}?{}&password={}",
                 percent_encode_url_component(&c.user),
-                c.host,
+                host,
                 port,
                 percent_encode_url_component(&c.database),
                 crate::postgres::tls::dsn_query(&tls, &c.host, percent_encode_url_component),
@@ -1486,6 +1495,26 @@ mod tests {
         });
 
         assert!(sqlx_dsn(&connection).unwrap_err().contains("TLS name"));
+    }
+
+    #[test]
+    fn postgres_socket_directory_survives_url_parsing() {
+        let mut connection = postgres_connection("user", "pw", "db");
+        let StoredConnection::PostgreSQL(pg) = &mut connection else {
+            unreachable!()
+        };
+        pg.host = "/tmp/pg test".into();
+        pg.ssl = false;
+        pg.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Disable,
+            ..Default::default()
+        });
+        let dsn = sqlx_dsn(&connection).unwrap();
+        let options = sqlx::postgres::PgConnectOptions::from_str(&dsn).unwrap();
+        assert_eq!(
+            options.get_socket().map(|p| p.as_path()),
+            Some(std::path::Path::new("/tmp/pg test"))
+        );
     }
 
     #[test]

@@ -3,7 +3,8 @@
 mod cassandra;
 mod catalog;
 mod edits;
-pub use edits::{CellChange, CellReview};
+pub mod schema;
+pub use edits::{CellChange, CellReview, RowsAction, RowsChange, RowsOutcome, RowsReview};
 mod sql_server;
 mod statement;
 pub use statement::single_editor_statement;
@@ -48,6 +49,7 @@ struct Endpoint {
     aad_token: bool,
     sql_application_name: Option<String>,
     sql_startup: String,
+    sql_azure_cli: bool,
     sql_kerberos: bool,
     sql_azure_redirect: bool,
     local_dc: Option<String>,
@@ -78,14 +80,17 @@ impl Endpoint {
             ca_path: o.ca_path.clone(),
             client_cert: o.client_cert.clone(),
             client_key: o.client_key.clone(),
-            server_name: o
-                .server_name
-                .clone()
-                .or_else(|| o.tunnel_server_name.clone()),
+            server_name: o.server_name.clone().or_else(|| {
+                o.tunnel_server_name.clone().filter(|_| {
+                    connection.engine() == DatabaseEngine::SqlServer
+                        || c.use_tls && c.verify_tls_cert
+                })
+            }),
             read_only: c.read_only,
             aad_token: o.aad_token,
             sql_application_name: o.sql_application_name.clone(),
             sql_startup: super::session_settings::sql_server(o)?,
+            sql_azure_cli: o.sql_azure_cli,
             sql_kerberos: o.sql_kerberos,
             sql_azure_redirect: o.sql_azure_redirect,
             local_dc: o.local_dc.clone(),
@@ -111,15 +116,22 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
                 "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
             );
         }
-        if (endpoint.sql_kerberos || endpoint.sql_azure_redirect)
+        if (endpoint.sql_azure_cli || endpoint.sql_kerberos || endpoint.sql_azure_redirect)
             && connection.ssh_tunnel().is_some_and(|t| t.enabled)
         {
             return Err(
-                "Kerberos and Azure redirection require a direct SQL Server connection".into(),
+                "Kerberos and Azure authentication or redirection require a direct SQL Server connection".into(),
             );
         }
         sql_server::validate(&endpoint)
     } else {
+        if connection.ssh_tunnel().is_some_and(|route| route.enabled)
+            && (!endpoint.cassandra_seeds_only
+                || endpoint.cassandra_peers.is_some()
+                || rustls_pki_types::ServerName::try_from(endpoint.host.as_str()).is_err())
+        {
+            return Err("Cassandra over SSH requires Contact points only, one hostname or IP, a separate port and no peer mappings".into());
+        }
         cassandra::validate(&endpoint)
     }
 }

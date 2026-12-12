@@ -1,0 +1,176 @@
+//! Shared input and immutable reviews for the dedicated SQLx sessions.
+//! Every statement is held separately. Never re-split review text on a
+//! semicolon, which can be part of an identifier or a literal.
+use std::collections::HashSet;
+use uuid::Uuid;
+
+const LIMIT: usize = 1024 * 1024;
+const LARGE: &str =
+    "Review at most 1,000 rows, 100,000 cells, 64 KiB per value and 1 MiB of statements";
+const SHAPE: &str = "Select a named table and complete rows with unique column names";
+
+#[derive(Clone)]
+pub enum Action {
+    Update {
+        values: Vec<(usize, Option<String>)>,
+    },
+    Insert,
+    Delete,
+}
+
+#[derive(Clone)]
+pub struct Change {
+    pub namespace: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub action: Action,
+}
+
+impl Change {
+    pub fn validate(&self) -> Result<(), String> {
+        let width = self.columns.len();
+        let mut unique = HashSet::new();
+        let name = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control);
+        if !name(&self.namespace)
+            || !name(&self.table)
+            || !(1..=4096).contains(&width)
+            || self.columns.iter().any(|s| !name(s) || !unique.insert(s))
+            || self.rows.is_empty()
+            || self.rows.iter().any(|row| row.len() != width)
+        {
+            return Err(SHAPE.into());
+        }
+        if self.rows.len() > 1000 || self.rows.len() * width > 100_000 {
+            return Err(LARGE.into());
+        }
+        let mut bytes = 0;
+        let mut check = |cell: &Option<String>, count: usize| -> Result<(), String> {
+            if let Some(value) = cell {
+                if value.contains('\0') {
+                    return Err("A grid value contains NUL".into());
+                }
+                if value.len() > 65536 {
+                    return Err(LARGE.into());
+                }
+                bytes += value.len() * count;
+                if bytes > 16 * LIMIT {
+                    return Err(LARGE.into());
+                }
+            }
+            Ok(())
+        };
+        for cell in self.rows.iter().flatten() {
+            check(cell, 1)?
+        }
+        if let Action::Update { values } = &self.action {
+            let mut seen = HashSet::new();
+            if values.is_empty() {
+                return Err("Choose columns to change".into());
+            }
+            for (index, value) in values {
+                if *index >= width || !seen.insert(*index) {
+                    return Err("Use each replacement column once".into());
+                }
+                check(value, self.rows.len())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Review {
+    epoch: Uuid,
+    change: Change,
+    schema: String,
+    statements: Vec<String>,
+    sql: String,
+}
+
+impl Review {
+    pub(crate) fn new(
+        epoch: Uuid,
+        change: Change,
+        schema: String,
+        statements: Vec<String>,
+    ) -> Result<Self, String> {
+        change.validate()?;
+        if statements.is_empty() {
+            return Err("No rows would change".into());
+        }
+        if statements.len() > change.rows.len()
+            || statements
+                .iter()
+                .any(|s| s.trim().is_empty() || s.contains('\0'))
+        {
+            return Err(SHAPE.into());
+        }
+        if statements
+            .iter()
+            .fold(0usize, |n, s| n.saturating_add(s.len() + 1))
+            > LIMIT
+            || schema.len() > 8 * LIMIT
+        {
+            return Err(LARGE.into());
+        }
+        let sql = statements.join("\n");
+        Ok(Self {
+            epoch,
+            change,
+            schema,
+            statements,
+            sql,
+        })
+    }
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+    pub fn count(&self) -> usize {
+        self.statements.len()
+    }
+    pub(crate) fn change(&self) -> &Change {
+        &self.change
+    }
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+    pub(crate) fn statements(&self) -> &[String] {
+        &self.statements
+    }
+    pub(crate) fn matches(&self, epoch: Uuid) -> bool {
+        self.epoch == epoch
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub applied: usize,
+    pub total: usize,
+    pub error: Option<String>,
+    pub uncertain: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_malformed_or_ambiguous_edits_before_sql_generation() {
+        let mut change = Change {
+            namespace: "app".into(),
+            table: "items".into(),
+            columns: vec!["id".into(), "name".into()],
+            rows: vec![vec![Some("1".into()), None]],
+            action: Action::Update {
+                values: vec![(1, None), (1, Some("x".into()))],
+            },
+        };
+        assert!(change.validate().is_err());
+        change.action = Action::Insert;
+        assert!(change.validate().is_ok());
+        change.rows.push(vec![None]);
+        assert!(change.validate().is_err());
+        change.rows.pop();
+        change.columns[1] = "id".into();
+        assert!(change.validate().is_err());
+    }
+}

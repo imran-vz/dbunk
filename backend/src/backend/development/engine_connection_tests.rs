@@ -716,3 +716,29 @@ fn trust_changes_require_new_credentials_and_mismatched_options_are_rejected() {
     cluster.options.mysql_tls = Some(crate::MySqlTlsMode::Required);
     assert!(cql(cluster).is_err());
 }
+
+#[test]
+fn cql_ssh_only_allows_one_pinned_endpoint() {
+    let mut input = remote("one.invalid", 9042);
+    input.options.cassandra_seeds_only = true;
+    let mut saved = DevelopmentEngineConnection::Cassandra(input)
+        .into_stored("id".into(), None)
+        .unwrap();
+    let StoredConnection::Cassandra(c) = &mut saved else {
+        unreachable!()
+    };
+    c.ssh_tunnel.enabled = true;
+    assert!(crate::backend::remote::validate(&saved).is_ok());
+    for (host, restricted) in [
+        ("one.invalid,two.invalid", true),
+        ("one.invalid:9042", true),
+        ("one.invalid", false),
+    ] {
+        let StoredConnection::Cassandra(c) = &mut saved else {
+            unreachable!()
+        };
+        c.host = host.into();
+        c.options.cassandra_seeds_only = restricted;
+        assert!(crate::backend::remote::validate(&saved).is_err());
+    }
+}

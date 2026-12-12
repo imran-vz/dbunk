@@ -55,7 +55,7 @@ pub struct DevelopmentSqliteConnection {
     #[serde(default)]
     pub options: crate::AdapterOptions,
     pub name: String,
-    /// Absolute path of an existing database file. Never created by dbunk.
+    /// Absolute path or :memory:. Only the explicit create action creates a file.
     pub path: String,
     pub environment: DevelopmentEnvironment,
     pub safe_mode: DevelopmentSafeMode,
@@ -303,7 +303,7 @@ impl DevelopmentEngineConnection {
     /// columns the form does not edit (role, activity, organization, disabled
     /// route options and SQLite sentinel columns). A saved record keeps its
     /// engine; switching engines means creating a new connection.
-    pub(super) fn into_stored(
+    pub(in crate::backend) fn into_stored(
         self,
         id: String,
         previous: Option<&StoredConnection>,
@@ -553,6 +553,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.compression.is_some()))
         || (engine != E::SqlServer
             && (o.aad_token
+                || o.sql_azure_cli
                 || o.sql_kerberos
                 || o.sql_azure_redirect
                 || o.sql_application_name.is_some()
@@ -628,11 +629,6 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         }
         StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c) => {
             transport::validate_material(o, c.use_tls, c.verify_tls_cert)?;
-            if engine == E::Cassandra && c.ssh_tunnel.enabled {
-                return Err(
-                    "Cassandra peer discovery requires direct connectivity to the cluster".into(),
-                );
-            }
             crate::backend::remote::validate(connection)
         }
     }

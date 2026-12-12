@@ -1123,6 +1123,8 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
         &[
             "alternateHosts",
             "channelBinding",
+            "targetSessionAttrs",
+            "loadBalanceHosts",
             "applicationName",
             "timeZone",
             "lockTimeoutMs",

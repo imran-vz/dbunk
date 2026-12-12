@@ -1,7 +1,7 @@
 //! Run only from tools/native/adapter_fixtures.py against a new loopback fixture.
 use dbunk_lib::backend::{
     clickhouse::ClickHouseQueryOutcome,
-    remote::{CellChange, QueryOutcome},
+    remote::{schema, CellChange, QueryOutcome, RemoteSession, RowsAction, RowsChange},
     server_tools::server_tools,
     *,
 };
@@ -32,9 +32,56 @@ async fn main() -> Result<(), String> {
     backend
         .configure_development_credentials(DevelopmentStorageMode::PlainSqlite, None)
         .await?;
+    if kind == "sqlite" || kind == "sqlcipher" {
+        let path = root.path().join("scratch.sqlite");
+        let settings = DevelopmentSqliteConnection {
+            name: kind.clone(),
+            path: path.to_string_lossy().into_owned(),
+            options: AdapterOptions {
+                sqlcipher: kind == "sqlcipher",
+                ..Default::default()
+            },
+            environment: DevelopmentEnvironment::Test,
+            safe_mode: DevelopmentSafeMode::Strict,
+            read_only: false,
+        };
+        let key = if settings.options.sqlcipher {
+            secret
+        } else {
+            String::new()
+        };
+        backend
+            .create_sqlite_database(settings.clone(), key.clone())
+            .await?;
+        let saved = backend
+            .save_development_engine_connection(
+                None,
+                DevelopmentEngineConnection::SQLite(settings),
+                key,
+                Default::default(),
+            )
+            .await?;
+        let session = backend.open_sqlite_session(saved.id).await?;
+        let result = session
+            .execute(
+                session.ticket(),
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)".into(),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            result,
+            sqlite_session::SqliteExecution::Completed { .. }
+        ));
+        exercise_grid(Grid::Sqlite(&session), "main", "items").await?;
+        session.close(std::time::Duration::from_secs(3)).await?;
+        backend.shutdown().await?;
+        return Ok(());
+    }
     let mut form = json!({"name":kind,"host":"127.0.0.1","port":port,"user":"dbunk","environment":"test","safeMode":"strict","readOnly":false});
     let mut extra = match kind.as_str() {
-        "postgres" | "postgres-tls" | "postgres-alternate" => {
+        "postgres" | "postgres-tls" | "postgres-alternate" | "postgres-unix" => {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
         "mysql" | "mysql-tls" | "mysql-verified" | "mariadb" | "mysql-failover" => {
@@ -49,10 +96,36 @@ async fn main() -> Result<(), String> {
         "sqlserver" | "sqlserver-tls" | "sqlserver-verified" => {
             json!({"engine":"SQL Server","database":"tempdb","user":"sa","useTls":kind=="sqlserver-tls","verifyTlsCert":false})
         }
-        "cassandra" | "cassandra-tls" => {
+        "cassandra" | "cassandra-tls" | "cassandra-auth" => {
             json!({"engine":"Cassandra","database":"","user":"","useTls":kind.ends_with("-tls"),"verifyTlsCert":true,"options":{"cassandraPageSize":128,"cassandraKeepaliveSecs":20,"compression":"lz4","consistency":"LOCAL_ONE"}})
         }
         _ => return Err("Unknown fixture".into()),
+    };
+    if kind == "cassandra-auth" {
+        extra["user"] = json!("dbunk");
+    }
+    #[cfg(unix)]
+    let _socket = if kind == "postgres-unix" {
+        let directory = tempfile::Builder::new()
+            .prefix("pg-test-")
+            .tempdir_in("/tmp")
+            .map_err(|e| e.to_string())?;
+        let socket =
+            tokio::net::UnixListener::bind(directory.path().join(format!(".s.PGSQL.{port}")))
+                .map_err(|e| e.to_string())?;
+        form["host"] = json!(directory.path());
+        let bridge = tokio::spawn(async move {
+            while let Ok((mut client, _)) = socket.accept().await {
+                let Ok(mut server) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+                else {
+                    break;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            }
+        });
+        Some((directory, bridge))
+    } else {
+        None
     };
     if kind == "postgres-alternate" {
         form["port"] = json!(env::var("DBUNK_REFUSED_PORT")
@@ -60,6 +133,13 @@ async fn main() -> Result<(), String> {
             .parse::<u16>()
             .unwrap());
         extra["driverOptions"]["alternateHosts"] = json!(format!("127.0.0.1:{port}"));
+    }
+    if kind == "postgres" {
+        extra["driverOptions"]["targetSessionAttrs"] = json!("primary");
+        extra["driverOptions"]["loadBalanceHosts"] = json!("random");
+    }
+    if kind == "postgres-alternate" {
+        extra["driverOptions"]["targetSessionAttrs"] = json!("read-write");
     }
     if kind == "postgres-tls" {
         extra["driverOptions"]["channelBinding"] = json!("require");
@@ -104,6 +184,17 @@ async fn main() -> Result<(), String> {
     form.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
+    if kind == "postgres" {
+        let mut wrong = form.clone();
+        wrong["driverOptions"]["targetSessionAttrs"] = json!("standby");
+        let standby = serde_json::from_value(wrong).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            backend
+                .test_development_engine_connection(None, standby, secret.clone())
+                .await?,
+            DevelopmentConnectionTest::Failed { .. }
+        ));
+    }
     if env::var("DBUNK_CA").is_ok() {
         let mut wrong = form.clone();
         let key = if kind == "postgres-tls" {
@@ -162,6 +253,9 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             assert_eq!(rows.rows[0], [Some("42".into()), None, Some("13".into())]);
+            let table = format!("items_{}", kind.replace('-', "_"));
+            session.query(format!("CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(64)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
+            exercise_grid(Grid::Mysql(&session), "dbunk", &table).await?;
             session.close().await;
         }
         DevelopmentEngineConnection::Redis(_) => {
@@ -173,7 +267,7 @@ async fn main() -> Result<(), String> {
                         vec![
                             b"SET".to_vec(),
                             key.as_bytes().to_vec(),
-                            b"example".to_vec(),
+                            key.as_bytes().to_vec(),
                         ],
                         true,
                     )
@@ -198,6 +292,103 @@ async fn main() -> Result<(), String> {
                 }
             }
             assert!(keys.contains(&b"alpha".to_vec()) && keys.contains(&b"beta".to_vec()));
+            if kind == "redis-cluster" {
+                let tokens = |command: &str| {
+                    command
+                        .split_whitespace()
+                        .map(|word| word.as_bytes().to_vec())
+                        .collect()
+                };
+                let multi = "MGET beta missing alpha beta";
+                let outcome = session
+                    .run(tokens(multi), false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(
+                    matches!(outcome, RedisConsoleOutcome::NeedsConfirmation { .. }),
+                    "{outcome:?}"
+                );
+                for (command, expected) in [
+                    (
+                        multi,
+                        RedisValue::Array(vec![
+                            RedisValue::Text("beta".into()),
+                            RedisValue::Nil,
+                            RedisValue::Text("alpha".into()),
+                            RedisValue::Text("beta".into()),
+                        ]),
+                    ),
+                    ("EXISTS alpha beta alpha", RedisValue::Int(3)),
+                ] {
+                    let reply = session
+                        .run(tokens(command), true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    assert!(
+                        matches!(&reply, RedisConsoleOutcome::Reply {value, truncated:false,..} if value==&expected),
+                        "{reply:?}"
+                    );
+                }
+                for command in [
+                    "XADD {events}a * f a",
+                    "XADD {events}b * f b",
+                    "XREAD COUNT 2 STREAMS {events}a {events}b 0 0",
+                    "DEL {events}a {events}b",
+                ] {
+                    let reply = session
+                        .run(tokens(command), true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    assert!(
+                        matches!(
+                            &reply,
+                            RedisConsoleOutcome::Reply {
+                                value: RedisValue::Text(_)
+                                    | RedisValue::Array(_)
+                                    | RedisValue::Int(2),
+                                truncated: false,
+                                ..
+                            }
+                        ),
+                        "{reply:?}"
+                    );
+                }
+            }
+            if kind == "sentinel" {
+                redirect_fixture_sentinel(port).await?;
+                let first = session
+                    .run(
+                        vec![
+                            b"SET".to_vec(),
+                            b"withheld".to_vec(),
+                            b"should never be sent".to_vec(),
+                        ],
+                        true,
+                    )
+                    .await;
+                assert!(
+                    matches!(first,Err(RedisSessionError::Failed(ref reason)) if reason.contains("new primary")),
+                    "{first:?}"
+                );
+                let page = session
+                    .scan(0, None, "*")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(page.keys.is_empty());
+                let written = session
+                    .run(
+                        vec![b"SET".to_vec(), b"resumed".to_vec(), b"yes".to_vec()],
+                        true,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert!(matches!(written, RedisConsoleOutcome::Reply { .. }));
+                let page = session
+                    .scan(0, None, "*")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(page.keys[0].name, b"resumed");
+            }
         }
         DevelopmentEngineConnection::ClickHouse(_) => {
             let session = backend
@@ -245,6 +436,49 @@ async fn main() -> Result<(), String> {
                     );
                 }
             }
+            if kind.contains("-tcp") {
+                for sql in [
+                    "CREATE TEMPORARY TABLE precise (id UInt64, price Decimal(38,9), tags Array(String), item Tuple(Int32,String), matrix Array(Array(Int32)))",
+                    r"INSERT INTO precise (id,price,tags,item,matrix) VALUES (1,1234567890123456789012345678.123456789,['it''s','a\nb'],(-7,'x\\y'),[[1,2],[3]]),(2,-0.010000001,[],(8,'ok'),[[],[4]])",
+                    "SELECT toString(price), tags[2], tupleElement(item,2), matrix[1][2] FROM precise ORDER BY id",
+                ]{
+                    let ClickHouseQueryOutcome::Rows(rows)=session.query(sql,true,&id()).await.map_err(|e|e.message)? else{return Err("Unexpected confirmation".into())};
+                    if sql.starts_with("SELECT"){
+                        assert_eq!(rows.rows[0],[Some("1234567890123456789012345678.123456789".into()),Some("a\nb".into()),Some("x\\y".into()),Some("2".into())]);
+                        assert_eq!(rows.rows[1][0].as_deref(),Some("-0.010000001"));
+                    }
+                }
+                for sql in [
+                    "CREATE TEMPORARY TABLE map_probe (id UInt64, tags Map(String, Array(Int32)))",
+                    "INSERT INTO map_probe VALUES (1, map('k',[1,2])), (2, {'k':[3]})",
+                    "SELECT id, tags, tags['k'][1] FROM map_probe ORDER BY id",
+                    "SELECT CAST(tuple(1, 'x'), 'Tuple(id UInt8, label String)'), [toDate32('1960-01-01')], CAST((1., 2.),'Point'), true",
+                    r#"SELECT CAST('{"name":"tea","qty":7}', 'JSON') SETTINGS output_format_native_write_json_as_string=1"#,
+                    "SELECT NULL, CAST(toUInt64(42), 'Variant(String, UInt64)'), toIntervalDay(5), toDateTime64(0, 3, 'UTC')",
+                ] {
+                    let ClickHouseQueryOutcome::Rows(rows) = session.query(sql, true, &id()).await.map_err(|e| format!("{sql}: {}",e.message))? else {
+                        return Err("Unexpected confirmation".into())
+                    };
+                    if sql.starts_with("SELECT id") {
+                        assert_eq!(rows.rows[0][1].as_deref(), Some(r#"{"k":[1,2]}"#));
+                        assert_eq!(rows.rows[1][2].as_deref(),Some("3"));
+                    } else if sql.contains("output_format_native_write_json_as_string") {
+                        let value = serde_json::from_str::<serde_json::Value>(rows.rows[0][0].as_deref().unwrap()).unwrap();
+                        assert_eq!(value,json!({"name":"tea","qty":7}));
+                    } else if sql.starts_with("SELECT CAST") {
+                        assert_eq!(rows.rows[0],[Some(r#"{"id":1,"label":"x"}"#.into()),Some(r#"["1960-01-01"]"#.into()),Some("(1,2)".into()),Some("true".into())]);
+                    } else if sql.starts_with("SELECT NULL") {
+                        assert_eq!(&rows.rows[0][..3], &[None,Some("42".into()),Some("5".into())]);
+                    }
+                }
+            }
+            let table = format!("grid_{}", kind.replace('-', "_"));
+            let ddl=format!("CREATE TABLE default.{table} (id UInt64, label Nullable(String)) ENGINE=MergeTree ORDER BY id");
+            session
+                .query(&ddl, true, &id())
+                .await
+                .map_err(|e| e.message)?;
+            exercise_grid(Grid::ClickHouse(&session), "default", &table).await?;
             for (tool, sql) in server_tools("ClickHouse") {
                 session
                     .query(sql, true, &id())
@@ -332,6 +566,10 @@ async fn main() -> Result<(), String> {
             session.apply_cell(review, &id()).await?;
             let next = session.browse(db, table, None, 0, 101, &id()).await?;
             assert_eq!(next.rows[0][1].as_deref(), Some("after"));
+            exercise_rows(&session, engine, db, table).await?;
+            if engine == "Cassandra" {
+                exercise_collections(&session).await?;
+            }
             session.close().await;
         }
         DevelopmentEngineConnection::PostgreSQL(_) => {
@@ -344,5 +582,323 @@ async fn main() -> Result<(), String> {
     }
     backend.shutdown().await?;
     println!("{kind} passed");
+    Ok(())
+}
+
+async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {
+    for sql in [
+        "CREATE TABLE dbunk.collections_probe (id int PRIMARY KEY, marker text, flags set<int>, scores map<text,bigint>, frozen_tags frozen<list<text>> )".into(),
+        schema::statement("Cassandra", "dbunk", "collections_probe", schema::Change::AddColumn, "tags", "list<text>")?,
+        "INSERT INTO dbunk.collections_probe (id,marker,tags,flags,scores,frozen_tags) VALUES (1,'live',['a','O''Neil'],{1,3},{'x':9007199254740993},['old'])".into()
+    ] {
+        let QueryOutcome::NeedsConfirmation(_, review) = session.query(&sql, None, &id()).await? else {return Err("Missing schema review".into())};
+        session.query(&sql,Some(review),&id()).await?;
+    }
+    let page = session
+        .browse("dbunk", "collections_probe", None, 0, 10, &id())
+        .await?;
+    let index = |name: &str| page.columns.iter().position(|c| c.name == name).unwrap();
+    let plan = || RowsChange {
+        database: "dbunk".into(),
+        table: "collections_probe".into(),
+        epoch: session.data_epoch().unwrap(),
+        columns: page.columns.iter().map(|c| c.name.clone()).collect(),
+        rows: page.rows.clone(),
+        action: RowsAction::Update {
+            values: vec![
+                (index("tags"), Some(r#"["new","O'Neil"]"#.into())),
+                (index("flags"), Some("[2,4]".into())),
+                (index("scores"), Some(r#"{"x":9007199254740995}"#.into())),
+                (index("frozen_tags"), Some(r#"["next"]"#.into())),
+            ],
+        },
+    };
+    for n in [1, 0] {
+        let review = session.review_rows(plan()).await?;
+        let result = session.apply_rows(review, &id()).await?;
+        assert_eq!(result.applied, n, "{result:?}");
+        assert!(!result.uncertain);
+    }
+    let next = session
+        .browse("dbunk", "collections_probe", None, 0, 10, &id())
+        .await?;
+    assert!(next.rows[0][index("scores")]
+        .as_deref()
+        .unwrap()
+        .contains("9007199254740995"));
+    Ok(())
+}
+
+async fn exercise_rows(
+    session: &RemoteSession,
+    engine: &str,
+    db: &str,
+    table: &str,
+) -> Result<(), String> {
+    let change = |action, rows| RowsChange {
+        database: db.into(),
+        table: table.into(),
+        epoch: session.data_epoch().unwrap(),
+        columns: vec!["id".into(), "label".into()],
+        rows,
+        action,
+    };
+    let values = |label: &str| {
+        (2..=3)
+            .map(|n| vec![Some(n.to_string()), Some(label.into())])
+            .collect::<Vec<_>>()
+    };
+    let update = || RowsAction::Update {
+        values: vec![(1, Some("done".into()))],
+    };
+    for (action, rows) in [
+        (RowsAction::Insert, values("new")),
+        (update(), values("new")),
+    ] {
+        let reviewed = session.review_rows(change(action, rows)).await?;
+        let outcome = session.apply_rows(reviewed, &id()).await?;
+        assert_eq!(outcome.applied, 2, "{outcome:?}");
+    }
+    // A conflict on the second row must not replay the first or remove the second.
+    let mut stale = values("done");
+    stale[1][1] = Some("outdated".into());
+    let reviewed = session
+        .review_rows(change(RowsAction::Delete, stale))
+        .await?;
+    let outcome = session.apply_rows(reviewed, &id()).await?;
+    assert_eq!(outcome.applied, 1, "{outcome:?}");
+    assert!(outcome.error.is_some() && !outcome.uncertain, "{outcome:?}");
+    let remaining = session.browse(db, table, None, 0, 101, &id()).await?;
+    assert_eq!(remaining.rows.len(), 2);
+    assert!(remaining
+        .rows
+        .iter()
+        .any(|row| row[0].as_deref() == Some("3") && row[1].as_deref() == Some("done")));
+    let inserted = dataset::Dataset {
+        columns: vec!["id".into(), "label".into()],
+        types: vec!["int".into(), "text".into()],
+        rows: vec![vec![Some("4".into()), Some("O'Brien".into())]],
+        truncated: false,
+    };
+    let script = dataset::insert_script(&inserted, engine, db, table)?;
+    let statements = [
+        script,
+        schema::statement(
+            engine,
+            db,
+            table,
+            schema::Change::AddColumn,
+            "note",
+            if engine == "Cassandra" {
+                "text"
+            } else {
+                "nvarchar(40)"
+            },
+        )?,
+        schema::statement(
+            engine,
+            db,
+            table,
+            schema::Change::CreateIndex,
+            "by_note",
+            "note",
+        )?,
+        schema::statement(engine, db, table, schema::Change::DropIndex, "by_note", "")?,
+        schema::statement(engine, db, table, schema::Change::DropColumn, "note", "")?,
+    ];
+    for sql in statements {
+        let QueryOutcome::NeedsConfirmation(_, review) = session.query(&sql, None, &id()).await?
+        else {
+            return Err("Missing review for generated statement".into());
+        };
+        session.query(&sql, Some(review), &id()).await?;
+    }
+    let result = session.browse(db, table, None, 0, 101, &id()).await?;
+    assert!(result
+        .rows
+        .iter()
+        .any(|r| r[1].as_deref() == Some("O'Brien")));
+    assert_eq!(session.structure(db, table, &id()).await?.columns.len(), 2);
+    Ok(())
+}
+
+// The runner starts two independent writable fixture servers. Move only the
+// disposable Sentinel's advertised endpoint, leaving the old socket writable.
+async fn redirect_fixture_sentinel(port: u16) -> Result<(), String> {
+    let next = env::var("DBUNK_NEXT_PRIMARY")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let client = redis::Client::open(redis::ConnectionInfo {
+        addr: redis::ConnectionAddr::Tcp("127.0.0.1".into(), port),
+        redis: redis::RedisConnectionInfo {
+            password: Some(env::var("DBUNK_SENTINEL_SECRET").unwrap()),
+            ..Default::default()
+        },
+    })
+    .map_err(|_| "Invalid Sentinel fixture")?;
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .map_err(|_| "Cannot contact fixture Sentinel")?;
+    for args in [
+        vec!["REMOVE".to_owned(), "dbunk".into()],
+        vec![
+            "MONITOR".into(),
+            "dbunk".into(),
+            "127.0.0.1".into(),
+            next.to_string(),
+            "1".into(),
+        ],
+        vec![
+            "SET".into(),
+            "dbunk".into(),
+            "auth-pass".into(),
+            env::var("DBUNK_FIXTURE_SECRET").unwrap(),
+        ],
+    ] {
+        redis::cmd("SENTINEL")
+            .arg(args)
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(|_| "Cannot update the disposable Sentinel")?;
+    }
+    Ok(())
+}
+
+enum Grid<'a> {
+    Sqlite(&'a sqlite_session::SqliteSession),
+    Mysql(&'a mysql_sessions::MySqlSession),
+    ClickHouse(&'a clickhouse::ClickHouseSession),
+}
+
+impl Grid<'_> {
+    async fn browse(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        match self {
+            Self::Sqlite(s) => s
+                .browse(s.ticket(), namespace.into(), table.into(), 0, 100)
+                .await
+                .map(|page| page.set.rows)
+                .map_err(|e| e.to_string()),
+            Self::Mysql(s) => s
+                .browse(namespace.into(), table.into(), 0, 100, s.request_id())
+                .await
+                .map(|page| page.rows)
+                .map_err(|e| e.to_string()),
+            Self::ClickHouse(s) => s
+                .browse(namespace, table, Some(("id", false)), 0, 100, &id())
+                .await
+                .map(|page| page.rows)
+                .map_err(|e| e.message),
+        }
+    }
+    async fn sorted(
+        &self,
+        namespace: &str,
+        table: &str,
+        column: &str,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Vec<Vec<Option<String>>>, String> {
+        let order = Some((column.to_owned(), true));
+        match self {
+            Self::Sqlite(s) => s
+                .browse_sorted(
+                    s.ticket(),
+                    namespace.into(),
+                    table.into(),
+                    offset,
+                    limit,
+                    order,
+                )
+                .await
+                .map(|page| page.set.rows)
+                .map_err(|e| e.to_string()),
+            Self::Mysql(s) => s
+                .browse_sorted(
+                    namespace.into(),
+                    table.into(),
+                    offset,
+                    limit,
+                    order,
+                    s.request_id(),
+                )
+                .await
+                .map(|page| page.rows)
+                .map_err(|e| e.to_string()),
+            Self::ClickHouse(s) => s
+                .browse(
+                    namespace,
+                    table,
+                    Some((column, true)),
+                    offset,
+                    limit as usize,
+                    &id(),
+                )
+                .await
+                .map(|page| page.rows)
+                .map_err(|e| e.message),
+        }
+    }
+
+    async fn apply(&self, change: grid_changes::Change) -> Result<(), String> {
+        let review = match self {
+            Self::Sqlite(s) => s.review_rows(s.ticket(), change).await?,
+            Self::Mysql(s) => s.review_rows(s.request_id(), change).await?,
+            Self::ClickHouse(s) => s.review_rows(change).await?,
+        };
+        assert!(!review.sql().is_empty());
+        let outcome = match self {
+            Self::Sqlite(s) => s.apply_rows(s.ticket(), review).await?,
+            Self::Mysql(s) => s.apply_rows(s.request_id(), review).await?,
+            Self::ClickHouse(s) => s.apply_rows(review, &id()).await?,
+        };
+        if outcome.error.is_some() || outcome.applied != outcome.total || outcome.uncertain {
+            return Err(format!("Unconfirmed grid changes: {outcome:?}"));
+        }
+        Ok(())
+    }
+}
+async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(), String> {
+    use grid_changes::{Action, Change};
+    let change = |action, rows| Change {
+        namespace: namespace.into(),
+        table: table.into(),
+        columns: vec!["id".into(), "label".into()],
+        rows,
+        action,
+    };
+    assert!(grid.browse(namespace, table).await?.is_empty());
+    let input = delimited::parse("id,label\n1,one\n2,雪".as_bytes(), false)?;
+    grid.apply(change(Action::Insert, input.rows.clone()))
+        .await?;
+    let original = grid.sorted(namespace, table, "id", 0, 100).await?;
+    assert!(original.iter().eq(input.rows.iter().rev()));
+    grid.apply(change(
+        Action::Update {
+            values: vec![(1, Some("O'Brien".into()))],
+        },
+        original,
+    ))
+    .await?;
+    if !matches!(grid, Grid::ClickHouse(_)) {
+        // Both labels are identical. The stable tie-breaker must return
+        // different keys on consecutive single-row pages.
+        for offset in 0..=1 {
+            let page = grid.sorted(namespace, table, "label", offset, 1).await?;
+            assert_eq!(page[0][0], input.rows[offset as usize][0]);
+        }
+    }
+    let updated = grid.browse(namespace, table).await?;
+    assert_eq!(updated.len(), 2);
+    assert!(updated
+        .iter()
+        .all(|row| row[1].as_deref() == Some("O'Brien")));
+    grid.apply(change(Action::Delete, updated)).await?;
+    assert!(grid.browse(namespace, table).await?.is_empty());
     Ok(())
 }

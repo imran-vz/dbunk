@@ -498,6 +498,7 @@ pub struct AdapterOptions {
     pub serial_consistency: Option<String>,
     pub compression: Option<String>,
     pub aad_token: bool,
+    pub sql_azure_cli: bool,
     pub sql_kerberos: bool,
     pub sql_azure_redirect: bool,
     pub redis_sentinel: Option<String>,
@@ -779,6 +780,10 @@ pub(crate) struct PgDriverOptions {
     pub alternate_hosts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_attrs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance_hosts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

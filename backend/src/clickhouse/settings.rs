@@ -41,6 +41,7 @@ pub(super) fn parse(input: Option<&str>) -> Result<Vec<(&str, &str)>, String> {
             | "fallback_to_stale_replicas_for_distributed_queries" | "input_format_skip_unknown_fields"
             | "input_format_defaults_for_omitted_fields" | "select_sequential_consistency"
             | "cast_keep_nullable" | "aggregate_functions_null_for_empty" | "allow_suspicious_low_cardinality_types"
+            | "output_format_native_write_json_as_string" | "enable_time_time64_type"
             | "allow_experimental_object_type" | "use_hedged_requests" => matches!(value, "0" | "1"),
             "mutations_sync" | "alter_sync" => matches!(value, "0" | "1" | "2"),
             "date_time_input_format" => matches!(value, "basic" | "best_effort" | "best_effort_us"),
@@ -99,6 +100,7 @@ mod tests {
             "session_id=1",
             "max_block_size=1&user=x",
             "join_use_nulls=2",
+            "output_format_native_write_json_as_string=true",
             "max_result_rows=1,max_result_rows=0",
             "log_queries=1;SELECT 1",
         ] {

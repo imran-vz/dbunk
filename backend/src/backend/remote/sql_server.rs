@@ -2,6 +2,7 @@
 //! Cancellation or a partial stream must never leave unread tokens on a
 //! socket that might later run another statement.
 mod auth;
+mod azure;
 pub(super) mod batches;
 mod browser;
 mod values;
@@ -59,6 +60,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
     let target = browser::target(&endpoint.host, endpoint.port)?;
+    azure::validate(endpoint, target.0, target.1)?;
     auth::validate(endpoint, target.0, target.1)?;
     let server = endpoint.server_name.as_deref().unwrap_or(target.0);
     if server.trim().is_empty() || server == "." {
@@ -69,7 +71,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     if server.encode_utf16().count() > 128 || endpoint.database.encode_utf16().count() > 128 {
         return Err("SQL Server host and database names must each fit in 128 UTF-16 units".into());
     }
-    if endpoint.sql_kerberos {
+    if endpoint.sql_kerberos || endpoint.sql_azure_cli {
         return Ok(target);
     }
     if endpoint.aad_token {
@@ -84,7 +86,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     Ok(target)
 }
 
-fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
+async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     let mut config = Config::new();
     // The socket can be a local SSH forward. TDS login and TLS verification
     // must still use the logical server name.
@@ -110,6 +112,8 @@ fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
         config.authentication(AuthMethod::Integrated);
         #[cfg(not(target_os = "macos"))]
         return Err("SQL Server Kerberos requires macOS".into());
+    } else if endpoint.sql_azure_cli {
+        config.authentication(AuthMethod::aad_token(azure::token().await?));
     } else if endpoint.aad_token {
         if endpoint.password.trim().is_empty() {
             return Err("Microsoft Entra access token is required".into());
@@ -124,7 +128,7 @@ fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         let (host, instance) = validated_target(endpoint)?;
-        let mut config = config(endpoint, host)?;
+        let mut config = config(endpoint, host).await?;
         let snapshot = match endpoint.ca_path.clone() {
             Some(path) => Some(
                 tokio::task::spawn_blocking(move || ca_snapshot(&path))

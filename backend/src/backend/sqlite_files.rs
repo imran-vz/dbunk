@@ -64,9 +64,10 @@ pub(super) async fn open(
     read_only: bool,
 ) -> Result<SqliteConnection, String> {
     let config = if config.get_filename() == Path::new(":memory:") {
-        // SQLx filename() alone does not set SQLITE_OPEN_MEMORY. Keep each
-        // native session isolated, including short-lived connection probes.
-        config.in_memory(true).shared_cache(false).read_only(false)
+        // The literal :memory: filename already creates a private database.
+        // SQLITE_OPEN_MEMORY would also turn ordinary ATTACH paths into
+        // empty in-memory databases instead of opening their existing files.
+        config.in_memory(false).shared_cache(false).read_only(false)
     } else {
         config
     };

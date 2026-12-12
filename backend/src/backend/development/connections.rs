@@ -67,6 +67,10 @@ pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_attrs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance_hosts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
@@ -381,8 +385,9 @@ impl Backend {
                                 (previous, &connection)
                             {
                                 let changed = old.options.aad_token != new.options.aad_token
-                                    || old.options.sql_kerberos != new.options.sql_kerberos;
-                                if changed && !new.options.sql_kerberos && password.is_empty() {
+                                    || old.options.sql_kerberos != new.options.sql_kerberos
+                                    || old.options.sql_azure_cli != new.options.sql_azure_cli;
+                                if changed && !new.options.sql_kerberos && !new.options.sql_azure_cli && password.is_empty() {
                                     return Err("Enter a new credential when switching SQL Server authentication".into());
                                 }
                             }
@@ -780,7 +785,7 @@ async fn prepare_engine_probe(
     require_supported(&connection, authority)?;
     // A new authentication boundary must never receive an old credential.
     // A ticket or plain file does not use the credential it replaces.
-    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos)
+    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli)
         || matches!(&connection, StoredConnection::SQLite(file) if !file.options.sqlcipher);
     if !passwordless
         && password.is_empty()
@@ -1113,6 +1118,8 @@ impl DevelopmentPostgresConnection {
             driver_options: DevelopmentDriverOptions {
                 alternate_hosts: options.alternate_hosts,
                 channel_binding: options.channel_binding,
+                target_session_attrs: options.target_session_attrs,
+                load_balance_hosts: options.load_balance_hosts,
                 application_name: options.application_name,
                 time_zone: options.time_zone,
                 lock_timeout_ms: options.lock_timeout_ms,
@@ -1194,6 +1201,8 @@ impl DevelopmentPostgresConnection {
                 tls_name_override: false,
                 alternate_hosts: self.driver_options.alternate_hosts,
                 channel_binding: self.driver_options.channel_binding,
+                target_session_attrs: self.driver_options.target_session_attrs,
+                load_balance_hosts: self.driver_options.load_balance_hosts,
                 application_name: self.driver_options.application_name,
                 time_zone: self.driver_options.time_zone,
                 lock_timeout_ms: self.driver_options.lock_timeout_ms,

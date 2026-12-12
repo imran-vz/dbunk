@@ -31,7 +31,7 @@ fn fqdn(host: &str) -> bool {
 
 /// Public logical servers have exactly one label before the Azure SQL zone.
 /// Do not treat an arbitrary name containing an Azure suffix as a gateway.
-fn azure_zone(host: &str) -> Option<&'static str> {
+pub(super) fn azure_zone(host: &str) -> Option<&'static str> {
     if !fqdn(host) {
         return None;
     }
@@ -207,6 +207,7 @@ mod tests {
             aad_token: false,
             sql_application_name: None,
             sql_startup: String::new(),
+            sql_azure_cli: false,
             sql_kerberos: false,
             sql_azure_redirect: true,
             local_dc: None,
@@ -219,6 +220,16 @@ mod tests {
             serial_consistency: None,
             compression: None,
         };
+        endpoint.sql_azure_cli = true;
+        let cli = |e: &Endpoint| super::super::azure::validate(e, &e.host, None);
+        assert!(cli(&endpoint).is_ok());
+        endpoint.host = "untrusted.database.windows.net.example".into();
+        assert!(cli(&endpoint).is_err());
+        endpoint.host = "sales.database.windows.net".into();
+        endpoint.ca_path = Some("untrusted".into());
+        assert!(cli(&endpoint).is_err());
+        endpoint.ca_path = None;
+        endpoint.sql_azure_cli = false;
         let check = |e: &Endpoint| validate(e, &e.host, None);
         assert!(check(&endpoint).is_ok());
         endpoint.verify = false;

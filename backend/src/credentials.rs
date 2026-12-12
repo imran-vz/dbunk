@@ -655,6 +655,7 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.mysql_tls != b.mysql_tls
             || a.aad_token != b.aad_token
             || a.sql_kerberos != b.sql_kerberos
+            || a.sql_azure_cli != b.sql_azure_cli
             || a.sql_azure_redirect != b.sql_azure_redirect
             || a.redis_sentinel != b.redis_sentinel
         {

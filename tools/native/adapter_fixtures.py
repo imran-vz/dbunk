@@ -17,7 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
-    "postgres": ("postgres:18-alpine", [5432], ["postgres", "postgres-alternate"]),
+    "sqlite": (None, [], ["sqlite", "sqlcipher"]),
+    "postgres": (
+        "postgres:18-alpine",
+        [5432],
+        ["postgres", "postgres-alternate", "postgres-unix"],
+    ),
     "postgres-tls": ("postgres:18-alpine", [5432], ["postgres-tls"]),
     "mysql-tls": ("mysql:8.4", [3306], ["mysql-verified"]),
     "mysql": ("mysql:8.4", [3306], ["mysql", "mysql-tls", "mysql-failover"]),
@@ -38,6 +43,7 @@ CASES = {
     "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
     "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
     "redis-cluster": ("redis:7-alpine", [6379], ["redis-cluster"]),
+    "cassandra-auth": ("cassandra:5.0", [9042], ["cassandra-auth"]),
     "cassandra": ("cassandra:5.0", [9042], ["cassandra"]),
     "sqlserver-tls": (
         "mcr.microsoft.com/mssql/server:2022-latest",
@@ -133,6 +139,35 @@ def cert(directory):
         )
 
 
+def run_probe(binary, probe, port, env, secret):
+    # The alternate-host check needs a refused connection. Reserve
+    # an unused loopback port without ever listening on it.
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        env["DBUNK_REFUSED_PORT"] = str(refused.getsockname()[1])
+        result = subprocess.run(
+            [binary, probe, port],
+            check=False,
+            env={
+                **{k: v for k, v in os.environ.items() if not k.startswith("DBUNK_")},
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    print(
+        probe,
+        "PASS"
+        if not result.returncode
+        else "FAIL " + result.stderr[-1200:].replace(secret, "[redacted]"),
+        flush=True,
+    )
+    if result.returncode:
+        failures.append(probe)
+    return result
+
+
 def run(kind, binary):
     image, ports, probes = CASES[kind]
     name = "dbunk-test-" + uuid.uuid4().hex
@@ -141,6 +176,10 @@ def run(kind, binary):
         "DBUNK_ADAPTER_FIXTURE": "disposable-loopback",
         "DBUNK_FIXTURE_SECRET": secret,
     }
+    if image is None:
+        for probe in probes:
+            run_probe(binary, probe, "0", env, secret)
+        return
     flags = ["--name", name, "--label", "dbunk.adapter-test=" + name]
     for port in ports:
         flags += ["-p", f"127.0.0.1::{port}"]
@@ -174,12 +213,17 @@ def run(kind, binary):
     elif kind == "sentinel":
         # Use the same private primary port on both sides of Docker so Sentinel's
         # advertised address works in the container and on the test host.
-        with socket.socket() as sock:
+        with socket.socket() as sock, socket.socket() as spare:
             sock.bind(("127.0.0.1", 0))
+            spare.bind(("127.0.0.1", 0))
             primary = sock.getsockname()[1]
+            replacement = spare.getsockname()[1]
+        env["DBUNK_NEXT_PRIMARY"] = str(replacement)
+        flags += ["-p", f"127.0.0.1:{replacement}:{replacement}"]
         env["DBUNK_SENTINEL_SECRET"] = secrets.token_hex(20)
         variables = {
             "PRIMARY_PORT": str(primary),
+            "NEXT_PORT": str(replacement),
             "PRIMARY_PASSWORD": secret,
             "SENTINEL_PASSWORD": env["DBUNK_SENTINEL_SECRET"],
         }
@@ -187,6 +231,7 @@ def run(kind, binary):
         cmd = [
             "-ec",
             """redis-server --port "$PRIMARY_PORT" --requirepass "$PRIMARY_PASSWORD" --daemonize yes
+redis-server --port "$NEXT_PORT" --dir /tmp --requirepass "$PRIMARY_PASSWORD" --daemonize yes
 cat > /tmp/sentinel.conf <<EOF
 port 26379
 requirepass $SENTINEL_PASSWORD
@@ -243,7 +288,10 @@ wait""",
             "HEAP_NEWSIZE": "160M",
             "CASSANDRA_BROADCAST_RPC_ADDRESS": "127.0.0.1",
         }
-        env["DBUNK_FIXTURE_SECRET"] = ""
+        if kind == "cassandra-auth":
+            variables["TEST_CQL_PASSWORD"] = secret
+        else:
+            env["DBUNK_FIXTURE_SECRET"] = ""
     for key in variables:
         flags += ["-e", key]
     with tempfile.TemporaryDirectory(prefix="dbunk-adapter-") as tmp:
@@ -329,6 +377,21 @@ client_encryption_options:
                 if kind == "redis-tls":
                     env["DBUNK_CLIENT_CERT"] = str(Path(tmp) / "client.crt")
                     env["DBUNK_CLIENT_KEY"] = str(Path(tmp) / "client.key")
+            if kind == "cassandra-auth":
+                cfg = Path(tmp) / "cassandra.yaml"
+                docker("cp", container + ":/etc/cassandra/cassandra.yaml", str(cfg))
+                text = cfg.read_text()
+                if "authenticator: AllowAllAuthenticator" not in text:
+                    raise RuntimeError(
+                        "Unexpected Cassandra authentication configuration"
+                    )
+                cfg.write_text(
+                    text.replace(
+                        "authenticator: AllowAllAuthenticator",
+                        "authenticator: PasswordAuthenticator",
+                    )
+                )
+                docker("cp", str(cfg), container + ":/etc/cassandra/cassandra.yaml")
             docker("start", container)
             mapped = [
                 docker("port", container, str(p) + "/tcp").removeprefix("127.0.0.1:")
@@ -336,11 +399,14 @@ client_encryption_options:
             ]
             if not all(p.isdecimal() and 0 < int(p) < 65536 for p in mapped):
                 raise RuntimeError("Unexpected loopback mapping")
-            for _ in range(120):
+            # SQL Server can miss its readiness line during emulated startup
+            # when recovery emits more than a hundred messages between polls.
+            tds = kind.startswith("sqlserver")
+            for _ in range(240 if tds else 120):
                 if docker("inspect", "-f", "{{.State.Running}}", container) != "true":
                     raise RuntimeError("Fixture exited during startup")
                 logs = subprocess.run(
-                    ["docker", "logs", "--tail", "100", container],
+                    ["docker", "logs", "--tail", "1000" if tds else "100", container],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -386,6 +452,23 @@ client_encryption_options:
                 time.sleep(1)
             else:
                 raise RuntimeError("Fixture startup timed out")
+            if kind == "cassandra-auth":
+                # Bootstrap a fresh fixture role after the default system role is created.
+                for _ in range(30):
+                    ready = docker(
+                        "exec",
+                        container,
+                        "sh",
+                        "-ec",
+                        """cqlsh -u cassandra -p cassandra -e "CREATE ROLE IF NOT EXISTS dbunk WITH PASSWORD = '$TEST_CQL_PASSWORD' AND LOGIN = true AND SUPERUSER = true" && echo ready""",
+                        check=False,
+                        timeout=15,
+                    )
+                    if ready == "ready":
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("Could not initialize the disposable role")
             if kind.startswith("clickhouse"):
                 docker(
                     "exec",
@@ -447,35 +530,23 @@ client_encryption_options:
                 )
                 time.sleep(3)
             for i, probe in enumerate(probes):
-                # The alternate-host check needs a refused connection. Reserve
-                # an unused loopback port without ever listening on it.
-                with socket.socket() as refused:
-                    refused.bind(("127.0.0.1", 0))
-                    env["DBUNK_REFUSED_PORT"] = str(refused.getsockname()[1])
-                    result = subprocess.run(
-                        [binary, probe, mapped[min(i, len(mapped) - 1)]],
-                        check=False,
-                        env={
-                            **{
-                                k: v
-                                for k, v in os.environ.items()
-                                if not k.startswith("DBUNK_")
-                            },
-                            **env,
-                        },
-                        capture_output=True,
-                        text=True,
-                        timeout=90,
-                    )
-                print(
-                    probe,
-                    "PASS"
-                    if not result.returncode
-                    else "FAIL " + result.stderr[-1200:].replace(secret, "[redacted]"),
-                    flush=True,
+                result = run_probe(
+                    binary, probe, mapped[min(i, len(mapped) - 1)], env, secret
                 )
-                if result.returncode:
-                    failures.append(probe)
+                if kind == "sentinel" and not result.returncode:
+                    for port in (primary, replacement):
+                        missed = docker(
+                            "exec",
+                            container,
+                            "sh",
+                            "-ec",
+                            f'REDISCLI_AUTH="$PRIMARY_PASSWORD" redis-cli -p {port} EXISTS withheld',
+                        )
+                        if missed != "0":
+                            raise RuntimeError(
+                                "A withheld command was executed during a primary change"
+                            )
+                    print("sentinel change without replay PASS", flush=True)
                 if kind == "redis-multi" and not result.returncode:
                     sizes = [
                         int(
