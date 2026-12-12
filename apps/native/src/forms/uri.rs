@@ -32,10 +32,10 @@ impl Form {
             ("database", parsed.database),
             ("user", parsed.user),
         ] {
-            self.replace_imported_field(key, value, window, cx);
+            self.replace_field(key, value, window, cx);
         }
         if let Some(password) = parsed.password {
-            self.replace_imported_field("password", password, window, cx);
+            self.replace_field("password", password, window, cx);
         }
         if let Some(mode) = parsed.tls_mode {
             self.tls = mode;
@@ -51,7 +51,7 @@ impl Form {
         cx.notify();
     }
 
-    fn replace_imported_field(
+    pub(super) fn replace_field(
         &mut self,
         key: &'static str,
         value: String,

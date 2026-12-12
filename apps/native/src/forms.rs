@@ -50,6 +50,7 @@ enum FormAction {
     Environment(DevelopmentEnvironment),
     Safe(DevelopmentSafeMode),
     Tls(DevelopmentTlsMode),
+    MySqlTls(MySqlTlsMode),
     ReadOnly,
     Favorite,
     Pick(&'static str),
@@ -113,6 +114,7 @@ pub struct Form {
     tunnel: Option<tunnel::State>,
     engine: engine::Engine,
     toggles: engine::Toggles,
+    saved_aad_token: bool,
     /// The field whose editor has focus at the last render; its well shows
     /// the accent edge.
     focused_field: Option<&'static str>,
@@ -149,6 +151,7 @@ impl Form {
             tunnel: None,
             engine: engine::Engine::Postgres,
             toggles: engine::Toggles::default(),
+            saved_aad_token: false,
             focused_field: None,
         }
     }
@@ -293,6 +296,9 @@ impl Form {
             let policy = engine::Policy::of(settings);
             form.engine = engine::Engine::of(settings);
             form.toggles = engine::Toggles::from_settings(settings);
+            if form.engine == engine::Engine::SqlServer {
+                form.saved_aad_token = form.toggles.aad_token;
+            }
             form.environment = policy.environment;
             form.safe = policy.safe_mode;
             form.read_only = policy.read_only;
@@ -308,6 +314,7 @@ impl Form {
             ("port", "Port", data.port.to_string()),
             ("db-number", "Database number", "0".into()),
             ("database", "Database", data.database),
+            ("local-dc", "Local datacenter", String::new()),
             ("url-path", "URL path", String::new()),
             ("user", "User", data.user),
             ("password", "Database password", String::new()),
@@ -356,6 +363,41 @@ impl Form {
                 data.tls.server_name.unwrap_or_default(),
             ),
             (
+                "busy-timeout",
+                "Busy timeout (ms, default 5000)",
+                String::new(),
+            ),
+            (
+                "consistency",
+                "Consistency (default LOCAL_QUORUM)",
+                String::new(),
+            ),
+            (
+                "serial-consistency",
+                "Serial consistency (default LOCAL_SERIAL)",
+                String::new(),
+            ),
+            (
+                "compression",
+                "Compression (none, LZ4 or Snappy)",
+                String::new(),
+            ),
+            (
+                "application-name",
+                "Application name",
+                data.driver_options.application_name.unwrap_or_default(),
+            ),
+            (
+                "time-zone",
+                "Time zone",
+                data.driver_options.time_zone.unwrap_or_default(),
+            ),
+            (
+                "lock-timeout",
+                "Lock timeout (ms)",
+                number(data.driver_options.lock_timeout_ms),
+            ),
+            (
                 "statement-timeout",
                 "Statement timeout (ms)",
                 number(data.driver_options.statement_timeout_ms),
@@ -389,12 +431,16 @@ impl Form {
                 data.driver_options.default_role.unwrap_or_default(),
             ),
         ] {
+            if !form.engine_selectable() && !form.engine.shows(key) {
+                continue;
+            }
             let value = engine_values
                 .iter()
                 .find(|(engine_key, _)| *engine_key == key)
                 .map_or(value, |(_, engine_value)| engine_value.clone());
             form.field(key, label, value, key == "password", window, cx);
         }
+        form.update_engine_labels(cx);
         if let Some(initial) = form
             .tunnel
             .as_ref()
@@ -526,6 +572,9 @@ impl Form {
             },
             driver_options: DevelopmentDriverOptions {
                 statement_timeout_ms: numeric("statement-timeout")?,
+                application_name: optional("application-name"),
+                time_zone: optional("time-zone"),
+                lock_timeout_ms: numeric("lock-timeout")?,
                 idle_in_transaction_timeout_ms: numeric("idle-timeout")?,
                 connect_timeout_ms: numeric("connect-timeout")?,
                 keepalive_seconds: numeric("keepalive")?,
@@ -573,7 +622,8 @@ impl Form {
         if !self.engine_selectable() || to == self.engine {
             return;
         }
-        let changes = engine::switch_defaults(self.engine, to, |key| self.value(key, cx));
+        let changes =
+            engine::switch_defaults(self.engine, to, self.toggles, |key| self.value(key, cx));
         for (key, value) in changes {
             if let Some(field) = self.fields.iter().find(|field| field.key == key) {
                 field
@@ -582,7 +632,53 @@ impl Form {
             }
         }
         self.engine = to;
+        // Never send an imported credential or client identity to another
+        // engine. Fresh editors also keep secrets out of the new undo stack.
+        for key in [
+            "password",
+            "root-cert",
+            "client-cert",
+            "client-key",
+            "server-name",
+        ] {
+            if key == "password" || !self.value(key, cx).is_empty() {
+                self.replace_field(key, String::new(), window, cx);
+            }
+        }
+        self.update_engine_labels(cx);
     }
+
+    fn update_engine_labels(&mut self, cx: &mut Context<Self>) {
+        let cassandra = self.engine == engine::Engine::Cassandra;
+        let token = self.engine == engine::Engine::SqlServer && self.toggles.aad_token;
+        for field in &mut self.fields {
+            let label = match field.key {
+                "host" if cassandra => "Contact points (comma separated)",
+                "host" => "Host",
+                "database" if cassandra => "Keyspace",
+                "database" => "Database",
+                "password" if token => "Microsoft Entra access token",
+                "password" => "Database password",
+                _ => continue,
+            };
+            if field.label != label {
+                field.label = label;
+                field.accessible = cx.new(|cx| {
+                    AccessibleEditor::field(
+                        field.editor.clone(),
+                        label,
+                        field.key == "password",
+                        cx,
+                    )
+                });
+            }
+        }
+    }
+
+    fn needs_fresh_sql_secret(&self) -> bool {
+        self.engine == engine::Engine::SqlServer && self.saved_aad_token != self.toggles.aad_token
+    }
+
     /// The credential gate cannot be dismissed until storage is ready: the
     /// workspace behind it has no usable credentials.
     fn dismissible(&self) -> bool {
@@ -595,7 +691,24 @@ impl Form {
     fn field_errors(&self, cx: &App) -> validation::Errors {
         match &self.kind {
             Kind::Connection { .. } => {
-                validation::connection(self.engine, |key| self.value(key, cx))
+                let mut errors = validation::connection(self.engine, |key| self.value(key, cx));
+                if self.engine == engine::Engine::SqlServer {
+                    if !self.toggles.aad_token && self.value("user", cx).trim().is_empty() {
+                        errors.push(("user", "Enter a SQL Server login".into()));
+                    }
+                    if self.needs_fresh_sql_secret() && self.value("password", cx).is_empty() {
+                        errors.push((
+                            "password",
+                            if self.toggles.aad_token {
+                                "Enter an access token"
+                            } else {
+                                "Enter the SQL Server password"
+                            }
+                            .into(),
+                        ));
+                    }
+                }
+                errors
             }
             Kind::Credentials(settings) => validation::credentials(
                 settings.state,
@@ -630,9 +743,11 @@ impl Form {
                     && (settings.state == DevelopmentCredentialState::NeedsUnlock
                         || self.mode == DevelopmentStorageMode::EncryptedSqlite)
             }
-            Kind::Connection { .. } if !self.engine.shows(key) => false,
+            Kind::Connection { .. } if !self.toggles.shows(self.engine, key) => false,
             Kind::Connection { .. }
-                if render::TLS_FILES.contains(&key) && self.tls == DevelopmentTlsMode::Disable =>
+                if self.engine == engine::Engine::Postgres
+                    && (render::TLS_FILES.contains(&key) || key == "server-name")
+                    && self.tls == DevelopmentTlsMode::Disable =>
             {
                 false
             }
@@ -728,6 +843,11 @@ impl Form {
                 cx.notify();
                 return;
             }
+            FormAction::MySqlTls(mode) => {
+                self.toggles.mysql_tls = Some(mode);
+                cx.notify();
+                return;
+            }
             FormAction::ReadOnly => {
                 self.read_only = !self.read_only;
                 cx.notify();
@@ -752,6 +872,20 @@ impl Form {
             }
             FormAction::EngineToggle(toggle) => {
                 self.toggles.flip(toggle);
+                if toggle == engine::Toggle::Https {
+                    let (old, new) = if self.toggles.https {
+                        ("8123", "8443")
+                    } else {
+                        ("8443", "8123")
+                    };
+                    if self.value("port", cx).trim() == old {
+                        self.replace_field("port", new.into(), window, cx);
+                    }
+                }
+                if toggle == engine::Toggle::EntraToken {
+                    self.replace_field("password", String::new(), window, cx);
+                    self.update_engine_labels(cx);
+                }
                 cx.notify();
                 return;
             }
@@ -983,6 +1117,7 @@ impl Form {
             FormAction::TunnelVia(index) => format!("tunnel-via-{index}"),
             FormAction::Engine(engine) => format!("engine-{}", engine.label()),
             FormAction::EngineToggle(toggle) => format!("engine-toggle-{toggle:?}"),
+            FormAction::MySqlTls(mode) => format!("mysql-tls-{mode:?}"),
             FormAction::Mode(mode) => format!("mode-{mode:?}"),
             FormAction::Bastion(bastions::Action::ClearPassphrase) => "Clear passphrase".to_owned(),
             FormAction::Bastion(bastions::Action::Row(op, index)) => {
@@ -1009,6 +1144,7 @@ impl Form {
                 | FormAction::Environment(_)
                 | FormAction::Safe(_)
                 | FormAction::Tls(_)
+                | FormAction::MySqlTls(_)
                 | FormAction::TunnelVia(_)
                 | FormAction::Engine(_)
                 | FormAction::Bastion(bastions::Action::Auth(_))

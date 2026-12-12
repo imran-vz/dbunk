@@ -178,8 +178,17 @@ impl Form {
         let note = error
             .map(|text| (SharedString::from(text.to_owned()), true))
             .or_else(|| {
-                (key == "password" && matches!(self.kind, Kind::Connection { id: Some(_) }))
-                    .then(|| ("Leave blank to keep the saved password".into(), false))
+                (key == "password"
+                    && matches!(self.kind, Kind::Connection { id: Some(_) })
+                    && !self.needs_fresh_sql_secret())
+                .then(|| {
+                    let note = if self.toggles.aad_token {
+                        "Leave blank to keep the saved token"
+                    } else {
+                        "Leave blank to keep the saved password"
+                    };
+                    (note.into(), false)
+                })
             });
         let focused = self.focused_field == Some(field.key);
         let has_action = action.is_some();
@@ -493,21 +502,92 @@ impl Form {
         if let Some(port) = field(self, "port") {
             endpoint = endpoint.child(port);
         }
-        for key in ["database", "url-path", "db-number"] {
+        for key in ["database", "url-path", "db-number", "local-dc"] {
             if let Some(input) = field(self, key) {
                 endpoint = endpoint.child(input.col_span(2));
             }
         }
+        if engine == Engine::SqlServer {
+            endpoint = endpoint.child(div().col_span(2).child(self.button(
+                "Microsoft Entra token",
+                FormAction::EngineToggle(engine::Toggle::EntraToken),
+                self.toggles.aad_token,
+                cx,
+            )));
+        }
         for key in ["user", "password"] {
             if let Some(input) = field(self, key) {
-                endpoint = endpoint.child(input.col_span(2));
+                endpoint =
+                    endpoint.child(if engine == Engine::SqlServer && self.toggles.aad_token {
+                        input.col_span_full()
+                    } else {
+                        input.col_span(2)
+                    });
             }
         }
         let mut section = ui::section("Connection").child(endpoint);
         if engine == Engine::Sqlite {
-            section = section.child(hint("The file must already exist; dbunk never creates it."));
+            section = section.child(hint("Choose an existing database file."));
         }
         content = content.child(section);
+
+        // Transport
+        if let Some(view) = self.transport_view(cx) {
+            let title = match engine {
+                Engine::Postgres | Engine::MySql => "TLS",
+                _ => "Transport",
+            };
+            let mut section = ui::section(title).child(view);
+            let mut files = grid(2);
+            let mut has_files = false;
+            for (key, pick) in TLS_FILES.into_iter().zip([
+                "Choose root certificate",
+                "Choose client certificate",
+                "Choose client key",
+            ]) {
+                if self.shows_field(key) {
+                    let action = self.button(pick, FormAction::Pick(key), false, cx);
+                    if let Some(input) = self.text_field_with(key, errors, false, Some(action)) {
+                        has_files = true;
+                        files = files.child(if key == "root-cert" {
+                            input.col_span_full()
+                        } else {
+                            input
+                        });
+                    }
+                }
+            }
+            if has_files {
+                section = section.child(files);
+            }
+            content =
+                content.child(section.when_some(field(self, "server-name"), |s, f| s.child(f)));
+        }
+
+        let driver_fields: &[&str] = match engine {
+            Engine::Postgres => &engine::POSTGRES_ONLY,
+            Engine::Sqlite => &["busy-timeout"],
+            Engine::Cassandra => &["consistency", "serial-consistency", "compression"],
+            _ => &[],
+        };
+        if !driver_fields.is_empty() {
+            let mut driver = grid(2);
+            for key in driver_fields {
+                if let Some(input) = field(self, key) {
+                    driver = driver.child(input);
+                }
+            }
+            if engine == Engine::Sqlite {
+                let toggle = engine::Toggle::ForeignKeys;
+                driver = driver.child(self.button(
+                    "Enforce foreign keys",
+                    FormAction::EngineToggle(toggle),
+                    self.toggles.get(toggle),
+                    cx,
+                ));
+            }
+            content = content.child(ui::section("Driver options").child(driver));
+        }
 
         // Safety
         let mut environments = chip_row();
@@ -558,61 +638,10 @@ impl Form {
             ),
         );
 
-        // Transport
-        if let Some(view) = self.engine_view(cx) {
-            content = content.child(ui::section("Transport").child(view));
-        }
-        if engine == Engine::Postgres {
-            let mut tls = chip_row();
-            for (label, value) in [
-                ("Disable", DevelopmentTlsMode::Disable),
-                ("Prefer", DevelopmentTlsMode::Prefer),
-                ("Require", DevelopmentTlsMode::Require),
-                ("Verify CA", DevelopmentTlsMode::VerifyCa),
-                ("Verify full", DevelopmentTlsMode::VerifyFull),
-            ] {
-                tls = tls.child(self.button(label, FormAction::Tls(value), self.tls == value, cx));
-            }
-            let mut files = div().flex().flex_col().gap(px(style::S5));
-            for (key, pick) in TLS_FILES.into_iter().zip([
-                "Choose root certificate",
-                "Choose client certificate",
-                "Choose client key",
-            ]) {
-                if self.shows_field(key) {
-                    let action = self.button(pick, FormAction::Pick(key), false, cx);
-                    if let Some(input) = self.text_field_with(key, errors, false, Some(action)) {
-                        files = files.child(input);
-                    }
-                }
-            }
-            content = content.child(
-                ui::section("TLS")
-                    .child(choices("Mode").child(tls))
-                    .child(files)
-                    .when_some(field(self, "server-name"), |s, f| s.child(f)),
-            );
-        }
         if engine.tunnels()
             && let Some(view) = self.tunnel_view(cx)
         {
             content = content.child(ui::section("SSH tunnel").child(view));
-        }
-        if engine == Engine::Postgres {
-            let mut driver = grid(2);
-            for key in [
-                "statement-timeout",
-                "idle-timeout",
-                "connect-timeout",
-                "keepalive",
-                "search-path",
-                "role",
-            ] {
-                if let Some(input) = field(self, key) {
-                    driver = driver.child(input);
-                }
-            }
-            content = content.child(ui::section("Driver options").child(driver));
         }
         if let Some(view) = self.diagnosis.as_ref().and_then(diagnosis::State::view) {
             content = content.child(ui::section("Connection test").child(view));

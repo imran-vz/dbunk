@@ -1,9 +1,10 @@
 //! Plan 031 step 4: engine picker and per-engine field sets for the native
 //! connection form. Pure logic only; rendering stays in `forms.rs`.
 use dbunk_lib::backend::{
-    DevelopmentClickHouseConnection, DevelopmentEngineConnection, DevelopmentEnvironment,
-    DevelopmentMySqlConnection, DevelopmentRedisConnection, DevelopmentSafeMode,
-    DevelopmentSqliteConnection, DevelopmentSshTunnel,
+    AdapterOptions, DevelopmentClickHouseConnection, DevelopmentEngineConnection,
+    DevelopmentEnvironment, DevelopmentMySqlConnection, DevelopmentRedisConnection,
+    DevelopmentRemoteConnection, DevelopmentSafeMode, DevelopmentSqliteConnection,
+    DevelopmentSshTunnel, MySqlTlsMode,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,32 +14,53 @@ pub(super) enum Engine {
     Sqlite,
     ClickHouse,
     Redis,
+    SqlServer,
+    Cassandra,
 }
 
 /// Engine-specific switches that are not text fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Toggle {
-    MySqlTls,
     Https,
     RedisTls,
     RedisVerify,
+    SqlServerTls,
+    SqlServerVerify,
+    EntraToken,
+    CassandraTls,
+    CassandraVerify,
+    ForeignKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Toggles {
-    pub(super) mysql_tls: bool,
+    pub(super) mysql_tls: Option<MySqlTlsMode>,
+    mysql_ssl: bool,
     pub(super) https: bool,
     pub(super) redis_tls: bool,
     pub(super) redis_verify: bool,
+    pub(super) sql_tls: bool,
+    pub(super) sql_verify: bool,
+    pub(super) aad_token: bool,
+    pub(super) cassandra_tls: bool,
+    pub(super) cassandra_verify: bool,
+    foreign_keys: Option<bool>,
 }
 
 impl Default for Toggles {
     fn default() -> Self {
         Self {
-            mysql_tls: true,
+            mysql_tls: None,
+            mysql_ssl: true,
             https: false,
             redis_tls: false,
             redis_verify: true,
+            sql_tls: true,
+            sql_verify: true,
+            aad_token: false,
+            cassandra_tls: true,
+            cassandra_verify: true,
+            foreign_keys: None,
         }
     }
 }
@@ -47,45 +69,106 @@ impl Toggles {
     pub(super) fn from_settings(settings: &DevelopmentEngineConnection) -> Self {
         let mut toggles = Self::default();
         match settings {
-            DevelopmentEngineConnection::MySQL(c) => toggles.mysql_tls = c.ssl,
+            DevelopmentEngineConnection::MySQL(c) => {
+                toggles.mysql_tls = c.options.mysql_tls;
+                toggles.mysql_ssl = c.ssl;
+            }
             DevelopmentEngineConnection::ClickHouse(c) => toggles.https = c.use_https,
             DevelopmentEngineConnection::Redis(c) => {
                 toggles.redis_tls = c.use_tls;
                 toggles.redis_verify = c.verify_tls_cert;
             }
-            DevelopmentEngineConnection::PostgreSQL(_) | DevelopmentEngineConnection::SQLite(_) => {
+            DevelopmentEngineConnection::SqlServer(c) => {
+                toggles.sql_tls = c.use_tls;
+                toggles.sql_verify = c.verify_tls_cert;
+                toggles.aad_token = c.options.aad_token;
             }
+            DevelopmentEngineConnection::Cassandra(c) => {
+                toggles.cassandra_tls = c.use_tls;
+                toggles.cassandra_verify = c.verify_tls_cert;
+            }
+            DevelopmentEngineConnection::SQLite(c) => toggles.foreign_keys = c.options.foreign_keys,
+            DevelopmentEngineConnection::PostgreSQL(_) => {}
         }
         toggles
     }
 
-    pub(super) fn get(&self, toggle: Toggle) -> bool {
+    pub(super) fn mysql_mode(self) -> MySqlTlsMode {
+        self.mysql_tls.unwrap_or(if self.mysql_ssl {
+            MySqlTlsMode::Preferred
+        } else {
+            MySqlTlsMode::Disabled
+        })
+    }
+
+    pub(super) fn get(self, toggle: Toggle) -> bool {
         match toggle {
-            Toggle::MySqlTls => self.mysql_tls,
             Toggle::Https => self.https,
             Toggle::RedisTls => self.redis_tls,
             Toggle::RedisVerify => self.redis_verify,
+            Toggle::SqlServerTls => self.sql_tls,
+            Toggle::SqlServerVerify => self.sql_verify,
+            Toggle::EntraToken => self.aad_token,
+            Toggle::CassandraTls => self.cassandra_tls,
+            Toggle::CassandraVerify => self.cassandra_verify,
+            Toggle::ForeignKeys => self.foreign_keys.unwrap_or(false),
         }
     }
 
     pub(super) fn flip(&mut self, toggle: Toggle) {
-        let value = match toggle {
-            Toggle::MySqlTls => &mut self.mysql_tls,
-            Toggle::Https => &mut self.https,
-            Toggle::RedisTls => &mut self.redis_tls,
-            Toggle::RedisVerify => &mut self.redis_verify,
-        };
-        *value = !*value;
+        let value = !self.get(toggle);
+        match toggle {
+            Toggle::Https => self.https = value,
+            Toggle::RedisTls => self.redis_tls = value,
+            Toggle::RedisVerify => self.redis_verify = value,
+            Toggle::SqlServerTls => self.sql_tls = value,
+            Toggle::SqlServerVerify => self.sql_verify = value,
+            Toggle::EntraToken => {
+                self.aad_token = value;
+                if value {
+                    self.sql_tls = true;
+                    self.sql_verify = true;
+                }
+            }
+            Toggle::CassandraTls => self.cassandra_tls = value,
+            Toggle::CassandraVerify => self.cassandra_verify = value,
+            Toggle::ForeignKeys => self.foreign_keys = Some(value),
+        }
+    }
+
+    /// Saving and rendering use the same filter. Hidden certificate paths must
+    /// not get attached to a different transport after an engine or mode change.
+    pub(super) fn shows(self, engine: Engine, key: &str) -> bool {
+        if !engine.shows(key) {
+            return false;
+        }
+        match key {
+            "user" => engine != Engine::SqlServer || !self.aad_token,
+            "root-cert" | "server-name" | "client-cert" | "client-key" => {
+                let identity = matches!(key, "client-cert" | "client-key");
+                match engine {
+                    Engine::Postgres => true,
+                    Engine::MySql => match self.mysql_mode() {
+                        MySqlTlsMode::Disabled | MySqlTlsMode::Preferred => false,
+                        MySqlTlsMode::Required => identity,
+                        MySqlTlsMode::VerifyCa | MySqlTlsMode::VerifyIdentity => true,
+                    },
+                    Engine::Redis => self.redis_tls && (identity || self.redis_verify),
+                    Engine::ClickHouse => self.https,
+                    Engine::Cassandra => self.cassandra_tls && self.cassandra_verify,
+                    Engine::SqlServer => self.sql_tls && self.sql_verify,
+                    Engine::Sqlite => false,
+                }
+            }
+            _ => true,
+        }
     }
 }
 
-/// Text fields owned by one engine; shared keys (name, host, organization)
-/// are not listed. Unknown keys are visible for every engine.
-const POSTGRES_ONLY: [&str; 10] = [
-    "root-cert",
-    "client-cert",
-    "client-key",
-    "server-name",
+pub(super) const POSTGRES_ONLY: [&str; 9] = [
+    "application-name",
+    "time-zone",
+    "lock-timeout",
     "statement-timeout",
     "idle-timeout",
     "connect-timeout",
@@ -95,12 +178,14 @@ const POSTGRES_ONLY: [&str; 10] = [
 ];
 
 impl Engine {
-    pub(super) const ALL: [Engine; 5] = [
+    pub(super) const ALL: [Engine; 7] = [
         Engine::Postgres,
         Engine::MySql,
         Engine::Sqlite,
         Engine::ClickHouse,
         Engine::Redis,
+        Engine::SqlServer,
+        Engine::Cassandra,
     ];
 
     /// Matches `DevelopmentConnection::engine`.
@@ -111,6 +196,8 @@ impl Engine {
             Self::Sqlite => "SQLite",
             Self::ClickHouse => "ClickHouse",
             Self::Redis => "Redis",
+            Self::SqlServer => "SQL Server",
+            Self::Cassandra => "Cassandra",
         }
     }
 
@@ -121,11 +208,13 @@ impl Engine {
             DevelopmentEngineConnection::SQLite(_) => Self::Sqlite,
             DevelopmentEngineConnection::ClickHouse(_) => Self::ClickHouse,
             DevelopmentEngineConnection::Redis(_) => Self::Redis,
+            DevelopmentEngineConnection::SqlServer(_) => Self::SqlServer,
+            DevelopmentEngineConnection::Cassandra(_) => Self::Cassandra,
         }
     }
 
     pub(super) fn tunnels(self) -> bool {
-        self != Self::Sqlite
+        !matches!(self, Self::Sqlite | Self::Cassandra)
     }
 
     pub(super) fn shows(self, key: &str) -> bool {
@@ -137,8 +226,17 @@ impl Engine {
         }
         match key {
             "host" | "port" | "user" | "password" => self != Self::Sqlite,
-            "database" => matches!(self, Self::Postgres | Self::MySql | Self::ClickHouse),
-            "path" => self == Self::Sqlite,
+            "database" => !matches!(self, Self::Sqlite | Self::Redis),
+            "path" | "busy-timeout" => self == Self::Sqlite,
+            "local-dc" | "consistency" | "serial-consistency" | "compression" => {
+                self == Self::Cassandra
+            }
+            "root-cert" => self != Self::Sqlite,
+            "client-cert" | "client-key" => !matches!(self, Self::Sqlite | Self::SqlServer),
+            "server-name" => matches!(
+                self,
+                Self::Postgres | Self::Redis | Self::SqlServer | Self::Cassandra
+            ),
             "url-path" => self == Self::ClickHouse,
             "db-number" => self == Self::Redis,
             _ => true,
@@ -146,13 +244,20 @@ impl Engine {
     }
 
     /// Defaults offered for a new connection: name, port, database, user.
-    pub(super) fn defaults(self) -> [(&'static str, &'static str); 4] {
+    fn defaults(self, toggles: Toggles) -> [(&'static str, &'static str); 4] {
         let (name, port, database, user) = match self {
             Self::Postgres => ("Local PostgreSQL", "5432", "postgres", "postgres"),
             Self::MySql => ("Local MySQL", "3306", "", "root"),
             Self::Sqlite => ("Local SQLite", "", "", ""),
-            Self::ClickHouse => ("Local ClickHouse", "8123", "default", "default"),
+            Self::ClickHouse => (
+                "Local ClickHouse",
+                if toggles.https { "8443" } else { "8123" },
+                "default",
+                "default",
+            ),
             Self::Redis => ("Local Redis", "6379", "", ""),
+            Self::SqlServer => ("Local SQL Server", "1433", "", ""),
+            Self::Cassandra => ("Local Cassandra", "9042", "", ""),
         };
         [
             ("name", name),
@@ -164,15 +269,16 @@ impl Engine {
 }
 
 /// Switching engines on a new connection replaces only values still equal
-/// to the previous engine's default, so typed input is never discarded.
+/// to the previous engine's default. Secret fields are cleared separately.
 pub(super) fn switch_defaults(
     from: Engine,
     to: Engine,
+    toggles: Toggles,
     current: impl Fn(&str) -> String,
 ) -> Vec<(&'static str, String)> {
-    from.defaults()
+    from.defaults(toggles)
         .into_iter()
-        .zip(to.defaults())
+        .zip(to.defaults(toggles))
         .filter(|((key, old), _)| current(key).trim() == *old)
         .map(|(_, (key, new))| (key, new.to_owned()))
         .collect()
@@ -182,34 +288,56 @@ pub(super) fn switch_defaults(
 pub(super) fn initial_values(
     settings: &DevelopmentEngineConnection,
 ) -> Vec<(&'static str, String)> {
-    match settings {
-        DevelopmentEngineConnection::PostgreSQL(_) => Vec::new(),
-        DevelopmentEngineConnection::MySQL(c) => vec![
-            ("name", c.name.clone()),
-            ("host", c.host.clone()),
-            ("port", c.port.to_string()),
-            ("database", c.database.clone()),
-            ("user", c.user.clone()),
-        ],
-        DevelopmentEngineConnection::SQLite(c) => {
-            vec![("name", c.name.clone()), ("path", c.path.clone())]
+    use DevelopmentEngineConnection::*;
+    let endpoint = settings.endpoint();
+    let mut values = vec![("name", settings.name().to_owned())];
+    let options = match settings {
+        PostgreSQL(_) => return Vec::new(),
+        SQLite(c) => {
+            values.push(("path", c.path.clone()));
+            values.push((
+                "busy-timeout",
+                c.options
+                    .busy_timeout_ms
+                    .map(|ms| ms.to_string())
+                    .unwrap_or_default(),
+            ));
+            return values;
         }
-        DevelopmentEngineConnection::ClickHouse(c) => vec![
-            ("name", c.name.clone()),
-            ("host", c.host.clone()),
-            ("port", c.port.to_string()),
-            ("database", c.database.clone()),
-            ("user", c.user.clone()),
-            ("url-path", c.url_path.clone()),
-        ],
-        DevelopmentEngineConnection::Redis(c) => vec![
-            ("name", c.name.clone()),
-            ("host", c.host.clone()),
-            ("port", c.port.to_string()),
-            ("db-number", c.db_number.to_string()),
-            ("user", c.user.clone()),
-        ],
+        MySQL(c) => &c.options,
+        ClickHouse(c) => {
+            values.push(("url-path", c.url_path.clone()));
+            &c.options
+        }
+        Redis(c) => &c.options,
+        SqlServer(c) | Cassandra(c) => &c.options,
+    };
+    let database_key = if matches!(settings, Redis(_)) {
+        "db-number"
+    } else {
+        "database"
+    };
+    values.extend([
+        ("host", endpoint.host),
+        ("port", endpoint.port.unwrap_or_default().to_string()),
+        (database_key, endpoint.database),
+        ("user", endpoint.user),
+    ]);
+    for (key, option) in [
+        ("root-cert", &options.ca_path),
+        ("client-cert", &options.client_cert),
+        ("client-key", &options.client_key),
+        ("server-name", &options.server_name),
+        ("local-dc", &options.local_dc),
+        ("consistency", &options.consistency),
+        ("serial-consistency", &options.serial_consistency),
+        ("compression", &options.compression),
+    ] {
+        if let Some(text) = option {
+            values.push((key, text.clone()));
+        }
     }
+    values
 }
 
 /// Saved route of a non-PostgreSQL record, for the shared tunnel editor.
@@ -221,7 +349,8 @@ pub(super) fn stored_tunnel(
         DevelopmentEngineConnection::ClickHouse(c) => c.ssh_tunnel.clone(),
         DevelopmentEngineConnection::Redis(c) => c.ssh_tunnel.clone(),
         DevelopmentEngineConnection::PostgreSQL(c) => c.ssh_tunnel.clone(),
-        DevelopmentEngineConnection::SQLite(_) => None,
+        DevelopmentEngineConnection::SqlServer(c) => c.ssh_tunnel.clone(),
+        DevelopmentEngineConnection::SQLite(_) | DevelopmentEngineConnection::Cassandra(_) => None,
     }
 }
 
@@ -239,6 +368,10 @@ impl Policy {
             DevelopmentEngineConnection::SQLite(c) => (c.environment, c.safe_mode, c.read_only),
             DevelopmentEngineConnection::ClickHouse(c) => (c.environment, c.safe_mode, c.read_only),
             DevelopmentEngineConnection::Redis(c) => (c.environment, c.safe_mode, c.read_only),
+            DevelopmentEngineConnection::SqlServer(c)
+            | DevelopmentEngineConnection::Cassandra(c) => {
+                (c.environment, c.safe_mode, c.read_only)
+            }
         };
         Self {
             environment,
@@ -270,6 +403,43 @@ pub(super) fn input(
         safe_mode,
         read_only,
     } = policy;
+    let optional = |key: &str| {
+        if !toggles.shows(engine, key) {
+            return None;
+        }
+        let text = value(key).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    };
+    let options = AdapterOptions {
+        ca_path: optional("root-cert"),
+        client_cert: optional("client-cert"),
+        client_key: optional("client-key"),
+        server_name: optional("server-name"),
+        local_dc: optional("local-dc"),
+        consistency: optional("consistency"),
+        serial_consistency: optional("serial-consistency"),
+        compression: optional("compression"),
+        aad_token: engine == Engine::SqlServer && toggles.aad_token,
+        mysql_tls: if engine == Engine::MySql {
+            toggles.mysql_tls
+        } else {
+            None
+        },
+        foreign_keys: if engine == Engine::Sqlite {
+            toggles.foreign_keys
+        } else {
+            None
+        },
+        busy_timeout_ms: optional("busy-timeout")
+            .map(|v| {
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|ms| *ms <= i32::MAX as u32)
+                    .ok_or("Busy timeout must be between 0 and 2147483647 ms")
+            })
+            .transpose()?,
+        ..AdapterOptions::default()
+    };
     Ok(match engine {
         Engine::Postgres => return Err("PostgreSQL uses its dedicated form input".into()),
         Engine::MySql => DevelopmentEngineConnection::MySQL(DevelopmentMySqlConnection {
@@ -281,12 +451,14 @@ pub(super) fn input(
             environment,
             safe_mode,
             read_only,
-            ssl: toggles.mysql_tls,
+            ssl: toggles.mysql_mode() != MySqlTlsMode::Disabled,
+            options,
             ssh_tunnel,
         }),
         Engine::Sqlite => DevelopmentEngineConnection::SQLite(DevelopmentSqliteConnection {
             name: value("name"),
             path: value("path").trim().into(),
+            options,
             environment,
             safe_mode,
             read_only,
@@ -302,6 +474,7 @@ pub(super) fn input(
                 safe_mode,
                 read_only,
                 use_https: toggles.https,
+                options,
                 url_path: value("url-path").trim().into(),
                 ssh_tunnel,
             })
@@ -320,8 +493,43 @@ pub(super) fn input(
             read_only,
             use_tls: toggles.redis_tls,
             verify_tls_cert: toggles.redis_verify,
+            options,
             ssh_tunnel,
         }),
+        Engine::SqlServer | Engine::Cassandra => {
+            let sql = engine == Engine::SqlServer;
+            let remote = DevelopmentRemoteConnection {
+                name: value("name"),
+                host: value("host").trim().into(),
+                port: port()?,
+                database: value("database").trim().into(),
+                user: if options.aad_token {
+                    String::new()
+                } else {
+                    value("user")
+                },
+                environment,
+                safe_mode,
+                read_only,
+                use_tls: if sql {
+                    toggles.sql_tls
+                } else {
+                    toggles.cassandra_tls
+                },
+                verify_tls_cert: if sql {
+                    toggles.sql_verify
+                } else {
+                    toggles.cassandra_verify
+                },
+                ssh_tunnel: if sql { ssh_tunnel } else { None },
+                options,
+            };
+            if sql {
+                DevelopmentEngineConnection::SqlServer(remote)
+            } else {
+                DevelopmentEngineConnection::Cassandra(remote)
+            }
+        }
     })
 }
 
@@ -349,7 +557,7 @@ mod tests {
     #[test]
     fn field_sets_follow_the_selected_engine() {
         assert!(Engine::Postgres.shows("root-cert"));
-        assert!(!Engine::MySql.shows("root-cert"));
+        assert!(!Toggles::default().shows(Engine::MySql, "root-cert"));
         assert!(Engine::Sqlite.shows("path"));
         for key in [
             "host",
@@ -380,7 +588,7 @@ mod tests {
             ("database", "billing"),
             ("user", "postgres"),
         ]);
-        let changes = switch_defaults(Engine::Postgres, Engine::MySql, current);
+        let changes = switch_defaults(Engine::Postgres, Engine::MySql, Toggles::default(), current);
         assert_eq!(
             changes,
             [
@@ -394,10 +602,11 @@ mod tests {
     #[test]
     fn inputs_parse_per_engine_and_carry_policy_toggles_and_route() {
         let toggles = Toggles {
-            mysql_tls: false,
+            mysql_tls: Some(MySqlTlsMode::Disabled),
             https: true,
             redis_tls: true,
             redis_verify: false,
+            ..Toggles::default()
         };
         let redis = input(
             Engine::Redis,
@@ -470,6 +679,102 @@ mod tests {
     }
 
     #[test]
+    fn driver_fields_survive_edits_without_attaching_to_other_engines() {
+        let toggles = Toggles {
+            https: true,
+            redis_tls: true,
+            mysql_tls: Some(MySqlTlsMode::VerifyIdentity),
+            foreign_keys: Some(true),
+            ..Toggles::default()
+        };
+        let pairs = [
+            ("name", "Example"),
+            ("path", "/tmp/f.db"),
+            ("host", "db.example"),
+            ("database", "inventory"),
+            ("user", "reader"),
+            ("db-number", "12"),
+            ("root-cert", " /certs/root.pem "),
+            ("client-cert", "/certs/user.pem"),
+            ("client-key", "/certs/user.key"),
+            ("server-name", "db.example"),
+            ("local-dc", "dc1"),
+            ("consistency", "ONE"),
+            ("serial-consistency", "SERIAL"),
+            ("compression", "lz4"),
+            ("busy-timeout", "0"),
+        ];
+        for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::Postgres) {
+            let mut fields = pairs.to_vec();
+            fields.push(engine.defaults(toggles)[1]);
+            let saved = input(engine, values(&fields), policy(), toggles, None).unwrap();
+            let initial = initial_values(&saved);
+            let fields = initial
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect::<Vec<_>>();
+            let rebuilt = input(
+                engine,
+                values(&fields),
+                Policy::of(&saved),
+                Toggles::from_settings(&saved),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&rebuilt).unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            let options = match &rebuilt {
+                DevelopmentEngineConnection::MySQL(c) => &c.options,
+                DevelopmentEngineConnection::Redis(c) => &c.options,
+                DevelopmentEngineConnection::SqlServer(c)
+                | DevelopmentEngineConnection::Cassandra(c) => &c.options,
+                DevelopmentEngineConnection::SQLite(c) => &c.options,
+                DevelopmentEngineConnection::ClickHouse(c) => &c.options,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                options.ca_path.as_deref(),
+                (engine != Engine::Sqlite).then_some("/certs/root.pem")
+            );
+            assert_eq!(options.local_dc.is_some(), engine == Engine::Cassandra);
+            assert_eq!(
+                options.busy_timeout_ms,
+                (engine == Engine::Sqlite).then_some(0)
+            );
+            assert_eq!(options.mysql_tls.is_some(), engine == Engine::MySql);
+            assert_eq!(
+                options.client_key.is_some(),
+                !matches!(engine, Engine::SqlServer | Engine::Sqlite)
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_and_identity_fields_follow_transport_policy() {
+        let mut toggles = Toggles::default();
+        for engine in [Engine::SqlServer, Engine::Cassandra] {
+            assert!(toggles.shows(engine, "root-cert"));
+            assert!(toggles.shows(engine, "server-name"));
+        }
+        toggles.flip(Toggle::SqlServerTls);
+        toggles.flip(Toggle::SqlServerVerify);
+        toggles.flip(Toggle::EntraToken);
+        assert!(toggles.sql_tls && toggles.sql_verify);
+        assert!(!toggles.shows(Engine::SqlServer, "user"));
+        assert!(toggles.shows(Engine::SqlServer, "password"));
+        assert!(!toggles.shows(Engine::Cassandra, "tunnel-jump"));
+        toggles.flip(Toggle::CassandraVerify);
+        assert!(!toggles.shows(Engine::Cassandra, "client-key"));
+        toggles.mysql_tls = Some(MySqlTlsMode::Required);
+        assert!(toggles.shows(Engine::MySql, "client-cert"));
+        assert!(!toggles.shows(Engine::MySql, "root-cert"));
+        toggles.mysql_tls = Some(MySqlTlsMode::Disabled);
+        assert!(!toggles.shows(Engine::MySql, "client-key"));
+    }
+
+    #[test]
     fn edit_values_round_trip_through_input() {
         let saved = DevelopmentEngineConnection::MySQL(DevelopmentMySqlConnection {
             name: "Orders".into(),
@@ -481,6 +786,7 @@ mod tests {
             safe_mode: DevelopmentSafeMode::Strict,
             read_only: true,
             ssl: false,
+            options: AdapterOptions::default(),
             ssh_tunnel: None,
         });
         let initial = initial_values(&saved);

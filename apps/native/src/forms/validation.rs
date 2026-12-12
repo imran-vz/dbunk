@@ -26,6 +26,14 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         let host = trimmed("host");
         if host.is_empty() {
             errors.push(("host", "Enter a host".into()));
+        } else if engine == Engine::Cassandra {
+            if host
+                .split(',')
+                .map(str::trim)
+                .any(|point| point.is_empty() || point.chars().any(char::is_whitespace))
+            {
+                errors.push(("host", "Separate contact points with commas".into()));
+            }
         } else if host.chars().any(char::is_whitespace) {
             errors.push(("host", "Host cannot contain spaces".into()));
         }
@@ -42,6 +50,7 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         }
         for key in [
             "statement-timeout",
+            "lock-timeout",
             "idle-timeout",
             "connect-timeout",
             "keepalive",
@@ -54,6 +63,15 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
     }
     if engine.shows("path") && trimmed("path").is_empty() {
         errors.push(("path", "Choose an existing database file".into()));
+    }
+    if engine == Engine::Sqlite {
+        let timeout = trimmed("busy-timeout");
+        if !timeout.is_empty() && !matches!(timeout.parse::<i32>(), Ok(0..)) {
+            errors.push((
+                "busy-timeout",
+                "Enter 0 to 2147483647 ms or leave blank".into(),
+            ));
+        }
     }
     if engine.shows("db-number") && trimmed("db-number").parse::<u8>().is_err() {
         errors.push(("db-number", "0–255".into()));
@@ -178,6 +196,19 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn contact_points_allow_separators_but_not_empty_hosts() {
+        let errors = |host: &str| {
+            connection(
+                Engine::Cassandra,
+                values(&[("name", "Cluster"), ("port", "9042"), ("host", host)]),
+            )
+        };
+        assert!(errors("db1, db2:9142, [::1]").is_empty());
+        assert_eq!(keys(&errors("db1, , db2")), ["host"]);
+        assert_eq!(keys(&errors("db1, db name")), ["host"]);
     }
 
     #[test]

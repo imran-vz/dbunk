@@ -1,36 +1,104 @@
-//! Plan 031 step 4: engine-specific switches and the bounded Test probe for
-//! MySQL, SQLite, ClickHouse and Redis. PostgreSQL keeps its staged diagnosis.
+//! Per-engine transport controls and the bounded connection probe.
 use super::engine::{Engine, Toggle};
 use super::*;
 
 impl Form {
-    pub(super) fn engine_view(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let toggles: &[(Toggle, &str, &str)] = match self.engine {
-            Engine::Postgres => return None,
+    pub(super) fn transport_view(&mut self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        use render::{chip_row, choices, hint};
+        let switches: &[(Toggle, &str)] = match self.engine {
             Engine::Sqlite => return None,
-            Engine::MySql => &[(Toggle::MySqlTls, "TLS: preferred", "TLS: off")],
-            Engine::ClickHouse => &[(Toggle::Https, "HTTPS: on", "HTTPS: off")],
+            Engine::Postgres => {
+                let mut row = chip_row();
+                for (label, mode) in [
+                    ("Disable", DevelopmentTlsMode::Disable),
+                    ("Prefer", DevelopmentTlsMode::Prefer),
+                    ("Require", DevelopmentTlsMode::Require),
+                    ("Verify CA", DevelopmentTlsMode::VerifyCa),
+                    ("Verify full", DevelopmentTlsMode::VerifyFull),
+                ] {
+                    row =
+                        row.child(self.button(label, FormAction::Tls(mode), self.tls == mode, cx));
+                }
+                return Some(choices("Mode").child(row));
+            }
+            Engine::MySql => {
+                let mut row = chip_row();
+                let current = self.toggles.mysql_mode();
+                for (label, mode) in [
+                    ("Disabled", MySqlTlsMode::Disabled),
+                    ("Preferred", MySqlTlsMode::Preferred),
+                    ("Required", MySqlTlsMode::Required),
+                    ("Verify CA", MySqlTlsMode::VerifyCa),
+                    ("Verify identity", MySqlTlsMode::VerifyIdentity),
+                ] {
+                    row = row.child(self.button(
+                        label,
+                        FormAction::MySqlTls(mode),
+                        current == mode,
+                        cx,
+                    ));
+                }
+                let note = match current {
+                    MySqlTlsMode::Preferred => {
+                        Some("Connects without TLS if the server does not offer it.")
+                    }
+                    MySqlTlsMode::Required => {
+                        Some("Encrypts traffic without checking the server certificate.")
+                    }
+                    MySqlTlsMode::VerifyCa => Some("Checks the certificate chain only."),
+                    _ => None,
+                };
+                return Some(
+                    choices("Mode")
+                        .child(row)
+                        .when_some(note, |row, note| row.child(hint(note))),
+                );
+            }
+            Engine::ClickHouse => &[(Toggle::Https, "HTTPS")],
             Engine::Redis if self.toggles.redis_tls => &[
-                (Toggle::RedisTls, "TLS: on", "TLS: off"),
-                (
-                    Toggle::RedisVerify,
-                    "Verify certificate: on",
-                    "Verify certificate: off",
-                ),
+                (Toggle::RedisTls, "TLS"),
+                (Toggle::RedisVerify, "Verify server certificate"),
             ],
-            Engine::Redis => &[(Toggle::RedisTls, "TLS: on", "TLS: off")],
+            Engine::Redis => &[(Toggle::RedisTls, "TLS")],
+            Engine::SqlServer if self.toggles.aad_token => {
+                return Some(hint("Microsoft Entra requires verified TLS."));
+            }
+            Engine::SqlServer if self.toggles.sql_tls => &[
+                (Toggle::SqlServerTls, "TLS"),
+                (Toggle::SqlServerVerify, "Verify server certificate"),
+            ],
+            Engine::SqlServer => &[(Toggle::SqlServerTls, "TLS")],
+            Engine::Cassandra if self.toggles.cassandra_tls => &[
+                (Toggle::CassandraTls, "TLS"),
+                (Toggle::CassandraVerify, "Verify server certificate"),
+            ],
+            Engine::Cassandra => &[(Toggle::CassandraTls, "TLS")],
         };
         let mut row = div().flex().flex_wrap().gap(px(crate::style::S7));
-        for (toggle, on, off) in toggles {
-            let value = self.toggles.get(*toggle);
+        for &(toggle, label) in switches {
             row = row.child(self.button(
-                if value { *on } else { *off },
-                FormAction::EngineToggle(*toggle),
-                value,
+                label,
+                FormAction::EngineToggle(toggle),
+                self.toggles.get(toggle),
                 cx,
             ));
         }
-        Some(row)
+        let warning = match self.engine {
+            Engine::SqlServer if !self.toggles.sql_tls => {
+                Some("Traffic and login credentials are unencrypted.")
+            }
+            Engine::SqlServer if !self.toggles.sql_verify => {
+                Some("The server identity is not verified.")
+            }
+            Engine::Cassandra if self.toggles.cassandra_tls && !self.toggles.cassandra_verify => {
+                Some("The server identity is not verified.")
+            }
+            Engine::Redis if self.toggles.redis_tls && !self.toggles.redis_verify => {
+                Some("The server identity is not verified.")
+            }
+            _ => None,
+        };
+        Some(row.when_some(warning, |row, note| row.child(hint(note))))
     }
 
     /// One explicit unsaved probe through the backend's bounded dispatch ping.
