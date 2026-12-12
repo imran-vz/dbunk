@@ -473,7 +473,7 @@ mod tests {
     fn http_session_checks_existing_state_without_overwriting_use_or_leaking_editor_settings() {
         let record=serde_json::from_value(serde_json::json!({
             "engine":"ClickHouse","id":"h","name":"h","role":"","host":"db.local","port":8123,"user":"u","password":"","database":"events",
-            "options":{"clickhouseSettings":"join_use_nulls=1","maxThreads":3}
+            "options":{"clickhouseSettings":"join_use_nulls=1,session_timezone=Etc/GMT+5,prefer_column_name_to_alias=TrUe,join_algorithm='direct,hash'","maxThreads":3}
         })).unwrap();
         let pairs = |user, session| {
             request_url(&record, None, user, session)
@@ -485,12 +485,22 @@ mod tests {
         let initial = pairs(true, Some(("session", false)));
         assert_eq!(initial["database"], "events");
         assert_eq!(initial["join_use_nulls"], "1");
+        assert_eq!(initial["prefer_column_name_to_alias"], "1");
+        assert_eq!(initial["join_algorithm"], "direct,hash");
+        assert_eq!(initial["session_timezone"], "Etc/GMT+5");
         assert_eq!(initial["max_threads"], "3");
         assert!(!initial.contains_key("session_check"));
         let later = pairs(false, Some(("session", true)));
         assert_eq!(later["session_id"], "session");
         assert_eq!(later["session_check"], "1");
-        for key in ["database", "join_use_nulls", "max_threads"] {
+        for key in [
+            "database",
+            "join_use_nulls",
+            "max_threads",
+            "join_algorithm",
+            "prefer_column_name_to_alias",
+            "session_timezone",
+        ] {
             assert!(!later.contains_key(key));
         }
         assert!(!pairs(false, None).contains_key("session_id"));

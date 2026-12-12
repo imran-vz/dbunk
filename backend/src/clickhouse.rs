@@ -7,7 +7,7 @@ pub(crate) mod catalog;
 pub(crate) mod driver;
 mod http;
 mod native;
-mod settings;
+pub(crate) mod settings;
 pub(crate) mod temporal;
 use driver::Driver;
 
@@ -110,17 +110,8 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
         pairs.append_pair("default_format", "JSONCompact");
         // Keep engine settings separate from HTTP controls, credentials and
         // the statement body. Zero is an explicit server value, not omission.
-        for (key, value) in [
-            ("max_threads", ch.options.max_threads.map(u64::from)),
-            (
-                "max_execution_time",
-                ch.options.max_execution_time.map(u64::from),
-            ),
-            ("max_memory_usage", ch.options.max_memory_usage),
-        ] {
-            if let Some(value) = value {
-                pairs.append_pair(key, &value.to_string());
-            }
+        for (key, value) in settings::limits(ch) {
+            pairs.append_pair(key, &value.to_string());
         }
         if !ch.database.is_empty() {
             pairs.append_pair("database", &ch.database);

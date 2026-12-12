@@ -21,7 +21,7 @@ pub(super) fn parse(input: Option<&str>) -> Result<Vec<(&str, &str)>, String> {
         if entries.iter().any(|(known, _)| *known == key) {
             return Err("Duplicate ClickHouse setting".into());
         }
-        check(key, value)?;
+        let value = check(key, value)?;
         entries.push((key, value));
         let Some(rest) = next else { break };
         input = rest;
@@ -30,8 +30,9 @@ pub(super) fn parse(input: Option<&str>) -> Result<Vec<(&str, &str)>, String> {
     Ok(entries)
 }
 
-fn check(key: &str, value: &str) -> Result<(), String> {
-    let boolean = matches!(value, "0" | "1");
+// Both transports send the same settings as strings. Never normalize a
+// numeric, enum or path as if it were a boolean.
+fn check<'a>(key: &str, mut value: &'a str) -> Result<&'a str, String> {
     // Preserve existing profiles with zero-valued server defaults. These
     // settings never change the driver's own response and time limits.
     let valid = match key {
@@ -82,14 +83,46 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         "insert_quorum_timeout" => number(value, 0, 86_400_000),
         "hedged_connection_timeout_ms" | "receive_data_timeout_ms" => number(value, 1, 86_400_000),
 
+        // Per-query IO and aggregation. Do not alter account-wide quotas.
+        "max_bytes_before_remerge_sort" | "min_insert_block_size_bytes"
+        | "min_insert_block_size_bytes_for_materialized_views" | "preferred_max_column_in_block_size_bytes"
+        | "prefer_external_sort_block_bytes" => number(value, 0, 1 << 30),
+        "min_insert_block_size_rows" | "min_insert_block_size_rows_for_materialized_views"
+        | "read_in_order_two_level_merge_threshold" | "join_output_by_rowlist_perkey_rows_threshold"
+        => number(value, 0, 1 << 24),
+        "aggregation_memory_efficient_merge_threads" => number(value, 0, 1024),
+        "max_remote_read_network_bandwidth" | "max_remote_write_network_bandwidth"
+        | "max_local_read_bandwidth" | "max_local_write_bandwidth"
+        | "read_backoff_max_throughput" => number(value, 1, i64::MAX as u64),
+        "read_backoff_min_latency_ms" | "read_backoff_min_interval_between_events_ms"
+        | "query_cache_min_query_duration" => number(value, 0, 86_400_000),
+        "read_backoff_min_events" | "query_cache_min_query_runs" | "query_cache_max_entries" =>
+            number(value, 1, 1_000_000),
+        "query_cache_max_size_in_bytes" => number(value, 1, 1 << 40),
+        "query_cache_nondeterministic_function_handling" | "query_cache_system_table_handling" =>
+            matches!(value, "throw" | "ignore"),
+
+        // Async insertion is opt-in and must report the final server result.
+        "async_insert" | "async_insert_use_adaptive_busy_timeout"
+        | "async_insert_deduplicate" | "optimize_on_insert" | "parallel_view_processing"
+        | "throw_if_no_data_to_insert" => values::boolean(&mut value),
+        "wait_for_async_insert" => values::boolean(&mut value) && value == "1",
+        "wait_for_async_insert_timeout" => number(value, 1, 86_400),
+        "async_insert_busy_timeout_ms" | "async_insert_busy_timeout_min_ms"
+        | "async_insert_busy_timeout_max_ms" | "async_insert_poll_timeout_ms" => number(value, 1, 86_400_000),
+        "async_insert_max_data_size" => number(value, 1, 1 << 30),
+        "async_insert_max_query_number" => number(value, 1, 1_000_000),
+
         // Never opt a connection into silently incomplete results.
         "read_overflow_mode" | "read_overflow_mode_leaf" | "result_overflow_mode"
         | "timeout_overflow_mode" | "timeout_overflow_mode_leaf" | "group_by_overflow_mode"
         | "sort_overflow_mode" | "join_overflow_mode" | "set_overflow_mode"
         | "transfer_overflow_mode" | "distinct_overflow_mode"
         | "date_time_overflow_behavior" => value == "throw",
-        "skip_unavailable_shards" | "input_format_allow_errors_num"
-        | "input_format_allow_errors_ratio" => value == "0",
+        "input_format_allow_errors_num" | "input_format_allow_errors_ratio" => value == "0",
+        "skip_unavailable_shards" | "materialized_views_ignore_errors"
+        | "distributed_insert_skip_read_only_replicas" | "partial_result_on_first_cancel"
+        | "insert_null_as_default" => values::boolean(&mut value) && value == "0",
 
         "use_uncompressed_cache" | "use_query_cache" | "use_query_condition_cache"
         | "use_skip_indexes" | "optimize_read_in_order" | "optimize_move_to_prewhere"
@@ -97,8 +130,38 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         | "enable_positional_arguments" | "allow_experimental_analyzer" | "enable_analyzer"
         | "group_by_use_nulls" | "final" | "extremes" | "log_queries" | "log_query_threads"
         | "log_profile_events" | "cast_keep_nullable" | "aggregate_functions_null_for_empty"
-        | "allow_suspicious_low_cardinality_types" | "allow_experimental_object_type" => boolean,
+        | "allow_suspicious_low_cardinality_types" | "allow_experimental_object_type" => values::boolean(&mut value),
         "totals_mode" => matches!(value, "before_having" | "after_having_exclusive" | "after_having_inclusive" | "after_having_auto"),
+
+        "enable_reads_from_query_cache" | "enable_writes_to_query_cache"
+        | "query_cache_compress_entries" | "query_cache_squash_partial_results"
+        | "prefer_column_name_to_alias" | "enable_global_with_statement" | "enable_order_by_all"
+        | "asterisk_include_alias_columns" | "asterisk_include_materialized_columns"
+        | "joined_subquery_requires_alias" | "single_join_prefer_left_table"
+        | "multiple_joins_try_to_keep_original_names" | "allow_experimental_json_type"
+        | "allow_experimental_dynamic_type" | "allow_experimental_variant_type"
+        | "transform_null_in" | "least_greatest_legacy_null_behavior"
+        | "function_json_value_return_type_allow_nullable" | "function_json_value_return_type_allow_complex"
+        | "empty_result_for_aggregation_by_empty_set" | "empty_result_for_aggregation_by_constant_keys_on_empty_set"
+        | "normalize_function_names" | "short_circuit_function_evaluation_for_nulls"
+        | "enable_early_constant_folding" | "enable_multiple_prewhere_read_steps"
+        | "enable_optimize_predicate_expression" | "enable_optimize_predicate_expression_to_final_subquery"
+        | "read_in_order_use_buffering" | "read_in_order_use_virtual_row"
+        | "optimize_move_to_prewhere_if_final" | "optimize_use_projections"
+        | "optimize_use_implicit_projections" | "optimize_use_projection_filtering"
+        | "optimize_trivial_count_query" | "optimize_functions_to_subcolumns"
+        | "optimize_read_in_window_order" | "optimize_distinct_in_order"
+        | "optimize_sorting_by_input_stream_properties" | "optimize_rewrite_sum_if_to_count_if"
+        | "optimize_rewrite_array_exists_to_has" | "optimize_rewrite_regexp_functions"
+        | "optimize_rewrite_aggregate_function_with_if" | "optimize_uniq_to_count"
+        | "count_distinct_optimization" | "optimize_count_from_files"
+        | "enable_software_prefetch_in_aggregation" | "allow_aggregate_partitions_independently"
+        | "compile_aggregate_expressions" | "compile_expressions" | "compile_sort_description"
+        | "allow_simdjson" | "apply_mutations_on_fly" => values::boolean(&mut value),
+        "short_circuit_function_evaluation" => matches!(value, "enable" | "disable" | "force_enable"),
+        "short_circuit_function_evaluation_for_nulls_threshold" => decimal(value, 1),
+        "union_default_mode" | "intersect_default_mode" | "except_default_mode" => matches!(value, "ALL" | "DISTINCT"),
+        "count_distinct_implementation" => matches!(value, "uniqExact" | "uniq" | "uniqCombined" | "uniqCombined64" | "uniqHLL12"),
 
         // Use the TCP decoder's timezone database for both transports.
         "session_timezone" => value.len() <= 128 && value.parse::<klickhouse::Tz>().is_ok(),
@@ -108,7 +171,7 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         | "to_start_of_interval_preserves_argument_type" | "formatdatetime_f_prints_single_zero"
         | "formatdatetime_f_prints_scale_number_of_digits" | "formatdatetime_parsedatetime_m_is_month_name"
         | "parsedatetime_parse_without_leading_zeros" | "parsedatetime_e_requires_space_padding"
-        | "formatdatetime_format_without_leading_zeros" => boolean,
+        | "formatdatetime_format_without_leading_zeros" => values::boolean(&mut value),
 
         "mutations_sync" | "alter_sync" | "force_optimize_skip_unused_shards"
         | "cross_to_inner_join_rewrite" => matches!(value, "0" | "1" | "2"),
@@ -119,16 +182,16 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         | "use_hedged_requests" | "allow_changing_replica_until_first_data_packet"
         | "distributed_aggregation_memory_efficient" | "optimize_distributed_group_by_sharding_key"
         | "optimize_skip_unused_shards" | "optimize_skip_unused_shards_rewrite_in"
-        | "parallel_replicas_prefer_local_join" | "prefer_global_in_and_join" => boolean,
+        | "parallel_replicas_prefer_local_join" | "prefer_global_in_and_join" => values::boolean(&mut value),
         "load_balancing" => matches!(value, "random" | "nearest_hostname" | "hostname_levenshtein_distance" | "in_order" | "first_or_random" | "round_robin"),
         "distributed_product_mode" => matches!(value, "deny" | "local" | "global" | "allow"),
         "join_algorithm" => values::join_algorithms(value),
         "join_default_strictness" => matches!(value, "ALL" | "ANY"),
         "join_use_nulls" | "join_any_take_last_row" | "any_join_distinct_right_table_keys"
-        | "joined_block_split_single_row" | "parallel_non_joined_rows_processing" => boolean,
+        | "joined_block_split_single_row" | "parallel_non_joined_rows_processing" => values::boolean(&mut value),
 
         // Optional compatibility mode for JSON paths with exotic shared values.
-        "output_format_native_write_json_as_string" => boolean,
+        "output_format_native_write_json_as_string" => matches!(value, "0" | "1"),
         "format_csv_delimiter" => matches!(value, "," | ";" | "|" | ":" | "^" | "~"),
         "format_csv_allow_double_quotes" | "format_csv_allow_single_quotes"
         | "input_format_csv_trim_whitespaces" | "input_format_csv_detect_header"
@@ -142,13 +205,41 @@ fn check(key: &str, value: &str) -> Result<(), String> {
         | "input_format_parquet_preserve_order" | "input_format_values_accurate_types_of_literals"
         | "input_format_values_deduce_templates_of_expressions" | "precise_float_parsing"
         | "input_format_try_infer_dates" | "input_format_try_infer_datetimes"
-        | "input_format_skip_unknown_fields" | "input_format_defaults_for_omitted_fields" => boolean,
+        | "input_format_skip_unknown_fields" | "input_format_defaults_for_omitted_fields" => values::boolean(&mut value),
         _ => return Err("Unsupported ClickHouse setting. Use a supported query setting without credentials or HTTP parameters".into()),
     };
     if !valid {
         return Err(format!("Invalid value for ClickHouse setting {key}"));
     }
-    Ok(())
+    Ok(value)
+}
+
+pub(super) fn limits(ch: &ClickHouseStoredConnection) -> impl Iterator<Item = (&'static str, u64)> {
+    [
+        ("max_threads", ch.options.max_threads.map(u64::from)),
+        (
+            "max_execution_time",
+            ch.options.max_execution_time.map(u64::from),
+        ),
+        ("max_memory_usage", ch.options.max_memory_usage),
+    ]
+    .into_iter()
+    .filter_map(|(key, n)| n.map(|value| (key, value)))
+}
+
+// Validate an individual URI parameter before encoding a settings list.
+// The combined list must subsequently pass all cross-setting checks.
+#[cfg(feature = "isolated-profile")]
+pub(crate) fn import_pair(key: &str, value: &str) -> Result<String, String> {
+    let value = check(key, value)?;
+    if value.contains(['\'', '"']) {
+        return Err("Invalid ClickHouse setting value".into());
+    }
+    if value.contains(',') {
+        Ok(format!("{key}='{value}'"))
+    } else {
+        Ok(format!("{key}={value}"))
+    }
 }
 
 pub(super) fn validate(ch: &ClickHouseStoredConnection) -> Result<(), String> {

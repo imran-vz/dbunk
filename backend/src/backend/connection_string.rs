@@ -23,16 +23,33 @@ const UNKNOWN: &str = "Unsupported connection option. Enter it manually in the c
 #[derive(Default)]
 struct Params(HashMap<String, String>);
 impl Params {
-    fn query(&mut self, input: &str) -> Result<(), String> {
-        if !input.is_empty() {
-            for pair in input.split('&') {
-                let (key, value) = pair.split_once('=').ok_or(INVALID)?;
-                self.insert(&decode(key)?, decode(value)?)?;
+    fn query(&mut self, input: &str, clickhouse: bool) -> Result<(), String> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let mut settings = Vec::new();
+        for (i, pair) in input.split('&').enumerate() {
+            if i >= 64 {
+                return Err(INVALID.into());
             }
+            let (key, value) = pair.split_once('=').ok_or(INVALID)?;
+            let key = decode(key)?;
+            let value = decode(value)?;
+            if clickhouse && !clickhouse_option(&key) {
+                let key = clickhouse_setting_name(&key);
+                settings.push(crate::clickhouse::settings::import_pair(&key, &value)?);
+            } else {
+                self.insert(&key, value)?;
+            }
+        }
+        if !settings.is_empty() {
+            if let Some(explicit) = self.take(&["settings"])? {
+                settings.insert(0, explicit);
+            }
+            self.insert("settings", settings.join(","))?;
         }
         Ok(())
     }
-
     fn insert(&mut self, key: &str, value: String) -> Result<(), String> {
         let key = key.to_ascii_lowercase().replace([' ', '_', '-'], "");
         if key.is_empty()
@@ -76,6 +93,93 @@ impl Params {
             })
             .transpose()
     }
+}
+
+// Match driver options before the shared parameter parser removes
+// separators. In particular a misspelled credential or transport control
+// must never be treated as an arbitrary server setting.
+fn clickhouse_option(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace('-', "_");
+    matches!(
+        key.as_str(),
+        "readonly"
+            | "read_only"
+            | "user"
+            | "username"
+            | "user_name"
+            | "userid"
+            | "user_id"
+            | "uid"
+            | "password"
+            | "pwd"
+            | "database"
+            | "initialcatalog"
+            | "initial_catalog"
+            | "databasename"
+            | "database_name"
+            | "keyspace"
+            | "db"
+            | "sslca"
+            | "ssl_ca"
+            | "cacert"
+            | "ca_cert"
+            | "rootcert"
+            | "root_cert"
+            | "capath"
+            | "ca_path"
+            | "sslcert"
+            | "ssl_cert"
+            | "clientcert"
+            | "client_cert"
+            | "sslkey"
+            | "ssl_key"
+            | "clientkey"
+            | "client_key"
+            | "servername"
+            | "server_name"
+            | "hostnameincertificate"
+            | "host_name_in_certificate"
+            | "hostname_in_certificate"
+            | "tlsservername"
+            | "tls_server_name"
+            | "tls"
+            | "ssl"
+            | "secure"
+            | "encrypt"
+            | "verify"
+            | "verifytlscert"
+            | "verify_tls_cert"
+            | "maxthreads"
+            | "max_threads"
+            | "maxmemoryusage"
+            | "max_memory_usage"
+            | "maxexecutiontime"
+            | "max_execution_time"
+            | "session"
+            | "settings"
+            | "path"
+            | "urlpath"
+            | "url_path"
+    )
+}
+
+// Accept snake_case, kebab-case and JDBC camelCase. Each individual
+// decoded value must satisfy its own grammar before it can join a list.
+fn clickhouse_setting_name(key: &str) -> String {
+    let mut result = String::new();
+    let mut boundary = false;
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && boundary {
+            result.push('_');
+        }
+        result.push(if c == '-' {
+            '_'
+        } else {
+            c.to_ascii_lowercase()
+        });
+        boundary = c.is_ascii_lowercase() || c.is_ascii_digit();
+    }
+    result
 }
 
 fn decode(s: &str) -> Result<String, String> {
@@ -131,7 +235,7 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
         if local_file.contains('#') || !(file.starts_with('/') || file == ":memory:") {
             return Err(INVALID.into());
         }
-        params.query(query)?;
+        params.query(query, false)?;
         ("sqlite".into(), String::new(), decode(file)?)
     } else if let Some((scheme, tail)) = url.split_once("://").filter(|(prefix, _)| {
         // A quoted ADO password can itself contain a URL.
@@ -146,7 +250,6 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 return Err(INVALID.into());
             }
             let (body, query) = tail.split_once('?').unwrap_or((tail, ""));
-            params.query(query)?;
             let (authority, path) = body.split_once('/').unwrap_or((body, ""));
             // ClickHouse JDBC defaults to HTTP. A native clickhouse:// URI uses
             // the binary protocol, even if a nonstandard port is supplied.
@@ -158,6 +261,13 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                     _ => scheme,
                 };
             }
+            params.query(
+                query,
+                matches!(
+                    scheme.as_str(),
+                    "clickhouse" | "clickhouses" | "clickhouse+http" | "clickhouse+https" | "tcp"
+                ),
+            )?;
             (scheme, authority.to_owned(), decode(path)?)
         }
     } else {
@@ -628,6 +738,40 @@ fn validate(form: &Form) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clickhouse_query_settings_retain_lists_and_cannot_smuggle_controls() {
+        for scheme in ["clickhouses", "jdbc:ch:https", "clickhouse+https"] {
+            let input=format!("{scheme}://ada:pw@db/events?settings=max_block_size%3D8192&join_algorithm=direct%2Chash&session_timezone=Etc%2FGMT%2B5&preferColumnNameToAlias=true&format_csv_delimiter=%2C&maxThreads=2");
+            let Form::ClickHouse(c) = parse(&input).unwrap().settings else {
+                unreachable!()
+            };
+            assert!(c.use_https);
+            assert_eq!(c.options.max_threads, Some(2));
+            assert_eq!(c.options.clickhouse_settings.as_deref(), Some("max_block_size=8192,join_algorithm='direct,hash',session_timezone=Etc/GMT+5,prefer_column_name_to_alias=1,format_csv_delimiter=','"));
+        }
+        for query in [
+            "settings=join_use_nulls%3D1&joinUseNulls=0",
+            "join_use_nulls=1&join-use-nulls=false",
+            "max_threads=1&maxThreads=2",
+            "max__threads=4",
+            "pass_word=private",
+            "session_id=private",
+            "query=private",
+            "join_algorithm=hash%2Cpassword%3Dprivate",
+            "max_block_size=10%2Cjoin_use_nulls%3D1",
+            "session_timezone=UTC%26password%3Dprivate",
+            "max_block_size=1&result_overflow_mode=break",
+            "async_insert=true&wait_for_async_insert=false",
+            "join_use_nulls=1&join_Use_Nulls=0",
+            "join_use_nulls=1&unknown=private",
+        ] {
+            let Err(message) = parse(&format!("clickhouse://user:private@db/data?{query}")) else {
+                panic!("unexpectedly accepted {query}")
+            };
+            assert!(!message.contains("private"));
+        }
+    }
+
     #[test]
     fn jdbc_transport_defaults_are_specific_to_the_driver() {
         for (uri, native, tls, port) in [

@@ -24,6 +24,15 @@ pub(super) fn pair(input: &str) -> Result<(&str, &str, Option<&str>), String> {
     Ok((key.trim(), value, next))
 }
 
+pub(super) fn boolean(value: &mut &str) -> bool {
+    if value.eq_ignore_ascii_case("true") {
+        *value = "1";
+    } else if value.eq_ignore_ascii_case("false") {
+        *value = "0";
+    }
+    matches!(*value, "0" | "1")
+}
+
 pub(super) fn number(value: &str, min: u64, max: u64) -> bool {
     value.len() <= 20
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -83,7 +92,23 @@ pub(super) fn check_pairs(entries: &[(&str, &str)]) -> Result<(), String> {
     {
         return Err("Sequential reads require insert_quorum_parallel=0".into());
     }
+    if get("async_insert") == Some("1") && get("wait_for_async_insert") != Some("1") {
+        return Err("Set wait_for_async_insert=1 to confirm asynchronous writes".into());
+    }
+    if get("async_insert_busy_timeout_ms").is_some()
+        && get("async_insert_busy_timeout_max_ms").is_some()
+    {
+        return Err("Choose one ClickHouse async insert maximum timeout".into());
+    }
     for (lower, upper) in [
+        (
+            "async_insert_busy_timeout_min_ms",
+            "async_insert_busy_timeout_ms",
+        ),
+        (
+            "async_insert_busy_timeout_min_ms",
+            "async_insert_busy_timeout_max_ms",
+        ),
         (
             "grace_hash_join_initial_buckets",
             "grace_hash_join_max_buckets",

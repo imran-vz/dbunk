@@ -189,12 +189,18 @@ async fn hello(socket: &mut Socket, ch: &ClickHouseStoredConnection) -> Result<(
     Ok(())
 }
 
+struct Request {
+    bytes: Vec<u8>,
+    timezone: Option<klickhouse::Tz>,
+}
+
 fn request(
     ch: &ClickHouseStoredConnection,
     sql: &str,
     id: &str,
     user: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Request, Error> {
+    let mut timezone = None;
     let sql = if user {
         insert::prepare(sql)?
     } else {
@@ -220,28 +226,25 @@ fn request(
             output.push(1); // Important: unsupported settings must fail.
             put_text(&mut output, value);
         };
-        for (key, value) in [
-            ("max_threads", ch.options.max_threads.map(u64::from)),
-            (
-                "max_execution_time",
-                ch.options.max_execution_time.map(u64::from),
-            ),
-            ("max_memory_usage", ch.options.max_memory_usage),
-        ] {
-            if let Some(number) = value {
-                setting(key, &number.to_string());
-            }
+        for (key, value) in super::settings::limits(ch) {
+            setting(key, &value.to_string());
         }
         for (key, value) in super::settings::parse(ch.options.clickhouse_settings.as_deref())
             .map_err(Error::refused)?
         {
+            if key == "session_timezone" {
+                timezone = value.parse().ok();
+            }
             setting(key, value);
         }
     }
     output.extend([0, 2, 0]); // settings terminator, Complete, uncompressed
     put_text(&mut output, &sql);
     output.extend([2, 0, 0, 0, 0]); // Data, empty table, BlockInfo, zero columns and rows
-    Ok(output)
+    Ok(Request {
+        bytes: output,
+        timezone,
+    })
 }
 
 pub(super) async fn query(
@@ -253,18 +256,9 @@ pub(super) async fn query(
     user: bool,
     output: &mut super::driver::Output,
 ) -> Result<ClickHouseRows, Error> {
-    let mut zone = socket.zone;
-    if user {
-        for (key, value) in super::settings::parse(ch.options.clickhouse_settings.as_deref())
-            .map_err(Error::refused)?
-        {
-            if key == "session_timezone" {
-                zone = value.parse().ok();
-            }
-        }
-    }
     let request = request(ch, sql, id.unwrap_or_default(), user)?;
-    socket.stream.write_all(&request).await?;
+    let zone = request.timezone.or(socket.zone);
+    socket.stream.write_all(&request.bytes).await?;
     socket.stream.flush().await?;
     let mut input = (&mut socket.stream).take(limits.max_bytes as u64);
     let mut result = ClickHouseRows::default();
@@ -642,6 +636,27 @@ mod tests {
     }
 
     #[test]
+    fn typed_settings_bind_native_timezone_and_important_flags_to_user_packet() {
+        let mut ch = config();
+        ch.options.clickhouse_settings=Some("session_timezone=Etc/GMT+5,prefer_column_name_to_alias=TRUE,join_algorithm='direct,hash'".into());
+        let editor = request(&ch, "SELECT 1", "user", true).unwrap();
+        let catalog = request(&ch, "SELECT 1", "catalog", false).unwrap();
+        assert_eq!(editor.timezone, Some("Etc/GMT+5".parse().unwrap()));
+        assert!(catalog.timezone.is_none());
+        for (name, value) in [
+            ("prefer_column_name_to_alias", "1"),
+            ("join_algorithm", "direct,hash"),
+        ] {
+            let mut expected = Vec::new();
+            put_text(&mut expected, name);
+            expected.push(1);
+            put_text(&mut expected, value);
+            assert!(editor.bytes.windows(expected.len()).any(|w| w == expected));
+            assert!(!catalog.bytes.windows(expected.len()).any(|w| w == expected));
+        }
+    }
+
+    #[test]
     fn only_user_packets_receive_configured_settings() {
         let includes_setting = |bytes: &[u8]| {
             bytes
@@ -649,10 +664,10 @@ mod tests {
                 .any(|s| s == b"join_use_nulls")
         };
         assert!(includes_setting(
-            &request(&config(), "SELECT 1", "u", true).unwrap()
+            &request(&config(), "SELECT 1", "u", true).unwrap().bytes
         ));
         assert!(!includes_setting(
-            &request(&config(), "SELECT 1", "m", false).unwrap()
+            &request(&config(), "SELECT 1", "m", false).unwrap().bytes
         ));
     }
 }

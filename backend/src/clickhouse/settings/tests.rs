@@ -107,3 +107,43 @@ fn settings_cannot_override_driver_or_enable_partial_results() {
     }
     assert!(parse(Some(&"x".repeat(4097))).is_err());
 }
+
+#[test]
+fn cache_optimizer_and_insert_settings_preserve_acknowledgement_and_limits() {
+    let parsed = parse(Some(concat!(
+        "enable_reads_from_query_cache=false,optimize_functions_to_subcolumns=TRUE,",
+        "async_insert=true,wait_for_async_insert=1,",
+        "async_insert_busy_timeout_min_ms=50,async_insert_busy_timeout_max_ms=500,",
+        "short_circuit_function_evaluation=force_enable,union_default_mode=DISTINCT,",
+        "count_distinct_implementation=uniqExact,max_bytes_before_remerge_sort=65536",
+    )))
+    .unwrap();
+    assert_eq!(
+        &parsed[0..3],
+        &[
+            ("enable_reads_from_query_cache", "0"),
+            ("optimize_functions_to_subcolumns", "1"),
+            ("async_insert", "1")
+        ]
+    );
+    for invalid in [
+        "async_insert=1",
+        "wait_for_async_insert=0",
+        "async_insert=1,wait_for_async_insert=false",
+        "async_insert_busy_timeout_ms=5,async_insert_busy_timeout_max_ms=20",
+        "async_insert_busy_timeout_min_ms=6,async_insert_busy_timeout_ms=5",
+        "async_insert_max_data_size=1073741825",
+        "query_cache_tag=secret",
+        "query_cache_share_between_users=true",
+        "query_cache_system_table_handling=save",
+        "materialized_views_ignore_errors=true",
+        "partial_result_on_first_cancel=1",
+        "skip_unavailable_shards=true",
+        "max_bytes_before_remerge_sort=true",
+        "prefer_column_name_to_alias=yes",
+        "short_circuit_function_evaluation=unexpected",
+        "count_distinct_implementation=uniqExact()",
+    ] {
+        assert!(parse(Some(invalid)).is_err(), "{invalid}");
+    }
+}
