@@ -115,7 +115,8 @@ async fn malformed_and_opaque_aggregate_states_are_never_skipped_or_guessed() {
         assert!(response(packet(&ty, 1, payload)).await.is_err(), "{name}");
     }
     for name in [
-        "uniqHLL12, UInt64",
+        "uniqTheta, UInt64",
+        "uniqCombined(21), UInt64",
         "7, count",
         "groupArraySample(0), String",
         "avg, Array(UInt32)",
@@ -282,4 +283,72 @@ async fn reservoir_and_sampled_arrays_place_sampling_metadata_on_opposite_sides(
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn arg_states_pair_the_selected_result_and_comparison_value() {
+    check(
+        "AggregateFunction(argMin, String, UInt16)",
+        &[2, 0, 0, 0, b'x', 0, 1, 0, 1, 255, 255, 255, 255, 0],
+        &[
+            r#"{"argMin":"x","min":256}"#,
+            r#"{"argMin":null,"min":null}"#,
+        ],
+    )
+    .await;
+    check(
+        "AggregateFunction(argMax, Tuple(String, Array(Nullable(UInt8))), Decimal(9, 2))",
+        &[1, 1, b'x', 2, 1, 0, 9, 1, 203, 0, 0, 0],
+        &[r#"{"argMax":["x",[null,9]],"max":2.03}"#],
+    )
+    .await;
+    for payload in [&[0, 1, 2][..], &[1, 2, 0], &[1, 2, 2]] {
+        let ty = "AggregateFunction(argMax, UInt8, UInt8)";
+        assert!(response(packet(ty, 1, payload)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn distinct_sketches_use_type_dependent_keys_and_container_sizes() {
+    check(
+        "AggregateFunction(uniqHLL12, UInt16)",
+        &[0, 0, 0, 2, 3, 0, 4, 1],
+        &[r#"{"keys":[]}"#, r#"{"keys":[3,260]}"#],
+    )
+    .await;
+    for name in [
+        "uniqHLL12, UUID",
+        "uniqCombined, String",
+        "uniqCombined64(12), UInt32",
+    ] {
+        let mut key = vec![u8::from(!name.starts_with("uniqHLL12")), 1];
+        key.extend(u64::MAX.to_le_bytes());
+        check(
+            &format!("AggregateFunction({name})"),
+            &key,
+            &[r#"{"hashes":[18446744073709551615]}"#],
+        )
+        .await;
+    }
+    let mut hashes = vec![2, 17];
+    for n in 0..17_u32 {
+        hashes.extend(n.to_le_bytes());
+    }
+    check(
+        "AggregateFunction(uniqCombined(12), UInt64)",
+        &hashes,
+        &[r#"{"hashes":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"#],
+    )
+    .await;
+    hashes[0] = 1;
+    let ty = "AggregateFunction(uniqCombined(12), UInt64)";
+    assert!(response(packet(ty, 1, &hashes)).await.is_err());
+    let mut oversized = vec![2, 129, 1];
+    for index in 0..129_u64 {
+        oversized.extend(index.to_le_bytes());
+    }
+    let ty = "AggregateFunction(uniqCombined64(12), UInt64)";
+    for bad in [&oversized[..], &[4, 0]] {
+        assert!(response(packet(ty, 1, bad)).await.is_err());
+    }
 }

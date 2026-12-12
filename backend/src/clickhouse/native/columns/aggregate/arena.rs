@@ -44,11 +44,11 @@ pub(super) async fn read(
                 charge(remaining, 1)?;
                 out.push(',');
             }
-            render(input, child, out, remaining, &mut nodes).await?;
+            render(input, child, out, remaining, &mut nodes, true).await?;
         }
         out.push(']');
     } else {
-        render(input, ty, out, remaining, &mut nodes).await?;
+        render(input, ty, out, remaining, &mut nodes, true).await?;
     }
     if input.limit() != 0 {
         return Err(protocol(BAD));
@@ -57,17 +57,29 @@ pub(super) async fn read(
     Ok(())
 }
 
+/// Generic single-value states use RowBinary. Its collection lengths are
+/// VarUInt and nested strings have no trailing NUL.
+pub(super) async fn row(
+    input: &mut Reader<'_>,
+    ty: &Layout,
+    out: &mut String,
+    remaining: &mut usize,
+) -> Result<(), Error> {
+    render(input, ty, out, remaining, &mut 1_000_000, false).await
+}
+
 fn render<'a>(
     input: &'a mut Reader<'_>,
     ty: &'a Layout,
     out: &'a mut String,
     remaining: &'a mut usize,
     nodes: &'a mut u64,
+    arena: bool,
 ) -> BoxFuture<'a, Result<(), Error>> {
     Box::pin(async move {
         *nodes = nodes.checked_sub(1).ok_or_else(|| protocol(BAD))?;
         match ty {
-            Layout::Scalar(Type::String) => {
+            Layout::Scalar(Type::String) if arena => {
                 let len = input.read_u64_le().await?;
                 if len == 0 || len > input.limit() {
                     return Err(protocol(BAD));
@@ -82,11 +94,15 @@ fn render<'a>(
                 if flag(input).await? {
                     append(out, &None, false, remaining)?;
                 } else {
-                    render(input, child, out, remaining, nodes).await?;
+                    render(input, child, out, remaining, nodes, arena).await?;
                 }
             }
             Layout::Array(child) | Layout::Map(child, _) => {
-                let count = input.read_u64_le().await?;
+                let count = if arena {
+                    input.read_u64_le().await?
+                } else {
+                    var(input).await?
+                };
                 if count > input.limit() || count > *nodes {
                     return Err(protocol(BAD));
                 }
@@ -102,10 +118,10 @@ fn render<'a>(
                     if map {
                         out.push('[');
                     }
-                    render(input, child, out, remaining, nodes).await?;
+                    render(input, child, out, remaining, nodes, arena).await?;
                     if let Layout::Map(_, value) = ty {
                         out.push(',');
-                        render(input, value, out, remaining, nodes).await?;
+                        render(input, value, out, remaining, nodes, arena).await?;
                         out.push(']');
                     }
                 }
@@ -123,7 +139,7 @@ fn render<'a>(
                         append(out, name, true, remaining)?;
                         out.push(':');
                     }
-                    render(input, child, out, remaining, nodes).await?;
+                    render(input, child, out, remaining, nodes, arena).await?;
                 }
                 out.push(if named { '}' } else { ']' });
             }

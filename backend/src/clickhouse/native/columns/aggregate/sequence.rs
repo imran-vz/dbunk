@@ -29,7 +29,7 @@ pub(super) struct Sequence {
     limit: u64,
 }
 
-fn function(name: &str) -> Result<(&str, Option<&str>), Error> {
+pub(super) fn function(name: &str) -> Result<(&str, Option<&str>), Error> {
     match name.split_once('(') {
         None => Ok((name, None)),
         Some((base, args)) => Ok((base, Some(args.strip_suffix(')').ok_or_else(unsupported)?))),

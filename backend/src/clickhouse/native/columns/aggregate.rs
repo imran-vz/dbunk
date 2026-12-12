@@ -3,6 +3,7 @@
 //! A state is shown as a JSON object retaining its components. In particular,
 //! an average is still a sum and count, never a rounded quotient.
 mod arena;
+mod distinct;
 mod sequence;
 use super::{
     append, bytes, charge, protocol, render_string, scalar, var, Error, Layout, Reader, Type,
@@ -18,7 +19,9 @@ enum Kind {
     Sum(Type),
     Kahan,
     Average(Type),
-    Single(&'static str, Type),
+    Single(&'static str, Layout),
+    Arg(&'static str, Layout, Layout),
+    Distinct(distinct::Distinct),
     Sequence(sequence::Sequence),
 }
 
@@ -51,22 +54,46 @@ fn plain_number(value: &Type) -> bool {
 }
 
 impl State {
+    fn plain(kind: Kind) -> Self {
+        Self {
+            kind,
+            nullable: false,
+        }
+    }
+
     pub(in crate::clickhouse::native) fn parse(
         name: &str,
         mut values: Vec<Layout>,
     ) -> Result<Self, Error> {
         // count(Nullable(T)) uses its own adapter with the same count state.
         if name == "count" && values.len() <= 1 {
-            return Ok(Self {
-                kind: Kind::Count,
-                nullable: false,
-            });
+            return Ok(Self::plain(Kind::Count));
+        }
+        let single = |ty: &Layout| !matches!(ty, Layout::Nullable(_)) && arena::supported(ty);
+        match (name, values.as_slice()) {
+            ("argMin" | "argMax", [arg, value]) if single(arg) && single(value) => {
+                let value = values.pop().ok_or_else(unsupported)?;
+                let arg = values.pop().ok_or_else(unsupported)?;
+                let label = if name == "argMin" { "argMin" } else { "argMax" };
+                return Ok(Self::plain(Kind::Arg(label, arg, value)));
+            }
+            ("min" | "max" | "any" | "anyLast", [ty]) if single(ty) => {
+                let label = match name {
+                    "min" => "min",
+                    "max" => "max",
+                    "any" => "any",
+                    _ => "anyLast",
+                };
+                let value = values.pop().ok_or_else(unsupported)?;
+                return Ok(Self::plain(Kind::Single(label, value)));
+            }
+            _ => (),
+        }
+        if let Some(state) = distinct::Distinct::parse(name, &values)? {
+            return Ok(Self::plain(Kind::Distinct(state)));
         }
         if let Some(sequence) = sequence::Sequence::parse(name, &mut values)? {
-            return Ok(Self {
-                kind: Kind::Sequence(sequence),
-                nullable: false,
-            });
+            return Ok(Self::plain(Kind::Sequence(sequence)));
         }
         if values.len() != 1 {
             return Err(unsupported());
@@ -83,19 +110,6 @@ impl State {
             "avg" => Kind::Average(accumulator(&ty).ok_or_else(unsupported)?),
             "sumWithOverflow" if accumulator(&ty).is_some() => Kind::Sum(ty),
             "sumKahan" if plain_number(&ty) => Kind::Kahan,
-            "min" | "max" | "any" | "anyLast"
-                if !nullable
-                    && (plain_number(&ty)
-                        || matches!(ty, Type::String | Type::Date | Type::DateTime(_))) =>
-            {
-                let label = match name {
-                    "min" => "min",
-                    "max" => "max",
-                    "any" => "any",
-                    _ => "anyLast",
-                };
-                Kind::Single(label, ty)
-            }
             _ => return Err(unsupported()),
         };
         Ok(Self { kind, nullable })
@@ -133,34 +147,56 @@ impl State {
             }
             Kind::Single(name, ty) => {
                 out.push_str(&format!("{{\"{name}\":"));
-                if matches!(ty, Type::String) {
-                    // SingleValueDataString uses a signed size including the
-                    // trailing NUL. -1 encodes an absent value, 1 an empty one.
-                    let len = input.read_i32_le().await?;
-                    match len {
-                        -1 => out.push_str("null"),
-                        1.. => {
-                            let raw = bytes(input, (len - 1) as u64).await?;
-                            if input.read_u8().await? != 0 {
-                                return Err(protocol(
-                                    "Invalid ClickHouse aggregate string terminator",
-                                ));
-                            }
-                            append(&mut out, &Some(render_string(raw, true)?), true, remaining)?;
-                        }
-                        _ => return Err(protocol("Invalid ClickHouse aggregate string length")),
-                    }
-                } else if flag(input).await? {
-                    item(&mut out, input, ty, remaining).await?;
+                single(&mut out, input, ty, remaining).await?;
+                out.push('}');
+            }
+            Kind::Arg(name, arg, value) => {
+                out.push_str(&format!("{{\"{name}\":"));
+                let present = single(&mut out, input, arg, remaining).await?;
+                out.push_str(if *name == "argMin" {
+                    ",\"min\":"
                 } else {
-                    out.push_str("null");
+                    ",\"max\":"
+                });
+                if present != single(&mut out, input, value, remaining).await? {
+                    return Err(protocol("Inconsistent ClickHouse argMin/argMax state"));
                 }
                 out.push('}');
             }
+            Kind::Distinct(state) => state.read(input, &mut out, remaining).await?,
             Kind::Sequence(series) => series.read(input, &mut out, remaining).await?,
         }
         Ok(out)
     }
+}
+
+// SingleValueDataString writes a signed size including the trailing NUL.
+// All other values use a presence flag and the type's binary serialization.
+async fn single(
+    out: &mut String,
+    input: &mut Reader<'_>,
+    ty: &Layout,
+    remaining: &mut usize,
+) -> Result<bool, Error> {
+    if matches!(ty, Layout::Scalar(Type::String)) {
+        match input.read_i32_le().await? {
+            -1 => (),
+            len @ 1.. => {
+                let raw = bytes(input, (len - 1) as u64).await?;
+                if input.read_u8().await? != 0 {
+                    return Err(protocol("Invalid ClickHouse aggregate string terminator"));
+                }
+                append(out, &Some(render_string(raw, true)?), true, remaining)?;
+                return Ok(true);
+            }
+            _ => return Err(protocol("Invalid ClickHouse aggregate string length")),
+        }
+    } else if flag(input).await? {
+        arena::row(input, ty, out, remaining).await?;
+        return Ok(true);
+    }
+    out.push_str("null");
+    Ok(false)
 }
 
 async fn flag(input: &mut Reader<'_>) -> Result<bool, Error> {
