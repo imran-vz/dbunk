@@ -167,6 +167,22 @@ impl<'a> Parts<'a> {
         }
         file.rewind().map_err(|_| SCRATCH)?;
         let format = self.manifest.format;
+        // Empty JSON formats have no header. The manifest carries the
+        // names, but the only part must still be a complete empty document.
+        if self.manifest.rows == 0 && matches!(format, Format::Json | Format::JsonLines) {
+            let expected = if matches!(format, Format::Json) {
+                b"[\n]\n".as_slice()
+            } else {
+                &[]
+            };
+            let mut bytes = Vec::new();
+            file.take(5).read_to_end(&mut bytes).map_err(|_| BAD)?;
+            if bytes != expected {
+                return Err(BAD.into());
+            }
+            self.number += 1;
+            return Ok(());
+        }
         let options = CsvOptions {
             delimiter: if matches!(format, Format::Tsv) {
                 "\t"
@@ -178,6 +194,14 @@ impl<'a> Parts<'a> {
         };
         let records = match format {
             Format::Csv | Format::Tsv => Records::delimited(Box::new(file), &options)?,
+            Format::Xlsx => {
+                let csv = crate::backend::csv_transfers::workbook_table(
+                    file,
+                    &options.null_token,
+                    self.cancel,
+                )?;
+                Records::delimited(Box::new(csv), &options)?
+            }
             _ => Records::Structured(structured::open(
                 format.extension(),
                 &file,
@@ -192,11 +216,7 @@ impl<'a> Parts<'a> {
             number: 0,
             null: options.null_token,
         };
-        if self.manifest.rows == 0 && matches!(format, Format::JsonLines) {
-            if copied != 0 {
-                return Err(BAD.into());
-            }
-        } else if input.header()? != self.manifest.columns {
+        if input.header()? != self.manifest.columns {
             return Err(BAD.into());
         }
         let size = self.manifest.rows_per_file;

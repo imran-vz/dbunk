@@ -60,6 +60,38 @@ impl TablePin {
         })
     }
 
+    /// Replay a detached snapshot on the blocking export worker. Release
+    /// the spool lock before waiting for the writer on each batch.
+    pub async fn replay(&self, sink: Sink) -> Result<(), String> {
+        let mut writer = sink.start(self.columns.clone())?;
+        let mut index = 0;
+        let mut count = 0;
+        loop {
+            if writer.cancelled() {
+                return Err("Export cancelled".into());
+            }
+            let rows = {
+                let mut spool = self.spool.lock().map_err(|_| STORAGE)?;
+                let Some(entry) = spool.entries.get(index) else {
+                    break;
+                };
+                if entry.first != count + 1 {
+                    return Err(STORAGE.into());
+                }
+                spool.read(index)?.0
+            };
+            for row in rows {
+                writer.push(row).await?;
+                count += 1;
+            }
+            index += 1;
+        }
+        if count != self.rows {
+            return Err(STORAGE.into());
+        }
+        writer.finish().await
+    }
+
     pub fn rows(&self) -> u64 {
         self.rows
     }

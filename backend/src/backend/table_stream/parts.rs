@@ -16,11 +16,23 @@ pub(crate) struct Manifest {
     pub rows_per_file: u64,
 }
 impl Format {
+    pub fn compressed(self) -> bool {
+        matches!(self, Self::Xlsx | Self::Parquet)
+    }
+    pub fn compression_label(self, compression: ExportCompression) -> &'static str {
+        if matches!(self, Self::Xlsx) && compression == ExportCompression::None {
+            "Deflate"
+        } else {
+            compression.label(matches!(self, Self::Parquet))
+        }
+    }
     pub fn extension(self) -> &'static str {
         match self {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::JsonLines => "jsonl",
+            Self::Json => "json",
+            Self::Xlsx => "xlsx",
             Self::Xml => "xml",
             Self::Parquet => "parquet",
         }
@@ -43,7 +55,7 @@ pub(super) async fn write(
     let columns = batch.columns;
     let mut batch = batch.rows.into_iter().peekable();
     let mut archive = ZipWriter::new(output);
-    let method = if matches!(format, Format::Parquet) {
+    let method = if format.compressed() {
         CompressionMethod::Stored
     } else {
         CompressionMethod::Deflated

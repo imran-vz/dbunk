@@ -143,6 +143,8 @@ pub enum Format {
     Csv,
     Tsv,
     JsonLines,
+    Json,
+    Xlsx,
     Xml,
     Parquet,
 }
@@ -186,7 +188,7 @@ fn write_row(
     columns: &[String],
     row: &Row,
 ) -> std::io::Result<()> {
-    if matches!(format, Format::JsonLines) {
+    if matches!(format, Format::JsonLines | Format::Json) {
         use serde::ser::{SerializeMap, Serializer};
         let mut ser = serde_json::Serializer::new(&mut *output);
         let mut map = ser.serialize_map(Some(columns.len()))?;
@@ -279,8 +281,8 @@ pub fn export_with_compression<F: Future<Output = Result<(), String>>>(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    if gzip && matches!(format, Format::Parquet) {
-        return Err("Parquet uses internal Snappy compression".into());
+    if gzip && format.compressed() {
+        return Err("Choose a split ZIP or use the built-in file compression".into());
     }
     let parent = path
         .parent()

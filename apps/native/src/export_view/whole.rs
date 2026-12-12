@@ -5,12 +5,14 @@ use crate::{grid_changes_view::Driver, style, ui};
 use dbunk_lib::backend::table_stream;
 use gpui::px;
 
-const FORMATS: [(StreamFormat, &str); 5] = [
+const FORMATS: &[(StreamFormat, &str)] = &[
     (StreamFormat::Csv, "csv"),
     (StreamFormat::Tsv, "tsv"),
     (StreamFormat::JsonLines, "jsonl"),
     (StreamFormat::Xml, "xml"),
     (StreamFormat::Parquet, "parquet"),
+    (StreamFormat::Json, "json"),
+    (StreamFormat::Xlsx, "xlsx"),
 ];
 
 #[derive(Clone)]
@@ -23,6 +25,9 @@ pub(super) struct Whole {
 }
 
 impl Whole {
+    pub(super) fn compressed(&self) -> bool {
+        FORMATS[self.format].0.compressed()
+    }
     pub(super) fn parquet(&self) -> bool {
         matches!(FORMATS[self.format].0, StreamFormat::Parquet)
     }
@@ -54,11 +59,16 @@ impl Whole {
     }
 }
 
+enum Source {
+    Live(Whole),
+    Pinned(Arc<tables::PinnedTable>),
+}
+
 impl ExportView {
     pub(super) fn next_stream_format(&mut self) {
         if let Some(whole) = &mut self.whole {
             whole.format = (whole.format + 1) % FORMATS.len();
-            if whole.parquet() && whole.compression == ExportCompression::Gzip {
+            if whole.compressed() && whole.compression == ExportCompression::Gzip {
                 whole.compression = ExportCompression::None;
             }
         }
@@ -67,10 +77,14 @@ impl ExportView {
         let Some(whole) = &self.whole else {
             return div();
         };
-        let (_, ext) = FORMATS[whole.format];
-        let compression = whole.compression.label(whole.parquet());
+        let (format, ext) = FORMATS[whole.format];
+        let compression = format.compression_label(whole.compression);
         let notes = if ext == "parquet" {
             "Parquet · Nullable UTF-8 text columns with Snappy compression."
+        } else if ext == "xlsx" {
+            "One sheet per file · Text cells and blank NULLs · Up to 1,048,575 data rows."
+        } else if ext == "json" {
+            "UTF-8 JSON · One array of objects with strings or null."
         } else if ext == "xml" {
             "UTF-8 XML · Each row contains text cells and explicit nulls."
         } else if ext == "jsonl" {
@@ -118,24 +132,46 @@ impl ExportView {
             .child(source)
     }
 
-    pub(super) fn save_whole(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(whole) = self.whole.clone() else {
-            return;
+    pub(super) fn save_whole(&mut self, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (source, format, compression) = if pinned {
+            let Some(pin) = self.host.pinned_table.lock().unwrap().clone() else {
+                return;
+            };
+            (
+                Source::Pinned(pin),
+                StreamFormat::Csv,
+                ExportCompression::None,
+            )
+        } else {
+            let Some(whole) = self.whole.clone() else {
+                return;
+            };
+            let (format, _) = FORMATS[whole.format];
+            let compression = whole.compression;
+            (Source::Live(whole), format, compression)
         };
-        let (format, ext) = FORMATS[whole.format];
-        let compression = whole.compression;
-        let name = format!("table.{ext}{}", compression.suffix());
+        let name = format!(
+            "{}.{}{}",
+            if pinned { "pinned" } else { "table" },
+            format.extension(),
+            compression.suffix()
+        );
         let picker = cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some(&name));
         let token = files::Cancellation::default();
         self.busy = true;
         self.cancellation = Some(token.clone());
-        self.status = "Choose a new file for the whole table".into();
+        self.status = "Choose a new export file".into();
         let host = self.host.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = match picker.await {
                 Ok(Ok(Some(path))) if !token.is_cancelled() => {
                     this.update(cx, |this, cx| {
-                        this.status = "Exporting the whole table…".into();
+                        this.status = if pinned {
+                            "Writing the pinned rows…"
+                        } else {
+                            "Exporting the whole table…"
+                        }
+                        .into();
                         cx.notify()
                     })
                     .ok();
@@ -149,7 +185,12 @@ impl ExportView {
                                 format,
                                 compression,
                                 cancel,
-                                |sink| whole.read(sink),
+                                |sink| async move {
+                                    match source {
+                                        Source::Live(whole) => whole.read(sink).await,
+                                        Source::Pinned(pin) => pin.snapshot.replay(sink).await,
+                                    }
+                                },
                             )
                         }) {
                         Ok(job) => job

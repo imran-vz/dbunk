@@ -7,7 +7,8 @@ mod insert;
 
 pub use compare::{compare, Comparison};
 pub use files::{
-    compare_files, compare_tables, file_insert_script, missing_rows, FileComparison, ScriptTarget,
+    compare_files, compare_tables, file_insert_script, select_rows, FileComparison, ScriptTarget,
+    TableSubset,
 };
 pub use insert::insert_script;
 

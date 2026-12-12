@@ -12,6 +12,7 @@ mod archive;
 mod cells;
 mod metadata;
 mod sheet;
+pub(crate) mod stream;
 mod strings;
 #[cfg(test)]
 mod tests;
@@ -196,6 +197,14 @@ impl<R: Read + Seek> Workbook<R> {
             .paths
             .get(sheet.0 as usize)
             .ok_or(XlsxError::InvalidSheet)?;
+        // Only the exact single-sheet streaming layout opts into dense
+        // rows with explicit NULLs. Other workbooks retain the general parser.
+        if self.archive.comment() == stream::MARKER {
+            if self.paths.len() != 1 || self.strings_path.is_some() || path != stream::SHEET {
+                return Err(XlsxError::InvalidWorkbook);
+            }
+            return stream::read(&mut self.archive, null_token, output, cancelled);
+        }
         // Validate hostile XML while there is no retained shared-string table.
         let bytes = archive::part(&mut self.archive, path, MAX_XML_BYTES, cancelled)?;
         xml::validate(&bytes, cancelled)?;

@@ -29,6 +29,8 @@ pub enum ExportFormat {
     Parquet,
     Tsv,
     StreamCsv,
+    StreamJson,
+    StreamXlsx,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,9 +58,9 @@ impl ExportCompression {
             Self::Zip1m => Some(1_000_000),
         }
     }
-    pub fn next(self, stream: bool, parquet: bool) -> Self {
+    pub fn next(self, stream: bool, internally_compressed: bool) -> Self {
         match self {
-            Self::None if !parquet => Self::Gzip,
+            Self::None if !internally_compressed => Self::Gzip,
             Self::None | Self::Gzip if stream => Self::Zip10k,
             Self::Zip10k if stream => Self::Zip100k,
             Self::Zip100k if stream => Self::Zip1m,
@@ -99,6 +101,8 @@ impl ExportOptions {
                 | ExportFormat::Xml
                 | ExportFormat::Parquet
                 | ExportFormat::StreamCsv
+                | ExportFormat::StreamJson
+                | ExportFormat::StreamXlsx
                 | ExportFormat::Tsv
         );
         if self.null_token.len() > MAX_NULL_TOKEN_BYTES
@@ -107,7 +111,10 @@ impl ExportOptions {
             Err(ExportConfigurationError::TooLarge)
         } else if (stream && self.encoding != ExportEncoding::Utf8)
             || (!stream && self.compression.part_rows().is_some())
-            || (self.format == ExportFormat::Parquet && self.compression == ExportCompression::Gzip)
+            || (matches!(
+                self.format,
+                ExportFormat::Parquet | ExportFormat::StreamXlsx
+            ) && self.compression == ExportCompression::Gzip)
         {
             Err(ExportConfigurationError::Invalid)
         } else {

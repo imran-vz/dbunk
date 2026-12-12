@@ -63,7 +63,8 @@ impl ExportView {
             return;
         };
         let compare = matches!(action, Action::CompareTables);
-        let missing = matches!(action, Action::MissingRows);
+        let select = matches!(action, Action::PinSubset);
+        let subset = self.exchange.subset;
         let mut label = format!("{schema}.{table}");
         let reader = match (&self.whole, &self.pg_connection) {
             (Some(whole), _) => Reader::Session(whole.clone()),
@@ -79,7 +80,7 @@ impl ExportView {
             _ => return,
         };
         let original = self.host.pinned_table.lock().unwrap().clone();
-        let report = if compare || missing {
+        let report = if compare || select {
             let Some(source) = original.clone() else {
                 self.status = "Pin a whole table first".into();
                 return;
@@ -101,8 +102,13 @@ impl ExportView {
                     return;
                 }
             };
-            if missing {
-                label = format!("{} missing from {label}", source.label);
+            if select {
+                label = format!(
+                    "{} · {} vs {label}",
+                    self.exchange.subset_label(),
+                    source.label
+                );
+                label.truncate(label.floor_char_boundary(1024));
             }
             let picker = compare
                 .then(|| cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some("tables.json")));
@@ -158,11 +164,12 @@ impl ExportView {
                                     cancel,
                                 )?));
                             }
-                            Some((pin, keys, None)) => dataset::missing_rows(
+                            Some((pin, keys, None)) => dataset::select_rows(
                                 &runtime,
                                 &pin.snapshot,
                                 &data,
                                 &keys,
+                                subset,
                                 cancel,
                             )?,
                             None => data,
@@ -197,10 +204,9 @@ impl ExportView {
                                     .into()
                             } else if token.is_cancelled() {
                                 "Table read cancelled".into()
-                            } else if missing
-                                && snapshot.as_ref().is_some_and(|pin| pin.rows() == 0)
+                            } else if select && snapshot.as_ref().is_some_and(|pin| pin.rows() == 0)
                             {
-                                "All keys already exist. The original pin is unchanged.".into()
+                                "No rows matched. The original pin is unchanged.".into()
                             } else if let Some(snapshot) = snapshot {
                                 let message = format!("Pinned {label} · {} rows", snapshot.rows());
                                 *active = Some(Arc::new(PinnedTable { label, snapshot }));

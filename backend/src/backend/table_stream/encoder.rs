@@ -22,6 +22,8 @@ pub(super) struct Encoder<'a> {
 
 enum Kind<'a> {
     Text(Output<'a>, Format),
+    Array(Output<'a>, bool),
+    Workbook(Output<'a>, Box<crate::xlsx_native::stream::Writer>),
     Parquet(Box<Parquet<'a>>),
 }
 
@@ -47,6 +49,20 @@ impl<'a> Encoder<'a> {
                     kind: Kind::Parquet(Box::new(Parquet::new(out, columns)?)),
                 })
             }
+            Format::Json => {
+                out.write_all(b"[\n")?;
+                return Ok(Self {
+                    columns,
+                    kind: Kind::Array(out, true),
+                });
+            }
+            Format::Xlsx => {
+                let file = crate::xlsx_native::stream::Writer::new(columns)?;
+                return Ok(Self {
+                    columns,
+                    kind: Kind::Workbook(out, Box::new(file)),
+                });
+            }
             Format::JsonLines => {}
         }
         Ok(Self {
@@ -63,6 +79,14 @@ impl<'a> Encoder<'a> {
             return Err(io::Error::other(BAD_WIDTH));
         }
         match &mut self.kind {
+            Kind::Array(out, first) => {
+                if !*first {
+                    out.write_all(b",")?;
+                }
+                *first = false;
+                write_row(*out, Format::Json, self.columns, row)
+            }
+            Kind::Workbook(_, file) => file.push(row),
             Kind::Text(out, Format::Xml) => {
                 out.write_all(b"<row>")?;
                 for cell in row {
@@ -80,6 +104,8 @@ impl<'a> Encoder<'a> {
 
     pub(super) fn finish(self, cancel: &Cancellation) -> io::Result<()> {
         match self.kind {
+            Kind::Array(out, _) => out.write_all(b"]\n"),
+            Kind::Workbook(out, file) => file.finish(out, cancel.interrupted()),
             Kind::Text(out, Format::Xml) => out.write_all(b"</table>\n"),
             Kind::Text(..) => Ok(()),
             Kind::Parquet(mut file) => {

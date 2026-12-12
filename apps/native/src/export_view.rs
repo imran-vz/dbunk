@@ -211,7 +211,9 @@ enum Action {
     PinTable,
     CompareTables,
     ClearTable,
-    MissingRows,
+    PinSubset,
+    CycleSubset,
+    SavePin,
     Pin,
     ClearPin,
     Engine,
@@ -299,7 +301,7 @@ impl ExportView {
             target,
             target_accessible,
             root: cx.focus_handle(),
-            buttons: (0..28).map(|_| cx.focus_handle()).collect(),
+            buttons: (0..30).map(|_| cx.focus_handle()).collect(),
             busy: false,
             cancellation: None,
             status,
@@ -468,12 +470,14 @@ impl ExportView {
                 !self.busy && !self.capture.data.truncated && self.capture.data.rows.len() <= 10_000
             }
             Action::PinTable => !self.busy && self.can_read_structure(),
-            Action::CompareTables | Action::MissingRows => {
+            Action::CompareTables | Action::PinSubset | Action::CycleSubset => {
                 !self.busy
                     && self.can_read_structure()
                     && self.host.pinned_table.lock().unwrap().is_some()
             }
-            Action::ClearTable => !self.busy && self.host.pinned_table.lock().unwrap().is_some(),
+            Action::SavePin | Action::ClearTable => {
+                !self.busy && self.host.pinned_table.lock().unwrap().is_some()
+            }
             Action::ClearPin => !self.busy && self.host.pinned_result.lock().unwrap().is_some(),
             Action::Engine => !self.busy && self.exchange.artifact.is_none(),
             Action::Encoding => !self.busy && matches!(FORMATS[self.format].0, GridFormat::Text(_)),
@@ -489,9 +493,11 @@ impl ExportView {
         }
         match action {
             Action::Format if self.exchange.mode == Mode::Whole => self.next_stream_format(),
-            Action::PinTable | Action::CompareTables | Action::MissingRows => {
+            Action::PinTable | Action::CompareTables | Action::PinSubset => {
                 self.table_operation(action, window, cx)
             }
+            Action::CycleSubset => self.exchange.next_subset(),
+            Action::SavePin => self.save_whole(true, window, cx),
             Action::ClearTable => {
                 self.host.pinned_table.lock().unwrap().take();
                 self.status = "Whole-table pin cleared".into();
@@ -506,7 +512,7 @@ impl ExportView {
             Action::CompareFiles(tab) | Action::ScriptFile(tab) => {
                 self.exchange_files(tab, window, cx)
             }
-            Action::Save if self.exchange.mode == Mode::Whole => self.save_whole(window, cx),
+            Action::Save if self.exchange.mode == Mode::Whole => self.save_whole(false, window, cx),
             Action::Format => self.format = (self.format + 1) % FORMATS.len(),
             Action::Encoding => {
                 self.encoding = if self.encoding == Encoding::Utf8 {
@@ -517,7 +523,7 @@ impl ExportView {
             }
             Action::Compression if self.exchange.mode == Mode::Whole => {
                 if let Some(whole) = &mut self.whole {
-                    whole.compression = whole.compression.next(true, whole.parquet());
+                    whole.compression = whole.compression.next(true, whole.compressed());
                 }
             }
             Action::Compression => self.gzip = !self.gzip,
@@ -798,7 +804,9 @@ impl Render for ExportView {
                     Action::PinTable,
                     Action::CompareTables,
                     Action::ClearTable,
-                    Action::MissingRows,
+                    Action::PinSubset,
+                    Action::CycleSubset,
+                    Action::SavePin,
                 ]
                 .into_iter()
                 .enumerate()
@@ -821,7 +829,9 @@ impl Render for ExportView {
                         Action::PinTable
                         | Action::CompareTables
                         | Action::ClearTable
-                        | Action::MissingRows => {
+                        | Action::CycleSubset
+                        | Action::SavePin
+                        | Action::PinSubset => {
                             mode == Mode::Compare
                                 && this.can_read_structure()
                                 && this.exchange.artifact.is_none()

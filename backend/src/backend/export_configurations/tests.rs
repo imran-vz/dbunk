@@ -243,6 +243,8 @@ async fn encoded_escape_expansion_refuses_before_commit() {
 #[test]
 fn portable_table_formats_round_trip_only_supported_encodings_and_compression() {
     for format in [
+        ExportFormat::StreamJson,
+        ExportFormat::StreamXlsx,
         ExportFormat::JsonLines,
         ExportFormat::Xml,
         ExportFormat::Parquet,
@@ -259,6 +261,9 @@ fn portable_table_formats_round_trip_only_supported_encodings_and_compression() 
         assert_eq!(options.validate(), Err(ExportConfigurationError::Invalid));
         options.encoding = ExportEncoding::Utf8;
         options.compression = ExportCompression::Gzip;
-        assert_eq!(options.validate().is_ok(), format != ExportFormat::Parquet);
+        assert_eq!(
+            options.validate().is_ok(),
+            !matches!(format, ExportFormat::Parquet | ExportFormat::StreamXlsx)
+        );
     }
 }

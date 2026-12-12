@@ -677,25 +677,58 @@ fn sorted_tables(
     Ok((order, first, second))
 }
 
-/// Keep only exact keys present on the source and absent at the destination.
-/// Existing keys are skipped even when the payload changed. No SQL is sent.
-pub fn missing_rows(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSubset {
+    SourceOnly,
+    ChangedSource,
+    NewOrChanged,
+    CurrentOnly,
+    ChangedCurrent,
+    Unchanged,
+}
+
+/// Select a subset of a complete key comparison. Both sides are read to
+/// the end so a late duplicate, cancellation or damaged spool fails the pin.
+pub fn select_rows(
     runtime: &tokio::runtime::Handle,
     source: &TablePin,
     destination: &TablePin,
     keys: &[String],
+    selection: TableSubset,
     cancel: &Cancellation,
 ) -> Result<TablePin, String> {
+    use TableSubset::*;
     check(cancel)?;
     let (order, mut left, mut right) = sorted_tables(source, destination, keys, cancel)?;
+    // Both sorted records are arranged in key-first source order. Restore
+    // the originating table's column order when selecting current values.
+    let current = matches!(selection, CurrentOnly | ChangedCurrent);
+    let (columns, order) = if current {
+        let (_, remap) = orders(source.columns(), destination.columns(), keys)?;
+        (destination.columns(), remap)
+    } else {
+        (source.columns(), order)
+    };
     TablePin::capture(runtime, cancel, |sink| async move {
-        let mut writer = sink.start(source.columns().to_owned())?;
+        let mut writer = sink.start(columns.to_owned())?;
         let mut a = left.next()?;
         let mut b = right.next()?;
         while let Some(ordering) = sort::compare(a.as_ref(), b.as_ref()) {
             check(cancel)?;
-            if ordering == Ordering::Less {
-                let record = a.as_ref().ok_or(OUTPUT)?;
+            let selected = match ordering {
+                Ordering::Less => matches!(selection, SourceOnly | NewOrChanged),
+                Ordering::Greater => selection == CurrentOnly,
+                Ordering::Equal => {
+                    let same = a.as_ref().ok_or(OUTPUT)?.same(b.as_ref().ok_or(OUTPUT)?);
+                    match selection {
+                        ChangedSource | ChangedCurrent | NewOrChanged => !same,
+                        Unchanged => same,
+                        SourceOnly | CurrentOnly => false,
+                    }
+                }
+            };
+            if selected {
+                let record = if current { &b } else { &a }.as_ref().ok_or(OUTPUT)?;
                 let cells = record
                     .cells(&order)?
                     .into_iter()

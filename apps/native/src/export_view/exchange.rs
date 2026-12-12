@@ -1,7 +1,7 @@
 //! Result and structure pins retain separate, bounded, immutable snapshots.
 use super::*;
 use crate::{bounded_field::Field, style, ui};
-use dbunk_lib::backend::dataset::{self, Dataset};
+use dbunk_lib::backend::dataset::{self, Dataset, TableSubset};
 use gpui::px;
 
 const ENGINES: [&str; 6] = [
@@ -39,6 +39,7 @@ pub(super) struct Exchange {
     pub(super) artifact: Option<Arc<Artifact>>,
     engine: usize,
     pub(super) keys: Entity<Field>,
+    pub(super) subset: TableSubset,
     pub(super) tables: Entity<Field>,
     namespace: Entity<Field>,
     table: Entity<Field>,
@@ -112,9 +113,34 @@ impl Exchange {
             artifact: None,
             engine: 0,
             keys: field("Comparison key columns", String::new()),
+            subset: TableSubset::SourceOnly,
             tables: field("Table names in the current namespace", String::new()),
             namespace: field("Destination schema or keyspace", namespace),
             table: field("Destination table", table),
+        }
+    }
+
+    pub(super) fn next_subset(&mut self) {
+        use TableSubset::*;
+        self.subset = match self.subset {
+            SourceOnly => ChangedSource,
+            ChangedSource => NewOrChanged,
+            NewOrChanged => CurrentOnly,
+            CurrentOnly => ChangedCurrent,
+            ChangedCurrent => Unchanged,
+            Unchanged => SourceOnly,
+        };
+    }
+
+    pub(super) fn subset_label(&self) -> &'static str {
+        use TableSubset::*;
+        match self.subset {
+            SourceOnly => "Source only",
+            ChangedSource => "Changed · source values",
+            NewOrChanged => "New or changed · source values",
+            CurrentOnly => "Current only",
+            ChangedCurrent => "Changed · current values",
+            Unchanged => "Unchanged",
         }
     }
 
@@ -398,7 +424,7 @@ impl ExportView {
                     .as_ref()
                     .map(|p| format!("{} · {} rows", p.label, p.snapshot.rows()))
                     .unwrap_or_else(|| "None".into());
-                body=body.child(format!("Pinned whole table · {label}")).child("Whole-table actions read all rows, ignoring page and selection. Pin missing rows replaces the encrypted pin with source-only keys. It skips existing keys and writes nothing.");
+                body=body.child(format!("Pinned whole table · {label}")).child("Pin rows compares the whole table by key and replaces the encrypted pin with matching rows. Save pinned CSV uses the snapshot without another database read.");
             }
         } else {
             body = body
@@ -498,7 +524,14 @@ impl ExportView {
                     Action::CompareTables,
                     cx,
                 ))
-                .child(self.button(27, "Pin missing rows".into(), Action::MissingRows, cx))
+                .child(self.button(
+                    28,
+                    format!("Rows: {}", x.subset_label()),
+                    Action::CycleSubset,
+                    cx,
+                ))
+                .child(self.button(27, "Pin rows".into(), Action::PinSubset, cx))
+                .child(self.button(29, "Save pinned CSV".into(), Action::SavePin, cx))
                 .child(self.button(26, "Clear table pin".into(), Action::ClearTable, cx));
         }
         if x.mode == Mode::Insert && x.artifact.is_none() && !self.busy {

@@ -155,6 +155,10 @@ fn valid_characters(value: &str) -> bool {
 /// SpreadsheetML escapes are separate from XML entities. Decode once, preserving
 /// escaped underscores, and pair UTF-16 surrogate escapes before creating UTF-8.
 pub(super) fn excel_text(value: String) -> Result<String, XlsxError> {
+    decode_excel_text(value, false)
+}
+
+pub(super) fn decode_excel_text(value: String, allow_nul: bool) -> Result<String, XlsxError> {
     fn code(bytes: &[u8], at: usize) -> Option<u16> {
         let token = bytes.get(at..at + 7)?;
         if token[0] != b'_' || token[1] != b'x' || token[6] != b'_' {
@@ -185,7 +189,7 @@ pub(super) fn excel_text(value: String) -> Result<String, XlsxError> {
                 u32::from(first)
             };
             let character = char::from_u32(scalar).ok_or(XlsxError::UnsupportedCell)?;
-            if character == '\0' {
+            if character == '\0' && !allow_nul {
                 return Err(XlsxError::UnsupportedCell);
             }
             result.push(character);

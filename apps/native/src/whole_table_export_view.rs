@@ -296,7 +296,7 @@ impl WholeTableExportView {
             Action::Format => {
                 self.format = (self.format + 1) % FORMATS.len();
                 if FORMATS[self.format].0 == ExportFormat::Csv
-                    || (FORMATS[self.format].0 == ExportFormat::Parquet
+                    || (self.stream_format().is_some_and(|f| f.compressed())
                         && self.compression == ExportCompression::Gzip)
                     || (self.stream_format().is_none() && self.compression.part_rows().is_some())
                 {
@@ -313,7 +313,7 @@ impl WholeTableExportView {
             Action::Compression => {
                 self.compression = self.compression.next(
                     self.stream_format().is_some(),
-                    FORMATS[self.format].0 == ExportFormat::Parquet,
+                    self.stream_format().is_some_and(|f| f.compressed()),
                 );
             }
             Action::Clear => {
@@ -410,7 +410,12 @@ impl WholeTableExportView {
         let enabled = self.enabled(action);
         let label = match action {
             Action::Format => format!("Format: {}", FORMATS[self.format].1),
-            Action::Encoding if FORMATS[self.format].0 == ExportFormat::Xlsx => {
+            Action::Encoding
+                if matches!(
+                    FORMATS[self.format].0,
+                    ExportFormat::Xlsx | ExportFormat::StreamXlsx
+                ) =>
+            {
                 "Encoding: XLSX container".into()
             }
             Action::Encoding if self.stream_format().is_some() => "UTF-8".into(),
@@ -418,8 +423,10 @@ impl WholeTableExportView {
             Action::Capture if self.stream_format().is_some() => "Stream whole table".into(),
             Action::Compression => format!(
                 "Compression: {}",
-                self.compression
-                    .label(FORMATS[self.format].0 == ExportFormat::Parquet)
+                self.stream_format().map_or_else(
+                    || self.compression.label(false),
+                    |f| f.compression_label(self.compression)
+                )
             ),
             Action::Capture if FORMATS[self.format].0 == ExportFormat::Csv => {
                 "Open CSV export".into()

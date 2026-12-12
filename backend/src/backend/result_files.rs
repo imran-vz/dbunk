@@ -188,9 +188,9 @@ pub fn prepare_table(
     if rows.len() != source.row_count {
         return Err(Error::InvalidRowCount);
     }
-    if matches!(format, super::table_stream::Format::Parquet) && compression == Compression::Gzip {
+    if format.compressed() && compression == Compression::Gzip {
         return Err(Error::Io(io::Error::other(
-            "Parquet uses internal Snappy compression",
+            "This format uses internal compression",
         )));
     }
     let mut output = BoundedBuffer::new(cancel);

@@ -299,6 +299,8 @@ fn structured_exports_round_trip_across_batches_and_compare_by_name() {
         Some(" 雪\r\n<&'\" "),
         Some("a\0b"),
         Some("000123456789012345678901234567890"),
+        Some("=SUM(A1:A2)"),
+        Some("_x001F_ ⛄ _x005F_x000A_"),
     ];
     let row = |i: usize| {
         vec![
@@ -307,6 +309,8 @@ fn structured_exports_round_trip_across_batches_and_compare_by_name() {
         ]
     };
     for (format, name) in [
+        (Format::Json, "test.json.gz"),
+        (Format::Xlsx, "test.xlsx"),
         (Format::Xml, "test.xml.gz"),
         (Format::JsonLines, "test.jsonl.gz"),
         (Format::Parquet, "test.parquet"),
@@ -477,6 +481,8 @@ fn split_exports_preserve_exact_rows_across_parts_and_nondefault_delimiters() {
         (Format::Csv, 10000),
         (Format::Tsv, 10001),
         (Format::JsonLines, 10001),
+        (Format::Json, 10001),
+        (Format::Xlsx, 10001),
         (Format::Xml, 10001),
         (Format::Parquet, 10001),
     ] {
@@ -641,7 +647,60 @@ fn missing_keys_keep_source_values_and_skip_changed_existing_rows() {
     let source = read(false);
     let target = read(true);
     let keys = ["k".into()];
-    let diff = missing_rows(rt.handle(), &source, &target, &keys, &token).unwrap();
+    use TableSubset::*;
+    let choose =
+        |selection| select_rows(rt.handle(), &source, &target, &keys, selection, &token).unwrap();
+    for (subset, expected) in [
+        (ChangedSource, vec![("a", "1"), ("c", "3")]),
+        (ChangedCurrent, vec![("changed", "a"), ("changed", "c")]),
+        (CurrentOnly, vec![("changed", "x")]),
+    ] {
+        let selection = choose(subset);
+        let mut seen = 0;
+        selection
+            .visit(None, &token, |columns, _, row| {
+                assert_eq!(
+                    columns,
+                    if subset == ChangedSource {
+                        source.columns()
+                    } else {
+                        target.columns()
+                    }
+                );
+                let (a, b) = expected[seen];
+                assert_eq!(row, [Some(a.to_owned()), Some(b.to_owned())]);
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, expected.len());
+    }
+    assert_eq!(choose(NewOrChanged).rows(), 4);
+    assert_eq!(choose(Unchanged).rows(), 0);
+    assert_eq!(
+        select_rows(rt.handle(), &source, &source, &keys, Unchanged, &token)
+            .unwrap()
+            .rows(),
+        4
+    );
+    let diff = choose(SourceOnly);
+    let temp = tempfile::tempdir().unwrap();
+    let export = temp.path().join("selected.csv");
+    use crate::backend::table_stream;
+    let file = table_stream::export(
+        rt.handle(),
+        &export,
+        table_stream::Format::Csv,
+        false,
+        &Cancellation::default(),
+        |sink| diff.replay(sink),
+    )
+    .unwrap();
+    assert_eq!(file.rows, 2);
+    assert_eq!(
+        std::fs::read_to_string(export).unwrap(),
+        "\"k\",\"payload\"\n\"b\",\\N\n\"d\",\"\\N\"\n"
+    );
     let mut rows = vec![];
     diff.visit(None, &token, |columns, _, values| {
         assert_eq!(columns, ["k", "payload"]);
@@ -657,11 +716,26 @@ fn missing_keys_keep_source_values_and_skip_changed_existing_rows() {
         ]
     );
     assert_eq!(
-        missing_rows(rt.handle(), &source, &source, &keys, &token)
-            .unwrap()
-            .rows(),
+        select_rows(
+            rt.handle(),
+            &source,
+            &source,
+            &keys,
+            TableSubset::SourceOnly,
+            &token
+        )
+        .unwrap()
+        .rows(),
         0
     );
     token.cancel();
-    assert!(missing_rows(rt.handle(), &source, &target, &keys, &token).is_err());
+    assert!(select_rows(
+        rt.handle(),
+        &source,
+        &target,
+        &keys,
+        TableSubset::SourceOnly,
+        &token
+    )
+    .is_err());
 }
