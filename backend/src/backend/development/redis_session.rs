@@ -2,22 +2,25 @@
 //!
 //! A session owns two dedicated connections per primary under one deadline:
 //! a console lane that keeps the user's `SELECT`/`MULTI` state, and a browse
-//! lane for the keyspace tree and key inspector. Neither reconnects: a lost
-//! connection or an unanswered command latches the session as lost and every
-//! later call reports it until the host opens a new session. Pages, replies
+//! lane for the keyspace tree and key inspector. Only verified cluster
+//! redirects can change routing. A lost connection or an unanswered command
+//! latches the session as lost until the host opens another. Pages, replies
 //! and inspected values are bounded here, before they cross to the host.
 use super::*;
 use crate::redis::key_inspector::{
     self, FetchHashPayload, FetchListPayload, FetchSetPayload, FetchSortedSetPayload,
     FetchStreamPayload, FetchStringPayload, HashMode, KeyPayload, SetMode, ZsetMode,
 };
-use crate::redis::topology::{self, cluster::{self, routing}};
+use crate::redis::topology::{
+    self,
+    cluster::{self, routing},
+};
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
-use cluster_session::Console;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
+use cluster_session::{Console, Attempt};
 use redis::aio::MultiplexedConnection;
 use std::time::Duration;
 
@@ -192,12 +195,23 @@ pub struct RedisSession {
     connection_id: String,
     policy: RedisPolicy,
     default_db: u8,
+    // Only explicit cluster connections need credentials after opening, to
+    // re-verify a promoted primary through the original configured seeds.
+    cluster_seed: Option<RedisStoredConnection>,
+    active: tokio::sync::RwLock<Connections>,
+    _route: Option<crate::backend::bastions::ProbeRoute>,
+}
+
+struct Connections {
+    connection_id: String,
+    policy: RedisPolicy,
+    default_db: u8,
+    epoch: uuid::Uuid,
+    stale: std::sync::atomic::AtomicBool,
     routes: Option<cluster::Routes>,
     console: tokio::sync::Mutex<Console>,
     browse: Vec<tokio::sync::Mutex<Lane>>,
     lost: std::sync::Mutex<Option<String>>,
-    /// Keeps an SSH forward alive for the session; dropped with it.
-    _route: Option<crate::backend::bastions::ProbeRoute>,
 }
 
 impl Backend {
@@ -279,23 +293,17 @@ impl RedisSession {
         } else {
             (None, vec![topology::open::<2>(&connection).await?])
         };
-        let mut console = Vec::with_capacity(sockets.len());
-        let mut browse = Vec::with_capacity(sockets.len());
-        for [commands, reads] in sockets {
-            console.push(Lane::new(commands, connection.db_number));
-            browse.push(tokio::sync::Mutex::new(Lane::new(reads, connection.db_number)));
-        }
+        let policy = RedisPolicy {
+            read_only: policy.read_only,
+            confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
+        };
+        let active = Connections::new(&connection, policy, routes, sockets);
         Ok(Self {
             connection_id: connection.id.clone(),
-            policy: RedisPolicy {
-                read_only: policy.read_only,
-                confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
-            },
+            policy,
             default_db: connection.db_number,
-            routes,
-            console: tokio::sync::Mutex::new(Console::new(console)),
-            browse,
-            lost: std::sync::Mutex::new(None),
+            cluster_seed: connection.options.redis_cluster.then_some(connection),
+            active: tokio::sync::RwLock::new(active),
             _route: route,
         })
     }
@@ -310,6 +318,29 @@ impl RedisSession {
 
     pub fn default_db(&self) -> u8 {
         self.default_db
+    }
+
+}
+
+impl Connections {
+    fn new(connection: &RedisStoredConnection, policy: RedisPolicy, routes: Option<cluster::Routes>, sockets: Vec<[topology::Socket; 2]>) -> Self {
+        let mut console = Vec::with_capacity(sockets.len());
+        let mut browse = Vec::with_capacity(sockets.len());
+        for [commands, reads] in sockets {
+            console.push(Lane::new(commands, connection.db_number));
+            browse.push(tokio::sync::Mutex::new(Lane::new(reads, connection.db_number)));
+        }
+        Self {
+            connection_id: connection.id.clone(),
+            policy,
+            default_db: connection.db_number,
+            epoch: uuid::Uuid::new_v4(),
+            stale: std::sync::atomic::AtomicBool::new(false),
+            routes,
+            console: tokio::sync::Mutex::new(Console::new(console)),
+            browse,
+            lost: std::sync::Mutex::new(None),
+        }
     }
 
     fn check(&self) -> Result<(), RedisSessionError> {
@@ -328,12 +359,14 @@ impl RedisSession {
     /// session; server error replies are returned as `Failed`.
     async fn query<T: redis::FromRedisValue>(
         &self,
-        connection: &mut MultiplexedConnection,
+        connection: &mut (impl redis::aio::ConnectionLike + Send),
         command: &redis::Cmd,
     ) -> Result<T, RedisSessionError> {
         match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, command.query_async(connection)).await {
             Err(_) => Err(self.lose(timeout_message())),
-            Ok(Err(error)) if self.topology_changed(&error) => Err(self.lose(cluster::CHANGED.into())),
+            Ok(Err(error)) if self.topology_changed(&error) => {
+                Err(self.lose(cluster::CHANGED.into()))
+            }
             Ok(Err(error)) if is_transport(&error) => {
                 Err(self.lose(redis_connection::redis_err(error)))
             }
@@ -352,7 +385,9 @@ impl RedisSession {
     ) -> Result<T, RedisSessionError> {
         match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, pipe.query_async(connection)).await {
             Err(_) => Err(self.lose(timeout_message())),
-            Ok(Err(error)) if self.topology_changed(&error) => Err(self.lose(cluster::CHANGED.into())),
+            Ok(Err(error)) if self.topology_changed(&error) => {
+                Err(self.lose(cluster::CHANGED.into()))
+            }
             Ok(Err(error)) if is_transport(&error) => {
                 Err(self.lose(redis_connection::redis_err(error)))
             }
@@ -365,7 +400,9 @@ impl RedisSession {
 
     async fn switch_db(&self, lane: &mut Lane, db: u8) -> Result<(), RedisSessionError> {
         if self.routes.is_some() && db != 0 {
-            return Err(RedisSessionError::Failed("Redis Cluster only supports database 0".into()));
+            return Err(RedisSessionError::Failed(
+                "Redis Cluster only supports database 0".into(),
+            ));
         }
         if lane.db != db {
             self.query::<()>(&mut lane.connection, redis::cmd("SELECT").arg(db))
@@ -385,6 +422,7 @@ impl RedisSession {
         check: &Preflight,
         db: u8,
         node: usize,
+        attempt: &mut Attempt,
     ) -> Result<Option<String>, RedisSessionError> {
         let mut lane = self.browse[node].lock().await;
         let mut pipe = redis::pipe();
@@ -392,10 +430,24 @@ impl RedisSession {
             pipe.cmd(check.probe);
         } else {
             for key in &check.keys {
+                if attempt.asking.is_some() {
+                    pipe.cmd("ASKING").ignore();
+                }
                 pipe.cmd(check.probe).arg(key.as_slice());
             }
         }
         let measured = match self.switch_db(&mut lane, db).await {
+            Ok(()) if attempt.slot.is_some() => {
+                match tokio::time::timeout(REDIS_COMMAND_TIMEOUT,pipe.query_async::<Vec<i64>>(&mut lane.connection)).await {
+                    Err(_) => return Err(self.lose(timeout_message())),
+                    Ok(Err(error)) if attempt.capture(&error) => return Err(attempt.interrupted()),
+                    Ok(Err(error)) if self.topology_changed(&error) || is_transport(&error) =>
+                        return Err(self.lose(redis_connection::redis_err(error))),
+                    Ok(Err(_)) if attempt.asking.is_some() => return Err(attempt.interrupted()),
+                    Ok(Err(_)) => return Ok(None),
+                    Ok(Ok(sizes)) => Ok(sizes),
+                }
+            }
             Ok(()) => self.pipeline::<Vec<i64>>(&mut lane.connection, &pipe).await,
             Err(error) => Err(error),
         };
@@ -508,8 +560,11 @@ impl RedisSession {
             }
         }
         if let Some(routes) = &self.routes {
-            if names.iter().any(|key| routes.owner(routing::slot(key)) != node) {
-                return Err(self.lose(cluster::CHANGED.into()));
+            if names
+                .iter()
+                .any(|key| routes.owner(routing::slot(key)) != node)
+            {
+                return Err(self.invalidate_scan());
             }
         }
         let kinds: Vec<String> = if names.is_empty() {
@@ -519,7 +574,13 @@ impl RedisSession {
             for name in &names {
                 pipe.cmd("TYPE").arg(name);
             }
-            self.pipeline(&mut lane.connection, &pipe).await?
+            match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, pipe.query_async(&mut lane.connection)).await {
+                Err(_) => return Err(self.lose(timeout_message())),
+                Ok(Err(error)) if self.topology_changed(&error) => return Err(self.invalidate_scan()),
+                Ok(Err(error)) if is_transport(&error) => return Err(self.lose(redis_connection::redis_err(error))),
+                Ok(Err(error)) => return Err(RedisSessionError::Failed(redis_connection::redis_err(error))),
+                Ok(Ok(kinds)) => kinds,
+            }
         };
         if kinds.len() != names.len() {
             return Err(RedisSessionError::Failed(
@@ -544,30 +605,37 @@ impl RedisSession {
     /// that are not UTF-8 can be named. Refusals come before confirmations.
     pub async fn run(
         &self,
-        tokens: Vec<Vec<u8>>,
+        tokens: &[Vec<u8>],
         confirmed: bool,
+        attempt: &mut Attempt,
     ) -> Result<RedisConsoleOutcome, RedisSessionError> {
         self.check()?;
         let mut console = self.console.lock().await;
         self.check()?;
-        console.run(self, tokens, confirmed).await
+        console.run(self, tokens, confirmed, attempt).await
     }
 
     /// Metadata and the first elements of one key on the browse lane.
     pub async fn inspect(
         &self,
         db: u8,
-        key: String,
+        key: &str,
+        attempt: &mut Attempt,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         self.check()?;
-        let node = self.routes.as_ref().map_or(0, |routes| routes.owner(routing::slot(key.as_bytes())));
+        let node = self.routes.as_ref().map_or(0, |routes| {
+            let slot = routing::slot(key.as_bytes());
+            attempt.slot = Some(slot);
+            attempt.asking.unwrap_or_else(|| routes.owner(slot))
+        });
         let mut lane = self.browse[node].lock().await;
         self.switch_db(&mut lane, db).await?;
         let result = tokio::time::timeout(
             REDIS_COMMAND_TIMEOUT,
-            inspect_on(&mut lane.connection, &self.connection_id, key),
+            inspect_on(&mut attempt.wire(&mut lane.connection), &self.connection_id, key.into()),
         )
         .await;
+        if attempt.redirect.is_some() { return Err(attempt.interrupted()); }
         match result {
             Err(_) => Err(self.lose(timeout_message())),
             Ok(Ok(inspection)) => Ok(inspection),
@@ -908,7 +976,7 @@ pub(crate) fn quote_arg(bytes: &[u8]) -> String {
 }
 
 async fn inspect_on(
-    connection: &mut MultiplexedConnection,
+    connection: &mut (impl redis::aio::ConnectionLike + Send),
     connection_id: &str,
     key: String,
 ) -> Result<RedisKeyInspection, String> {

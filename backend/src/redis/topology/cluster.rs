@@ -1,13 +1,14 @@
 //! Explicit cluster connections trust only a validated CLUSTER SLOTS snapshot
-//! obtained from a user-supplied seed. Each session is fixed to those primary
-//! sockets. Redirects invalidate it instead of forwarding credentials or
-//! replaying a command, especially one with an uncertain write outcome.
+//! obtained from a user-supplied seed or an authenticated primary. A redirect
+//! never authorizes a new endpoint or a replay after a transport failure.
 use super::{connect, Endpoint, Socket};
 use crate::RedisStoredConnection;
 use redis::Value;
 use std::net::IpAddr;
 use std::time::Duration;
 
+mod redirect;
+pub(crate) use redirect::Redirect;
 pub(crate) mod routing;
 
 const SLOTS: usize = 16384;
@@ -15,7 +16,7 @@ const MAX_SEEDS: usize = 16;
 const MAX_PRIMARIES: usize = 32;
 const MAX_CONNECTING: usize = 4;
 const INVALID: &str = "Invalid Redis Cluster slot map";
-pub(crate) const CHANGED: &str = "Redis Cluster topology changed. Reconnect to discover the current primaries. No command was retried";
+pub(crate) const CHANGED: &str = "Redis Cluster topology could not be verified. Reconnect to discover the current primaries";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Primary {
@@ -55,7 +56,7 @@ fn primary(value: &Value, fallback: &str) -> Result<Primary, String> {
             "" => fallback,
             "?" => return Err("Redis Cluster primary has no advertised address".into()),
             name => name,
-        }
+        },
     };
     let id = text(id)?;
     if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -69,7 +70,10 @@ fn primary(value: &Value, fallback: &str) -> Result<Primary, String> {
     }
     let endpoint = Endpoint::new(host, number(port)?)
         .map_err(|_| "Invalid Redis Cluster primary address or port")?;
-    Ok(Primary { endpoint, id: id.to_ascii_lowercase() })
+    Ok(Primary {
+        endpoint,
+        id: id.to_ascii_lowercase(),
+    })
 }
 
 impl Routes {
@@ -83,7 +87,11 @@ impl Routes {
             let [first, last, node, ..] = range.as_sequence().ok_or(INVALID)? else {
                 return Err(INVALID.into());
             };
-            ordered.push((usize::from(number(first)?), usize::from(number(last)?), node));
+            ordered.push((
+                usize::from(number(first)?),
+                usize::from(number(last)?),
+                node,
+            ));
         }
         ordered.sort_unstable_by_key(|(first, _, _)| *first);
         let mut primaries: Vec<Primary> = Vec::new();
@@ -93,14 +101,19 @@ impl Routes {
                 return Err("Redis Cluster reported overlapping, missing or invalid slots".into());
             }
             let node = primary(node, fallback)?;
-            let index = if let Some(i) = primaries.iter().position(|p| p.id == node.id || p.endpoint == node.endpoint) {
+            let index = if let Some(i) = primaries
+                .iter()
+                .position(|p| p.id == node.id || p.endpoint == node.endpoint)
+            {
                 if primaries[i] != node {
                     return Err("Redis Cluster reported conflicting primary identities".into());
                 }
                 i
             } else {
                 if primaries.len() == MAX_PRIMARIES {
-                    return Err(format!("Redis Cluster supports up to {MAX_PRIMARIES} primaries per session"));
+                    return Err(format!(
+                        "Redis Cluster supports up to {MAX_PRIMARIES} primaries per session"
+                    ));
                 }
                 primaries.push(node);
                 primaries.len() - 1
@@ -110,7 +123,10 @@ impl Routes {
         if owners.len() != SLOTS {
             return Err("Redis Cluster slot coverage is incomplete".into());
         }
-        Ok(Self { primaries, owners: owners.into_boxed_slice() })
+        Ok(Self {
+            primaries,
+            owners: owners.into_boxed_slice(),
+        })
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -127,13 +143,21 @@ impl Routes {
         let Ok(snapshot) = Self::parse(reply, &self.primaries[0].endpoint.host) else {
             return false;
         };
-        self.owners == snapshot.owners
-            && self.primaries.iter().map(|p| &p.id).eq(snapshot.primaries.iter().map(|p| &p.id))
+        self.same_ownership(&snapshot)
+    }
+
+    pub(crate) fn same_ownership(&self, snapshot: &Self) -> bool {
+        self.count() == snapshot.count() && self.owners.iter().zip(snapshot.owners.iter()).all(|(&a, &b)| {
+            self.primaries[usize::from(a)].id == snapshot.primaries[usize::from(b)].id
+        })
     }
 }
 
 pub(super) fn seeds(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
-    if stored.options.redis_sentinel.is_some() || stored.options.redis_sentinel_user.is_some() || !stored.sentinel_password.is_empty() {
+    if stored.options.redis_sentinel.is_some()
+        || stored.options.redis_sentinel_user.is_some()
+        || !stored.sentinel_password.is_empty()
+    {
         return Err("Choose either Redis Cluster or Sentinel".into());
     }
     if stored.ssh_tunnel.enabled || stored.options.tunnel_server_name.is_some() {
@@ -167,10 +191,14 @@ async fn discover(stored: &RedisStoredConnection) -> Result<Routes, String> {
         let record = direct(stored, &seed);
         let result = tokio::time::timeout(Duration::from_secs(2), async {
             let [(mut conn, _driver)] = connect::<1>(&record, false).await?;
-            let slots = redis::cmd("CLUSTER").arg("SLOTS").query_async::<Value>(&mut conn)
-                .await.map_err(|_| "Redis Cluster discovery requires CLUSTER SLOTS access")?;
+            let slots = redis::cmd("CLUSTER")
+                .arg("SLOTS")
+                .query_async::<Value>(&mut conn)
+                .await
+                .map_err(|_| "Redis Cluster discovery requires CLUSTER SLOTS access")?;
             Routes::parse(&slots, &record.host)
-        }).await;
+        })
+        .await;
         match result {
             Ok(Ok(routes)) => return Ok(routes),
             Ok(Err(reason)) => error = reason,
@@ -187,9 +215,11 @@ async fn verified_sockets<const N: usize>(
     let mut sockets = connect::<N>(&stored, false).await?;
     for (conn, _) in &mut sockets {
         let (identity, role): (String, Value) = redis::pipe()
-            .cmd("CLUSTER").arg("MYID")
+            .cmd("CLUSTER")
+            .arg("MYID")
             .cmd("ROLE")
-            .query_async(conn).await
+            .query_async(conn)
+            .await
             .map_err(|_| "Redis Cluster verification requires CLUSTER MYID and ROLE access")?;
         if !identity.eq_ignore_ascii_case(&id) || !super::is_primary(&role) {
             return Err(CHANGED.into());
@@ -206,7 +236,10 @@ pub(crate) async fn open<const N: usize>(
     for nodes in routes.primaries.chunks(MAX_CONNECTING) {
         let mut tasks = Vec::with_capacity(nodes.len());
         for node in nodes {
-            tasks.push(verified_sockets::<N>(direct(stored, &node.endpoint), node.id.clone()));
+            tasks.push(verified_sockets::<N>(
+                direct(stored, &node.endpoint),
+                node.id.clone(),
+            ));
         }
         connections.extend(futures_util::future::try_join_all(tasks).await?);
     }
@@ -219,10 +252,15 @@ mod tests {
     use routing::{slot, target, Target, CROSS_SLOT};
 
     fn range(start: i64, end: i64, name: &str, id: &str) -> Value {
-        Value::Array(vec![Value::Int(start), Value::Int(end), Value::Array(vec![
-            Value::BulkString(name.as_bytes().to_vec()), Value::Int(6379),
-            Value::BulkString(id.repeat(40).into_bytes()),
-        ])])
+        Value::Array(vec![
+            Value::Int(start),
+            Value::Int(end),
+            Value::Array(vec![
+                Value::BulkString(name.as_bytes().to_vec()),
+                Value::Int(6379),
+                Value::BulkString(id.repeat(40).into_bytes()),
+            ]),
+        ])
     }
 
     #[test]
@@ -253,12 +291,21 @@ mod tests {
         assert_eq!(slot(b"abc{foo}\xff"), slot(b"foo"));
         assert_ne!(slot(b"{}{foo}"), slot(b"foo"));
         let route = |line: &str| {
-            let args: Vec<_> = line.split_whitespace().map(|s| s.as_bytes().to_vec()).collect();
+            let args: Vec<_> = line
+                .split_whitespace()
+                .map(|s| s.as_bytes().to_vec())
+                .collect();
             target(line.split_whitespace().next().unwrap(), &args)
         };
         assert_eq!(route("MSET a{foo} bar b{foo} val"), Ok(Target::Slot(12182)));
         assert_eq!(route("EVAL script 1 foo bar"), Ok(Target::Slot(12182)));
-        for command in ["DEL foo bar", "WATCH foo bar", "MSET foo v bar v", "ZUNIONSTORE foo 1 bar", "EVAL script 2 foo bar"] {
+        for command in [
+            "DEL foo bar",
+            "WATCH foo bar",
+            "MSET foo v bar v",
+            "ZUNIONSTORE foo 1 bar",
+            "EVAL script 2 foo bar",
+        ] {
             assert_eq!(route(command), Err(CROSS_SLOT), "{command}");
         }
         assert!(route("FLUSHALL").is_err());
