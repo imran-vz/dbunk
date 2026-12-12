@@ -29,7 +29,7 @@ kept until the native equivalents are documented.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
   ClickHouse supports HTTP and native TCP, both with optional verified TLS.
   Redis, SQL Server and Cassandra have explicit TLS and verification switches.
-  SQLite supports private in-memory sessions and local files with optional SQLCipher encryption. Certificate fields
+  SQLite supports private in-memory sessions and local files with optional SQLCipher encryption. Each attached file can inherit the main key, use a separate key or remain plaintext. Certificate fields
   contain file paths. See [native coverage](docs/adapter-coverage.html).
 - **Managed Server** — a local database server that dbunk itself
   provisioned and whose lifecycle dbunk owns (create, start, stop,
@@ -119,8 +119,8 @@ kept until the native equivalents are documented.
   The pin does not retain a connection handle. Treat the values as sensitive.
 - **Pinned structure** holds bounded snapshots of up to 64 tables' catalog
   metadata. The comparison reports unavailable categories. A migration
-  preview can suggest adding nullable columns in the same dialect. It
-  cannot execute DDL.
+  preview can suggest adding nullable columns in the same dialect and
+  widening selected PostgreSQL or SQL Server types. It cannot execute DDL.
 - **Whole-table export** reads the relation again. It ignores the grid's
   selection, ordering and page. File comparison sorts two completed exports
   by key on disk. Script conversion uses grid column metadata and takes

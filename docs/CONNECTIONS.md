@@ -48,7 +48,7 @@ For direct TCP, the dedicated driver can try another host after a DNS or TCP fai
 
 Choose **Allow** only when a deployment requires a plaintext-first connection. Login details may travel without encryption. The dedicated driver retries with mandatory TLS on the same TCP peer only if the first reply is an access rejection (SQLSTATE `28000`). It never retries after a password challenge, an ambiguous disconnect or a query. The TLS retry does not verify server identity. Prefer **Verify full** for authenticated TLS.
 
-This is a narrower fallback than [libpq Allow](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-SSLMODE). SQLx pool operations reject Allow. Backup and restore pin the transport discovered before starting the tool. Do not combine Allow with certificate files, a TLS name override or required channel binding.
+This is a narrower fallback than [libpq Allow](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-SSLMODE). SQLx pool operations reject Allow. Backup and restore pin the transport discovered before starting the tool. Allow can present a client certificate and key only on its encrypted fallback. It can still connect in plaintext and does not verify the server. Use Verify Full to require mutual authentication. Allow rejects root certificates, a TLS name override and required channel binding.
 
 Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH.
 
@@ -75,16 +75,18 @@ Match the original [SQLCipher settings](https://www.zetetic.net/sqlcipher/sqlcip
 **Attachments** accepts a JSON array of up to ten existing files. Each schema needs a unique name other than `main` or `temp`.
 
 ```json
-[{"schema":"archive","path":"/absolute/path/archive.sqlite"}]
+[{"schema":"archive","path":"/absolute/path/archive.sqlite","key":"passphrase"}]
 ```
 
-An encrypted session uses the main key settings for each attachment. Read-only sessions open attachments read-only. TLS does not apply to these local files.
+Omit `key` or use `main` to inherit the main file's key. Choose `plain` for an unencrypted file or `passphrase` or `raw` for a separate key. Enter all separate keys in **Attachment keys** as a JSON object such as `{"archive":"your passphrase"}`. Keep passwords out of **Attachments**. A blank key field reuses saved values only for the same schema, path and key type. The app removes the saved key when you remove the attachment. Custom compatibility and KDF overrides apply to the main database only.
+
+Read-only sessions open attachments read-only. TLS does not apply to these local files.
 
 ## ClickHouse
 
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
-Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. TCP accepts INSERT SELECT and typed VALUES, including decimals, nested arrays, tuples and maps. Use HTTP for other expressions or input formats. To read JSON over TCP on servers that support it, set `output_format_native_write_json_as_string=1`. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
+Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. To read JSON over TCP on servers that support it, set `output_format_native_write_json_as_string=1`. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
 
@@ -95,6 +97,8 @@ For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel por
 For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts separated by commas. Every advertised primary must be reachable. Key scans span primaries. A topology change can invalidate a scan and require a restart. Server commands run on one node. Transactions and multi-key writes must stay in one hash slot. Use a shared hash tag such as `{order:42}` for related keys. Cross-slot `MGET` and `EXISTS` require confirmation and can see different points in time. The limit is 64 slots. `MGET` also needs `STRLEN` permission. The client can follow one verified redirect for supported commands. It never retries a write after an ambiguous network failure.
 
 The key inspector shows up to 200 recent time-series samples, newest first. For Bloom and Cuckoo filters, count-min sketches, Top-K and t-digest, it shows read-only statistics when the account can run the corresponding INFO command.
+
+For a time series, choose an existing timestamp and review its new value. The edit requires Redis 7 or later with scripting, time-series and expiry permissions. The server checks that the value still matches and preserves the expiry. The editor leaves compaction series and affected filtered samples read-only. Use the console to add or delete points.
 
 Open a RedisJSON key to inspect up to 256 KiB. Review a replacement of up to 64 KiB before applying. If the key changed, reload and review the new document. Expiring documents require Redis 7 or later. The editor checks the original document and preserves its absolute expiry. The server must permit the JSON, expiry and transaction commands it uses.
 
@@ -132,7 +136,7 @@ Use **Contact points only** to restrict routing, or map private addresses to rea
 
 For [Astra](https://docs.datastax.com/en/astra-db-serverless/databases/secure-connect-bundle.html), choose **Use secure connect bundle**. Select the original ZIP (up to 1 MiB). Use `token` as the username for an application token. The bundle provides the client identity and trust root. Discovery supplies the datacenter, proxy and node IDs. The app checks the file digest before using a saved token, so replacing the bundle requires saving again with fresh credentials. Use direct access without SSH, peer mappings or separate certificate files. Reconnect to refresh the proxy addresses.
 
-For supported list and set columns, enter a JSON array. For maps, enter a JSON object. The editor also accepts the displayed CQL form. It checks the original collection before replacing the whole value. This can reset individual element TTLs. Empty or nested collections, duplicate map keys and collection primary keys require a separate CQL statement.
+For lists, sets, vectors and tuples, enter a JSON array. For maps and user-defined types, enter a JSON object. Include every field of a user-defined type. Nested frozen collections are supported. Quote high-precision numbers to preserve every digit. The editor also accepts the displayed CQL form. It checks the original collection before replacing the whole value. This can reset individual element TTLs. Unsupported empty collections, duplicate map keys and collection primary keys require a separate CQL statement.
 
 ## Server tools
 
@@ -144,13 +148,13 @@ On MySQL, SQLite, SQL Server and ClickHouse data pages, click a column heading t
 
 PostgreSQL has its own staged table editor. In a writable MySQL, SQLite, SQL Server, Cassandra or eligible ClickHouse table, double-click a cell or check rows and choose **Update** or **Delete**. For a multi-row update, enter a header and one row of replacements. Use **Review SQL** to check the statements and affected rows before applying them.
 
-**Add rows** accepts pasted or local UTF-8 CSV and TSV, including gzip files. To stage part of a file, enter a range such as `1001-1500` in **File rows** before choosing **Open file**. Records start at 1 after the header. A quoted value with a line break stays in one record. Leave the field blank to request every row. Each selection scans the file for parsing errors and checks its width. Only the selected values go to the editor. Review each batch separately. Earlier batches remain committed if a later one fails.
+**Add rows** accepts pasted or local UTF-8 CSV and TSV, including gzip files. To stage part of a file, enter a range such as `1001-1500` in **File rows** before choosing **Open file**. Records start at 1 after the header. A quoted value with a line break stays in one record. Leave the field blank to request every row. Each selection scans the file for parsing errors and checks its width. Only the selected values go to the editor. Review the complete selection before the first write. Use another range for larger files. Each confirmed selection is independent.
 
-Include column names and omit generated columns. An unquoted `\N` means NULL. Quote it for literal text. A review accepts up to 1,000 rows, 100,000 cells and 1 MiB of input. Individual values, generated statements and specific engines can have tighter limits.
+Include column names and omit generated columns. An unquoted `\N` means NULL. Quote it for literal text. A review accepts up to 10,000 inserts or 1,000 edits, 100,000 cells and 1 MiB of input. The generated insert review can reach 8 MiB. MySQL and ClickHouse split inserts into statements of up to 500 rows. Individual values, generated statements and specific engines can have tighter limits.
 
 - SQLite and MySQL use a guarded transaction. Finish any open transaction first. MySQL requires InnoDB.
 - SQL Server and Cassandra apply one statement per row. Earlier confirmed writes stay committed if a later one fails. Reload after a conflict. Cassandra uses conditional writes and refuses updates that could recreate a missing row.
-- ClickHouse editing requires an eligible local MergeTree table with a stable UUID. Review and apply check for a single match. A concurrent writer can still change the match before a mutation runs. ClickHouse cannot roll these changes back.
+- ClickHouse editing requires an eligible local MergeTree table with a stable UUID. Review and apply check for a single match. A concurrent writer can still change the match before a mutation runs. ClickHouse cannot roll these changes back. Confirmed insert batches stay committed if the next one fails.
 
 In SQL Server or Cassandra **Structure**, choose a column or index operation to open an editable statement in a query tab. SQL Server can also rename a table. Cassandra only permits renaming primary key columns. Review the draft and run it explicitly.
 
@@ -180,6 +184,6 @@ In **Export**, choose **Structure**. Leave **Table names** blank to pin the curr
 
 Open the destination table and choose **Compare structure**. A single pin compares with the current table, even when the names differ. With several pinned tables, a blank destination list reads the same names from the current namespace. You can also supply a different list. A failed catalog read stops the comparison. Tables in only one list need manual review.
 
-**Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. The preview never runs SQL. Each table can hold 4 MiB of metadata, with up to 16 MiB on each side. The report and script together can use 8 MiB. Cross-engine comparisons focus on columns and available primary keys. Catalog reads may reflect different points in time.
+**Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. The preview also suggests widening eligible PostgreSQL `varchar` and SQL Server `varbinary` columns. For PostgreSQL `numeric` and SQL Server `decimal` or `numeric`, it can increase precision while keeping the scale fixed. Widening requires matching column positions and excludes keys, computed values and defaults. Review dependencies and locking before running any change. The preview never runs SQL. Each table can hold 4 MiB of metadata, with up to 16 MiB on each side. The report and script together can use 8 MiB. Cross-engine comparisons focus on columns and available primary keys. Catalog reads may reflect different points in time.
 
 [Coverage and limitations](adapter-coverage.html) · [Local driver checks](LOCAL_CHECKS.md#disposable-adapter-checks)
