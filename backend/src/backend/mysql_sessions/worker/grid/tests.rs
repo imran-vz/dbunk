@@ -84,6 +84,28 @@ fn mysql_guards_exact_original_values_and_uses_mode_independent_literals() {
 }
 
 #[test]
+fn legacy_write_preflight_checks_new_values_and_only_their_column_encoding() {
+    let mut target = shape();
+    let mut edit = change();
+    let many = (0x400..0x550)
+        .filter_map(char::from_u32)
+        .collect::<String>();
+    edit.action = Action::Update {
+        values: vec![(1, Some(many))],
+    };
+    // An expression in an unrelated UTF-8 column is not narrowed.
+    assert!(super::repertoires(&target, &edit).unwrap().is_empty());
+    target.columns.get_mut("s`tr").unwrap().charset = "latin1".into();
+    assert!(super::repertoires(&target, &edit).is_err());
+    edit.action = Action::Update {
+        values: vec![(1, Some("café".into()))],
+    };
+    assert!(super::repertoires(&target, &edit)
+        .unwrap()
+        .contains_key("latin1"));
+}
+
+#[test]
 fn deletes_require_complete_rows_and_exact_keys_and_membership() {
     let mut edit = change();
     edit.action = Action::Delete;

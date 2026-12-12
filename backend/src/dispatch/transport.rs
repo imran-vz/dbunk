@@ -47,12 +47,44 @@ pub(crate) fn verified_config(
         .ok_or_else(|| "TLS verification is unavailable".into())
 }
 
-/// SQLx carries query text, result strings and parameters as UTF-8 and
-/// names MySQL's three-byte UTF-8 encoding "utf8". A collation on its own
-/// selects its charset, rather than inheriting an incompatible default.
-pub(crate) fn mysql_encoding(
-    options: &AdapterOptions,
-) -> Result<(Option<String>, Option<String>), String> {
+/// SQLx sends Rust strings as UTF-8. Legacy character sets may select the
+/// editor's expression collation, never the encoding of the network stream.
+pub(crate) enum MySqlEncoding {
+    Utf8(Option<String>, Option<String>),
+    Legacy {
+        charset: String,
+        collation: Option<String>,
+    },
+}
+
+/// Only ASCII-compatible single-byte encodings. The grid and editor verify
+/// non-ASCII text against the actual server conversion tables before use.
+pub(crate) fn mysql_legacy_charset(name: &str) -> bool {
+    matches!(
+        name,
+        "ascii"
+            | "latin1"
+            | "latin2"
+            | "latin5"
+            | "latin7"
+            | "cp1250"
+            | "cp1251"
+            | "cp1256"
+            | "cp1257"
+            | "cp850"
+            | "cp852"
+            | "cp866"
+            | "koi8r"
+            | "koi8u"
+            | "greek"
+            | "hebrew"
+            | "tis620"
+            | "macce"
+            | "macroman"
+    )
+}
+
+pub(crate) fn mysql_encoding(options: &AdapterOptions) -> Result<MySqlEncoding, String> {
     let collation = options.mysql_collation.as_deref().map(|name| {
         let name = name.to_ascii_lowercase();
         match name.strip_prefix("utf8mb3_") {
@@ -79,12 +111,19 @@ pub(crate) fn mysql_encoding(
             return Err("MySQL collation must match the selected character set".into());
         }
     }
-    if !matches!(charset.as_deref(), None | Some("utf8" | "utf8mb4")) {
-        return Err(
-            "MySQL connections require utf8mb4, utf8mb3 or utf8 for text compatibility".into(),
-        );
+    match charset {
+        Some(name) if mysql_legacy_charset(&name) => Ok(MySqlEncoding::Legacy {
+            charset: name,
+            collation,
+        }),
+        None => Ok(MySqlEncoding::Utf8(None, collation)),
+        Some(name) if matches!(name.as_str(), "utf8" | "utf8mb4") => {
+            Ok(MySqlEncoding::Utf8(Some(name), collation))
+        }
+        _ => {
+            Err("Use utf8mb4, utf8mb3, utf8 or a supported single-byte MySQL character set".into())
+        }
     }
-    Ok((charset, collation))
 }
 
 /// Server selection is independent of the client's read-only safety policy.

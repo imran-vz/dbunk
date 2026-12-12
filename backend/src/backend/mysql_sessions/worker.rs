@@ -1,5 +1,6 @@
 //! The session worker: owns the connection and its SSH route, runs one
 //! request at a time and closes for good on failure or retirement.
+mod encoding;
 mod export;
 mod grid;
 
@@ -28,6 +29,7 @@ use crate::{quote_backtick, StoredConnection};
 
 pub(super) struct Session {
     connection: MySqlConnection,
+    legacy: Option<encoding::Legacy>,
     thread: u64,
     server: MySqlServerInfo,
 }
@@ -45,7 +47,7 @@ pub(super) async fn configure(
     connection: &mut MySqlConnection,
     settings: &crate::AdapterOptions,
     read_only: bool,
-) -> Result<(), String> {
+) -> Result<Option<encoding::Legacy>, String> {
     for sql in crate::backend::session_settings::mysql(settings)? {
         connection
             .execute(sql.as_str())
@@ -80,7 +82,7 @@ pub(super) async fn configure(
             .await
             .map_err(|e| message(&e))?;
     }
-    Ok(())
+    encoding::Legacy::configure(connection, settings).await
 }
 
 /// Apply session policy only on the same authenticated connection that
@@ -90,7 +92,7 @@ pub(super) async fn start_session(
     settings: &crate::AdapterOptions,
     read_only: bool,
 ) -> Result<Session, MySqlSessionError> {
-    configure(&mut connection, settings, read_only)
+    let legacy = configure(&mut connection, settings, read_only)
         .await
         .map_err(MySqlSessionError::Unavailable)?;
     let setup = async {
@@ -115,6 +117,7 @@ pub(super) async fn start_session(
     };
     Ok(Session {
         connection,
+        legacy,
         thread,
         server,
     })
@@ -161,6 +164,7 @@ pub(super) fn spawn(
         epoch,
         pages: Default::default(),
         connection: opened.session.connection,
+        legacy: opened.session.legacy,
         connection_id: opened.connection_id,
         resolved: opened.resolved,
         state,
@@ -186,6 +190,7 @@ struct Worker {
     epoch: watch::Sender<uuid::Uuid>,
     pages: grid::Pages,
     connection: MySqlConnection,
+    legacy: Option<encoding::Legacy>,
     connection_id: String,
     /// Secret and route applied; used for policy and the shared introspection.
     resolved: StoredConnection,
@@ -681,6 +686,26 @@ impl Worker {
                 .map_err(Failure::from_sqlx)?;
             self.current_database = Some(database);
         }
+        if let Some(legacy) = &self.legacy {
+            legacy.enter(&mut self.connection, &sql).await?;
+        }
+        let result = self.run_editor_sql(&sql, intent, audit, single_read).await;
+        if self.legacy.is_some() && !matches!(result, Err(Failure::Fatal(_))) {
+            encoding::Legacy::restore(&mut self.connection).await?;
+        }
+        result
+    }
+
+    async fn run_editor_sql(
+        &mut self,
+        sql: &str,
+        intent: WriteIntent,
+        audit: AuditDisposition,
+        single_read: bool,
+    ) -> Result<MySqlResult, Failure> {
+        if self.tracker.lock().await.cancelled {
+            return Err(Failure::Request(MySqlSessionError::Cancelled));
+        }
         // Audited as soon as execution starts: a script that fails part way
         // may already have changed data.
         if audit == AuditDisposition::RequiredAfterSuccess {
@@ -694,7 +719,7 @@ impl Worker {
         }
         let started = Instant::now();
         let mut collector = Collector::default();
-        if let Err(error) = stream_into(&mut self.connection, &sql, &mut collector).await {
+        if let Err(error) = stream_into(&mut self.connection, sql, &mut collector).await {
             let failure = Failure::from_sqlx(error);
             if matches!(failure, Failure::Request(_)) {
                 // The script may have switched databases before failing.
@@ -705,7 +730,7 @@ impl Worker {
         let runtime = elapsed(started);
         // An empty SELECT carries no row to name its columns; describe it.
         if single_read && !collector.has_columns() {
-            if let Ok(described) = self.connection.describe(sql.as_str()).await {
+            if let Ok(described) = self.connection.describe(sql).await {
                 collector.set_columns(
                     described
                         .columns()

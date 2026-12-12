@@ -118,7 +118,10 @@ impl Column {
                     "utf8mb4" => {}
                     "utf8mb3" | "utf8" if value.chars().all(|ch| ch.len_utf8() <= 3) => {}
                     _ if value.is_ascii() => {}
-                    _ => return Err("Use UTF-8 columns for non-ASCII text changes"),
+                    // The worker checks these against the actual server tables
+                    // before returning the review and again before applying it.
+                    name if crate::dispatch::transport::mysql_legacy_charset(name) => {}
+                    _ => return Err("This MySQL column cannot safely store the supplied text"),
                 }
                 Ok(text(value))
             }

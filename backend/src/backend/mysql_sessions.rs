@@ -314,6 +314,8 @@ struct Tracker {
     /// Queued ids; `true` once cancelled.
     queued: HashMap<u64, bool>,
     running: Option<u64>,
+    /// A kill during preflight must not be followed by the user's statement.
+    cancelled: bool,
     /// Schema, grid and export requests also need cancellation between
     /// commands or while waiting for a file writer.
     stop_apply: Option<watch::Sender<bool>>,
@@ -342,6 +344,7 @@ impl Tracker {
             return false;
         }
         self.running = Some(id);
+        self.cancelled = false;
         true
     }
 
@@ -358,6 +361,7 @@ impl Tracker {
             *cancelled = true;
             Target::Queued
         } else if self.running == Some(id) {
+            self.cancelled = true;
             Target::Running
         } else {
             Target::Idle
@@ -798,15 +802,20 @@ async fn connect_options(
         .pipes_as_concat(false)
         .no_engine_substitution(false)
         .statement_cache_capacity(32);
-    let (charset, collation) = crate::dispatch::transport::mysql_encoding(&connection.options)?;
+    use crate::dispatch::transport::{mysql_encoding, MySqlEncoding};
     if let Some(path) = &connection.options.mysql_socket {
         options = options.socket(path);
     }
-    if let Some(name) = charset {
-        options = options.charset(&name);
-    }
-    if let Some(name) = collation {
-        options = options.collation(&name);
+    match mysql_encoding(&connection.options)? {
+        MySqlEncoding::Utf8(charset, collation) => {
+            if let Some(name) = charset {
+                options = options.charset(&name);
+            }
+            if let Some(name) = collation {
+                options = options.collation(&name);
+            }
+        }
+        MySqlEncoding::Legacy { .. } => options = options.charset("utf8mb4"),
     }
     if !connection.database.trim().is_empty() {
         options = options.database(&connection.database);
@@ -851,7 +860,7 @@ pub(super) async fn probe(
     use sqlx::Connection;
     // The guard owns the selected peer until the probe closes its connection.
     let (_prepared, mut client) = routing::open(connection, timeout).await?;
-    worker::configure(&mut client, &connection.options, connection.read_only).await?;
+    let _ = worker::configure(&mut client, &connection.options, connection.read_only).await?;
     client.ping().await.map_err(|error| error.to_string())?;
     // COM_QUIT has no reply. A server that closes before the TLS close
     // notification can produce EPIPE even after a successful authenticated ping.

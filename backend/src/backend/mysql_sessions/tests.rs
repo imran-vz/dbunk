@@ -330,6 +330,7 @@ fn the_tracker_withdraws_queued_requests_and_only_targets_the_running_one() {
     assert!(tracker.start(1));
     assert_eq!(tracker.running, Some(1));
     assert_eq!(tracker.cancel(1), Target::Running);
+    assert!(tracker.cancelled);
     // An unknown or finished id targets nothing.
     assert_eq!(tracker.cancel(9), Target::Idle);
     tracker.finish(1);
@@ -341,6 +342,7 @@ fn the_tracker_withdraws_queued_requests_and_only_targets_the_running_one() {
     // A stale finish never clears another request.
     tracker.enqueue(3);
     assert!(tracker.start(3));
+    assert!(!tracker.cancelled);
     tracker.finish(1);
     assert_eq!(tracker.running, Some(3));
     // A request refused by a full queue is forgotten.
@@ -469,6 +471,36 @@ async fn clear_password_plugin_requires_verified_server_identity() {
     assert!(connect_options(&mysql).await.is_ok());
     mysql.options.mysql_socket = Some("/tmp/test.sock".into());
     assert!(connect_options(&mysql).await.is_err());
+}
+
+#[tokio::test]
+async fn legacy_collations_change_expressions_without_changing_the_driver_wire() {
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    for (charset, collation) in [
+        (None, Some("LATIN1_SWEDISH_CI")),
+        (Some("latin2"), None),
+        (Some("cp1251"), Some("cp1251_general_ci")),
+    ] {
+        mysql.options.mysql_charset = charset.map(str::to_owned);
+        mysql.options.mysql_collation = collation.map(str::to_owned);
+        let options = connect_options(&mysql).await.unwrap();
+        assert_eq!(options.get_charset(), "utf8mb4");
+        assert!(options.get_collation().is_none());
+    }
+    for (charset, collation) in [
+        ("latin1", "latin2_general_ci"),
+        ("utf16", "utf16_general_ci"),
+        ("binary", "binary_bin"),
+        ("latin1", "latin1_bin'; SET NAMES latin1; --"),
+    ] {
+        mysql.options.mysql_charset = Some(charset.into());
+        mysql.options.mysql_collation = Some(collation.into());
+        assert!(connect_options(&mysql).await.is_err());
+    }
 }
 
 #[tokio::test]

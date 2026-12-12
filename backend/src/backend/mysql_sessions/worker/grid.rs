@@ -9,7 +9,7 @@ use crate::backend::grid_changes::{Action, Change, Outcome, Review};
 use crate::safety::policy::{assert_permitted, AuditDisposition, SafetyRefusal, WriteIntent};
 use sha2::{Digest, Sha256};
 use sqlx::Executor;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -18,6 +18,37 @@ const CONFLICT: &str = "An original row changed or disappeared. Reload the table
 
 fn refuse(reason: impl Into<String>) -> Failure {
     Failure::Request(MySqlSessionError::Database(reason.into()))
+}
+
+/// Called after the plan has checked the projection and cell indices. Group
+/// work by destination charset, even when the session itself uses UTF-8.
+fn repertoires<'a>(
+    shape: &'a catalog::Shape,
+    change: &Change,
+) -> Result<BTreeMap<&'a str, super::encoding::Repertoire>, Failure> {
+    let mut sets = BTreeMap::<&str, super::encoding::Repertoire>::new();
+    for (index, name) in change.columns.iter().enumerate() {
+        let column = shape.columns.get(name).ok_or_else(|| refuse(STALE))?;
+        if !crate::dispatch::transport::mysql_legacy_charset(&column.charset) {
+            continue;
+        }
+        let set = sets.entry(&column.charset).or_default();
+        for text in change.rows.iter().filter_map(|row| row[index].as_deref()) {
+            set.include(text)?;
+        }
+    }
+    if let Action::Update { values } = &change.action {
+        for (index, value) in values {
+            let column = shape
+                .columns
+                .get(&change.columns[*index])
+                .ok_or_else(|| refuse(STALE))?;
+            if let (Some(set), Some(text)) = (sets.get_mut(column.charset.as_str()), value) {
+                set.include(text)?;
+            }
+        }
+    }
+    Ok(sets)
 }
 
 fn fingerprint(row: &[Option<String>]) -> [u8; 32] {
@@ -181,6 +212,9 @@ impl Worker {
             checks,
             counts,
         } = plan::build(change, &shape).map_err(refuse)?;
+        for (charset, characters) in repertoires(&shape, change)? {
+            characters.verify(&mut self.connection, charset).await?;
+        }
         let review = match request {
             Request::GridReview(_, change) => {
                 let review =
