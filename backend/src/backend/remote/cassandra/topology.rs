@@ -1,6 +1,7 @@
 //! Scylla discovers IPs through system.local and system.peers. Both use
 //! the current control connection's port, even when NAT changes that port.
 use super::Endpoint;
+use rustls::pki_types::ServerName;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::cluster::metadata::Peer;
 use scylla::policies::host_filter::{AllowListHostFilter, DcHostFilter, HostFilter};
@@ -9,7 +10,19 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-type PeerMap = HashMap<IpAddr, SocketAddr>;
+type PeerMap = HashMap<IpAddr, Mapping>;
+
+pub(super) struct Mapping {
+    address: SocketAddr,
+    identity: Option<ServerName<'static>>,
+}
+
+#[derive(Clone, Copy)]
+enum Identity {
+    Unverified,
+    VerifyPeer,
+    Shared,
+}
 
 // SessionBuilder accepts one host filter. A datacenter constraint must not
 // replace the address allowlist when both are selected.
@@ -54,11 +67,29 @@ impl Routing {
                 Err("Use either Cassandra contact points only or peer mappings".into())
             }
             (false, Some(raw)) => {
-                // Rustls sees the *translated* socket IP. Never implicitly replace
-                // the peer identity with a gateway address for verification.
-                let same_ip = endpoint.tls && endpoint.verify && endpoint.server_name.is_none();
-                parse_peers(raw, same_ip).map(Self::Restricted)
+                let identity = if !endpoint.tls || !endpoint.verify {
+                    Identity::Unverified
+                } else if endpoint.server_name.is_some() {
+                    Identity::Shared
+                } else {
+                    Identity::VerifyPeer
+                };
+                parse_peers(raw, identity).map(Self::Restricted)
             }
+        }
+    }
+
+    // The driver chooses TLS after translating the address. The port is
+    // part of this key: several nodes may share the same forwarding host.
+    pub(super) fn destinations(&self) -> Option<HashMap<SocketAddr, Option<ServerName<'static>>>> {
+        match self {
+            Self::Discover => None,
+            Self::Restricted(peers) => Some(
+                peers
+                    .values()
+                    .map(|m| (m.address, m.identity.clone()))
+                    .collect(),
+            ),
         }
     }
 
@@ -108,16 +139,17 @@ impl Routing {
 fn routes(seeds: &[SocketAddr], peers: &PeerMap) -> HashMap<SocketAddr, SocketAddr> {
     let mut routes: HashMap<_, _> = seeds.iter().map(|&seed| (seed, seed)).collect();
     let ports: HashSet<_> = seeds.iter().map(SocketAddr::port).collect();
-    for (&ip, &target) in peers {
+    for (&ip, target) in peers {
         for &port in &ports {
-            routes.insert(SocketAddr::new(ip, port), target);
+            routes.insert(SocketAddr::new(ip, port), target.address);
         }
     }
     routes
 }
 
-fn parse_peers(raw: &str, same_ip: bool) -> Result<PeerMap, String> {
-    const SYNTAX: &str = "Use comma-separated Cassandra mappings like 10.0.0.2=127.0.0.1:19042";
+fn parse_peers(raw: &str, policy: Identity) -> Result<PeerMap, String> {
+    const SYNTAX: &str =
+        "Use Cassandra mappings like 10.0.0.2=127.0.0.1:19042 with optional @node.example";
     if raw.len() > 4096 || raw.chars().any(char::is_control) {
         return Err("Use one line of at most 4096 bytes for Cassandra peer mappings".into());
     }
@@ -133,19 +165,46 @@ fn parse_peers(raw: &str, same_ip: bool) -> Result<PeerMap, String> {
             Some(v6) => IpAddr::V6(v6.parse().map_err(|_| SYNTAX)?),
             None => ip.parse().map_err(|_| SYNTAX)?,
         };
+        let (target, identity) = match target.trim().split_once('@') {
+            Some(_) if matches!(policy, Identity::Unverified) => {
+                return Err("Cassandra peer names require verified TLS".into())
+            }
+            Some((target, dns)) => {
+                let invalid = "Use a DNS name after @ in Cassandra peer mappings";
+                let name = ServerName::try_from(dns.to_owned()).map_err(|_| invalid)?;
+                if !matches!(name, ServerName::DnsName(_))
+                    || dns.contains('_')
+                    || dns.ends_with('.')
+                {
+                    return Err(invalid.into());
+                }
+                (target, Some(name))
+            }
+            None => (target, None),
+        };
         let target: SocketAddr = target.trim().parse().map_err(|_| SYNTAX)?;
         if !unicast(ip) || !unicast(target.ip()) || target.port() == 0 || rule.contains('%') {
             return Err(
                 "Use unicast Cassandra peer IPs and a destination port from 1 to 65535".into(),
             );
         }
-        if same_ip && ip != target.ip() {
+        if matches!(policy, Identity::VerifyPeer) && identity.is_none() && ip != target.ip() {
             return Err(
-                "Set a shared TLS server name before mapping Cassandra peers to different IPs"
+                "Add @node.example to each translated Cassandra IP or set a shared TLS server name"
                     .into(),
             );
         }
-        if peers.insert(ip, target).is_some() || !destinations.insert(target) {
+        if peers
+            .insert(
+                ip,
+                Mapping {
+                    address: target,
+                    identity,
+                },
+            )
+            .is_some()
+            || !destinations.insert(target)
+        {
             return Err("Each Cassandra peer IP and destination must be unique".into());
         }
     }
@@ -174,7 +233,7 @@ mod tests {
         let seeds = [socket("127.0.0.1:19042"), socket("127.0.0.1:29042")];
         let peers = parse_peers(
             "10.1.0.1=127.0.0.1:19042, 10.1.0.2 = 127.0.0.1:29042",
-            false,
+            Identity::Unverified,
         )
         .unwrap();
         let map = routes(&seeds, &peers);
@@ -189,8 +248,40 @@ mod tests {
 
     #[test]
     fn verified_translation_requires_an_explicit_identity_if_the_ip_changes() {
-        assert!(parse_peers("10.1.0.2=127.0.0.1:19042", true).is_err());
-        assert!(parse_peers("[2001:db8::2]=[2001:db8::2]:19042", true).is_ok());
+        assert!(parse_peers("10.1.0.2=127.0.0.1:19042", Identity::VerifyPeer).is_err());
+        assert!(parse_peers("[2001:db8::2]=[2001:db8::2]:19042", Identity::VerifyPeer).is_ok());
+    }
+
+    #[test]
+    fn named_translation_requires_verification_and_covers_every_changed_ip() {
+        let mixed = "10.0.0.1=127.0.0.1:19042@a.example,10.0.0.2=127.0.0.1:29042";
+        assert!(parse_peers(mixed, Identity::Unverified).is_err());
+        assert!(parse_peers(mixed, Identity::VerifyPeer).is_err());
+        assert!(parse_peers(mixed, Identity::Shared).is_ok());
+        let v6 = "[2001:db8::1]=[::1]:19042@b.example";
+        assert!(parse_peers(v6, Identity::VerifyPeer).is_ok());
+        for dns in [
+            "",
+            "192.0.2.3",
+            "[::1]",
+            "a..b",
+            "*.example",
+            "invalid name",
+            "db@other",
+            "db:888",
+            "user/password",
+            "a_b.local",
+        ] {
+            assert!(
+                parse_peers(&format!("10.0.0.1=127.0.0.1:9042@{dns}"), Identity::Shared).is_err(),
+                "{dns}"
+            );
+        }
+        assert!(parse_peers(
+            "10.0.0.1=127.0.0.1:9042@a.example,10.0.0.2=127.0.0.1:9042@b.example",
+            Identity::VerifyPeer
+        )
+        .is_err());
     }
 
     #[test]
@@ -205,7 +296,7 @@ mod tests {
             "10.1.0.1=127.0.0.1:19042,10.1.0.1=127.0.0.1:29042",
             "10.1.0.1=127.0.0.1:19042,10.1.0.2=127.0.0.1:19042",
         ] {
-            assert!(parse_peers(input, false).is_err(), "{input}");
+            assert!(parse_peers(input, Identity::Unverified).is_err(), "{input}");
         }
     }
 }

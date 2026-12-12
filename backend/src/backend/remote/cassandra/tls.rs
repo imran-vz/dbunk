@@ -1,6 +1,6 @@
 //! Resolve contact points once and send the selected name as SNI. Discovered
-//! peers require an IP SAN unless the user pins a shared cluster name.
-use super::Endpoint;
+//! peers can pin a translated address to a DNS identity or share a cluster name.
+use super::{topology::Routing, Endpoint};
 use crate::postgres::tls::{native, ResolvedTls};
 use crate::PgTlsMode;
 use futures_util::future::join_all;
@@ -78,6 +78,7 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
 
 pub(super) async fn resolve(
     endpoint: &Endpoint,
+    routing: &Routing,
 ) -> Result<(Vec<SocketAddr>, Option<TlsContext>), String> {
     let points = contact_points(&endpoint.host, endpoint.port)?;
     let mut addresses = HashSet::new();
@@ -88,6 +89,7 @@ pub(super) async fn resolve(
             .map(server_name)
             .transpose()?,
         seeds: HashMap::new(),
+        destinations: routing.destinations(),
     };
     let resolutions = join_all(points.into_iter().map(|(name, port)| async move {
         let addresses = lookup_host((name.to_str().as_ref(), port))
@@ -100,8 +102,8 @@ pub(super) async fn resolve(
     // A failed DNS lookup must not prevent another seed from bootstrapping.
     for (name, resolved) in resolutions {
         for address in resolved {
-            if endpoint.tls && names.configured.is_none() {
-                names.register(address.ip(), &name)?;
+            if endpoint.tls {
+                names.register(address, &name)?;
             }
             addresses.insert(address);
         }
@@ -126,7 +128,7 @@ pub(super) async fn resolve(
             .map_err(|_| "Could not prepare Cassandra TLS")??;
         Some(TlsContext::Rustls023Routed(
             config,
-            Arc::new(move |address, _| Ok((address, names.expected(address.ip())))),
+            Arc::new(move |address, _| Ok((address, names.expected(address)?))),
         ))
     } else {
         None
@@ -137,27 +139,70 @@ pub(super) async fn resolve(
 #[derive(Debug, Default)]
 struct PeerNames {
     configured: Option<Name>,
-    seeds: HashMap<IpAddr, Name>,
+    seeds: HashMap<SocketAddr, Name>,
+    // None means unrestricted discovery. A restricted target may omit
+    // its name only if a shared identity or an IP SAN can verify it.
+    destinations: Option<HashMap<SocketAddr, Option<Name>>>,
 }
 
 impl PeerNames {
-    fn register(&mut self, ip: IpAddr, name: &Name) -> Result<(), String> {
-        if self.seeds.get(&ip).is_some_and(|cached| cached != name) {
+    fn explicit(&self, address: SocketAddr) -> Option<&Name> {
+        self.destinations
+            .as_ref()
+            .and_then(|names| names.get(&address))
+            .and_then(Option::as_ref)
+            .or(self.configured.as_ref())
+    }
+
+    fn register(&mut self, address: SocketAddr, name: &Name) -> Result<(), String> {
+        // Apply the same explicit identity when this socket is the initial
+        // control connection and when it is later opened for a discovered peer.
+        let expected = self.explicit(address).unwrap_or(name).clone();
+        if self
+            .seeds
+            .get(&address)
+            .is_some_and(|cached| cached != &expected)
+        {
             return Err(
-                "Cassandra contact points share an IP. Set one TLS server name for the cluster"
-                    .into(),
+                "Cassandra contact points share a socket. Set a shared or per-peer TLS name".into(),
             );
         }
-        self.seeds.insert(ip, name.clone());
+        self.seeds.insert(address, expected);
         Ok(())
     }
 
-    fn expected(&self, ip: IpAddr) -> Name {
-        self.configured
+    fn expected(&self, address: SocketAddr) -> std::io::Result<Name> {
+        if let Some(seed) = self.seeds.get(&address) {
+            return Ok(seed.clone());
+        }
+        if self
+            .destinations
             .as_ref()
-            .or_else(|| self.seeds.get(&ip))
-            .cloned()
-            .unwrap_or_else(|| Name::from(ip))
+            .is_some_and(|names| !names.contains_key(&address))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Unmapped Cassandra TLS destination",
+            ));
+        }
+        if let Some(name) = self.explicit(address) {
+            return Ok(name.clone());
+        }
+        // Unrestricted Scylla discovery may choose a shard-aware port for
+        // a known contact. Inherit its DNS name only when unambiguous.
+        if self.destinations.is_none() {
+            let mut known = self
+                .seeds
+                .iter()
+                .filter(|(seed, _)| seed.ip() == address.ip())
+                .map(|(_, name)| name);
+            if let Some(name) = known.next() {
+                if known.all(|next| next == name) {
+                    return Ok(name.clone());
+                }
+            }
+        }
+        Ok(Name::from(address.ip()))
     }
 }
 
@@ -256,6 +301,110 @@ impl ServerCertVerifier for Verifier {
 mod tests {
     use super::*;
 
+    fn connection(peers: &str) -> crate::StoredConnection {
+        crate::StoredConnection::Cassandra(crate::RemoteStoredConnection {
+            id: "cql".into(),
+            name: "example".into(),
+            host: "127.0.0.1".into(),
+            port: 19042,
+            database: "test".into(),
+            user: "reader".into(),
+            role: String::new(),
+            password: String::new(),
+            sql_keystore_password: String::new(),
+            use_tls: true,
+            verify_tls_cert: true,
+            environment: Default::default(),
+            safe_mode: Default::default(),
+            read_only: true,
+            organization: Default::default(),
+            last_activity_at: None,
+            ssh_tunnel: Default::default(),
+            options: crate::AdapterOptions {
+                cassandra_peers: Some(peers.into()),
+                ca_path: Some(
+                    crate::postgres::tls::testdata("db-example.pem")
+                        .display()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn control_and_data_sockets_verify_exact_forwarded_name_and_port() {
+        use crate::postgres::tls::testdata;
+        use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+        let stored=connection("10.0.0.1=127.0.0.1:19042@db.example,10.0.0.2=127.0.0.1:29042@wrong.example,10.0.0.3=127.0.0.1:39042");
+        let mut endpoint = Endpoint::from_connection(&stored).unwrap();
+        endpoint.server_name = Some("cluster.example".into());
+        let routing = Routing::from_endpoint(&endpoint).unwrap();
+        let (seeds, context) = resolve(&endpoint, &routing).await.unwrap();
+        let Some(TlsContext::Rustls023Routed(config, route)) = context else {
+            panic!("expected routed TLS")
+        };
+        let seed = seeds[0];
+        let id = Some(uuid::Uuid::new_v4());
+        assert_eq!(route(seed, None).unwrap(), route(seed, id).unwrap());
+        assert_eq!(
+            route("127.0.0.1:39042".parse().unwrap(), id)
+                .unwrap()
+                .1
+                .to_str(),
+            "cluster.example"
+        );
+        assert!(route("127.0.0.1:49042".parse().unwrap(), id).is_err());
+
+        let server =
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap()],
+                    PrivateKeyDer::from_pem_file(testdata("client-key.pem")).unwrap(),
+                )
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let connector = TlsConnector::from(config);
+        for addr in [seed, "127.0.0.1:29042".parse().unwrap()] {
+            let (target, name) = route(addr, id).unwrap();
+            assert_eq!(target, addr);
+            let (client, server) = tokio::io::duplex(65536);
+            let (connected, accepted) =
+                tokio::join!(connector.connect(name, client), acceptor.accept(server));
+            if addr == seed {
+                connected.unwrap();
+                assert_eq!(
+                    accepted.unwrap().get_ref().1.server_name(),
+                    Some("db.example")
+                );
+            } else {
+                assert!(connected.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn changing_a_peer_identity_or_port_invalidates_saved_credentials() {
+        let original = connection("10.0.0.1=127.0.0.1:19042@db.example");
+        assert!(crate::credentials::destination_matches(
+            &original, &original
+        ));
+        for mapping in [
+            "10.0.0.1=127.0.0.1:19042@other.example",
+            "10.0.0.1=127.0.0.1:19043@db.example",
+            "10.0.0.2=127.0.0.1:19042@db.example",
+        ] {
+            assert!(!crate::credentials::destination_matches(
+                &original,
+                &connection(mapping)
+            ));
+        }
+    }
+
     #[test]
     fn contact_points_handle_ipv6_and_reject_ambiguous_inputs() {
         let points = contact_points("db.local, 10.0.0.3:9142, [::1]:9143, ::2", 9042).unwrap();
@@ -279,15 +428,15 @@ mod tests {
     fn seeds_verify_dns_and_discovered_peers_verify_their_own_ip() {
         let mut names = PeerNames::default();
         let seed = server_name("db.example").unwrap();
-        let address = "192.0.2.1".parse::<IpAddr>().unwrap();
-        let peer = "192.0.2.2".parse::<IpAddr>().unwrap();
+        let address = "192.0.2.1:9042".parse::<SocketAddr>().unwrap();
+        let peer = "192.0.2.2:9042".parse::<SocketAddr>().unwrap();
         names.register(address, &seed).unwrap();
-        assert_eq!(names.expected(address), seed);
-        assert_eq!(names.expected(peer), Name::from(peer));
+        assert_eq!(names.expected(address).unwrap(), seed);
+        assert_eq!(names.expected(peer).unwrap(), Name::from(peer.ip()));
         assert!(names
             .register(address, &server_name("wrong.example").unwrap())
             .is_err());
         names.configured = Some(seed.clone());
-        assert_eq!(names.expected(peer), seed);
+        assert_eq!(names.expected(peer).unwrap(), seed);
     }
 }

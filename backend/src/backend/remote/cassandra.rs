@@ -110,7 +110,7 @@ impl Client {
         let builder = if let Some(path) = &endpoint.cassandra_bundle {
             bundle::connect(endpoint, path, routing).await?
         } else {
-            let (addresses, config) = tls::resolve(endpoint).await?;
+            let (addresses, config) = tls::resolve(endpoint, &routing).await?;
             routing.builder(endpoint, &addresses)?.tls_context(config)
         };
         let settings = &endpoint.cassandra_settings;
