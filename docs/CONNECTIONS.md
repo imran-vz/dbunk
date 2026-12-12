@@ -158,6 +158,8 @@ For **Compression**, choose `gzip` for HTTP or HTTPS, `lz4` or `zstd` for native
 
 For example, `clickhouses://db.example/events?compression=lz4&connectTimeoutMs=12000&queryTimeoutMs=45000&browseTimeoutMs=9000`. These client limits are separate from server settings such as `connect_timeout` and `max_execution_time`.
 
+In the query editor, native TCP returns [Top-K](https://clickhouse.com/docs/sql-reference/aggregate-functions/reference/topk) states as JSON. The `counters` array lists each retained key with its count and estimated error. It can contain more than K entries. The `filter` array holds nonzero positions and their values, and `filterSize` gives the original length. Use `finalizeAggregation(column)` for just the result. This also works with `topKWeighted`, `approx_top_k` and `approx_top_sum`.
+
 **Aggregate output** controls how table browsing, pins and whole-table exports read stored `AggregateFunction` columns. Leave it blank or use `state` for the usual driver representation. For opaque states, use `final` to compute the [result of each individual state](https://clickhouse.com/docs/sql-reference/functions/other-functions#finalizeAggregation) or `hex` to keep its serialized bytes as hexadecimal text. For example, add `aggregateOutput=hex` to the import URL. Finalizing each row does not merge states from different rows.
 
 Both conversions need access to `system.columns` and apply to ordinary stored aggregate columns in named tables. The app preserves column names and order. Converted rows are for reading and export. To edit data, use SQL. The setting leaves handwritten queries, `SimpleAggregateFunction` values and dictionaries defined in server configuration alone.

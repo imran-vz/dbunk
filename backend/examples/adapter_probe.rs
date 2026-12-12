@@ -1559,6 +1559,84 @@ async fn main() -> Result<(), String> {
                 assert_eq!(state_at(4)["uniqExact"].as_array().unwrap().len(), 3);
                 assert_eq!(state_at(5)["groupArray"].as_array().unwrap().len(), 3);
                 assert_eq!(states.rows[0][6].as_deref(), Some("91"));
+                for (query, key, count) in [
+                    ("topKState(2)(toUInt32(number % 2))", json!(0), 3),
+                    ("topKState(2)(toUInt256(number%2))", json!(0), 3),
+                    ("topKState(2)(toBool(number%2))", json!(false), 3),
+                    ("topKState(2)([toString(number%2)])", json!(["0"]), 3),
+                    ("topKState(2)([toDate(number%2)])", json!(["1970-01-01"]), 3),
+                    (
+                        "topKState(2)(map(toUInt16(number%2),toUInt16(number%2)))",
+                        json!([[0, 0]]),
+                        3,
+                    ),
+                    (
+                        "topKWeightedIfState(2)(toNullable(number%2),number+1,number<10)",
+                        json!(0),
+                        9,
+                    ),
+                    (
+                        "topKWeightedState(2, 3, 'counts')(toString(number%2),toUInt64(number+1))",
+                        json!("0"),
+                        9,
+                    ),
+                    ("approx_top_kState(2,10)(toInt16(number%2))", json!(0), 3),
+                    (
+                        "approx_top_sumState(2,10)(toUInt16(number%2),number+1)",
+                        json!(0),
+                        9,
+                    ),
+                    (
+                        "topKState(2)(tuple(toUInt8(number%2),'a'))",
+                        json!([0, "a"]),
+                        3,
+                    ),
+                    ("topKState(2)([toUInt16(number%2)])", json!([0]), 3),
+                    ("topKState(2)(toNullable(toUInt16(number%2)))", json!(0), 3),
+                    (
+                        "topKWeightedState(2)(toNullable(number%2),number+1)",
+                        json!(0),
+                        9,
+                    ),
+                    ("topKIfState(2)(number%2,number%2=0)", json!(0), 3),
+                    (
+                        "topKState(2)(toFixedString(toString(number%2),1))",
+                        json!("0"),
+                        3,
+                    ),
+                    ("topKState(2)(toDecimal64(number%2,2))", json!(0.0), 3),
+                    ("topKState(2)(toDate(number%2))", json!("1970-01-01"), 3),
+                ] {
+                    let sql = format!("SELECT {query},toUInt8(91) FROM numbers(5)");
+                    let ClickHouseQueryOutcome::Rows(states) = session
+                        .query(&sql, true, &id())
+                        .await
+                        .map_err(|e| format!("Reading {query} failed: {}", e.message))?
+                    else {
+                        return Err("Expected Top-K state".into());
+                    };
+                    let row = &states.rows[0];
+                    let state: serde_json::Value =
+                        serde_json::from_str(row[0].as_deref().unwrap()).unwrap();
+                    assert_eq!(
+                        state["counters"][0],
+                        json!({"key":key,"count":count,"error":0}),
+                        "{query} {state}"
+                    );
+                    assert_eq!(row[1].as_deref(), Some("91"));
+                }
+                let empty_sql = "SELECT topKState(2)(CAST(NULL AS Nullable(UInt32))), toUInt8(91) FROM numbers(5)";
+                let ClickHouseQueryOutcome::Rows(empty) = session
+                    .query(empty_sql, true, &id())
+                    .await
+                    .map_err(|e| format!("Reading all-null Top-K failed: {}", e.message))?
+                else {
+                    return Err("Missing empty Top-K state".into());
+                };
+                let state: serde_json::Value =
+                    serde_json::from_str(empty.rows[0][0].as_deref().unwrap()).unwrap();
+                assert_eq!(state["counters"], json!([]));
+                assert_eq!(empty.rows[0][1].as_deref(), Some("91"));
                 let dense = "SELECT uniqHLL12State(number), uniqCombinedState(12)(number), uniqCombined64State(12)(number), uniqCombinedState(12)(toString(number)), argMinState(toString(number),number), argMaxState(number,toString(number)), toUInt8(91) FROM numbers(1024)";
                 let medium = "SELECT uniqCombinedState(number),uniqCombined64State(number),toUInt8(91) FROM numbers(25)";
                 for (sql, key, length, fields) in

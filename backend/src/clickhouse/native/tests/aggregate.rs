@@ -537,3 +537,46 @@ async fn invalid_statistical_and_nullable_states_stop_before_the_next_column() {
         );
     }
 }
+
+#[tokio::test]
+async fn top_k_preserves_estimation_errors_and_sparse_filter_positions() {
+    // Two rows with distinct key widths followed by the ordinary sentinel.
+    let mut raw = vec![1, 2, b'x', b'y', 0x81, 1, 3, 8, 0, 0, 0, 5, 0, 0, 0, 2];
+    raw.extend([1, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+    check(
+        "AggregateFunction(topKWeighted(1, 1, 'counts'), String, UInt32)",
+        &raw,
+        &[
+            r#"{"counters":[{"key":"xy","count":129,"error":3}],"filterSize":8,"filter":[[3,5],[7,2]]}"#,
+            r#"{"counters":[{"key":"","count":1,"error":0}],"filterSize":8,"filter":[]}"#,
+        ],
+    ).await;
+    for payload in [
+        &[2][..], // more retained counters than k times load factor
+        &[1, 7, 1, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[0, 0],
+        &[0, 0xff, 0xff, 0x7f],
+    ] {
+        let ty = "AggregateFunction(topK(1, 1), UInt8)";
+        assert!(response(packet(ty, 1, payload)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn empty_nullable_top_k_states_keep_the_following_column_aligned() {
+    let empty = r#"{"counters":[],"filterSize":64,"filter":[]}"#;
+    for (ty, marked) in [
+        ("topK(2), Nullable(UInt32)", false),
+        ("topKWeighted(2), Nullable(UInt64), UInt64", true),
+        ("approx_top_sum(2, 10), UInt64, Nullable(UInt64)", true),
+        ("topKWeightedIf(2), Nullable(UInt64), UInt64, UInt8", false),
+    ] {
+        let mut payload = Vec::new();
+        if marked {
+            payload.push(1);
+        }
+        payload.extend([0, 64]);
+        payload.extend([0; 64]);
+        check(&format!("AggregateFunction({ty})"), &payload, &[empty]).await;
+    }
+}

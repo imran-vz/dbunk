@@ -6,6 +6,7 @@ mod arena;
 mod distinct;
 mod moments;
 mod sequence;
+mod top_k;
 use super::{
     append, bytes, charge, protocol, render_string, scalar, var, Error, Layout, Reader, Type,
 };
@@ -27,6 +28,7 @@ enum Kind {
     Arg(&'static str, Layout, Layout),
     Distinct(distinct::Distinct),
     Sequence(sequence::Sequence),
+    TopK(top_k::TopK),
 }
 
 pub(in crate::clickhouse::native) struct State {
@@ -139,10 +141,14 @@ impl State {
             // count(Nullable(T)) has a dedicated count adapter.
             Prefix::None
         } else if matches!(base, "count" | "uniq" | "uniqExact" | "uniqHLL12")
+            // The variadic Null adapter always marks the weighted state
+            // present, including empty groups. The If adapter omits the flag.
+            || (nested.is_none() && matches!(base, "topKWeighted" | "approx_top_sum"))
             || base.starts_with("quantiles")
         {
             Prefix::AlwaysSet
         } else if !nullable
+            || matches!(kind, Kind::TopK(_))
             || matches!(
                 base,
                 "groupArray" | "groupUniqArray" | "groupArrayLast" | "groupArraySample"
@@ -198,6 +204,9 @@ impl State {
         }
         if let Some(state) = distinct::Distinct::parse(name, &values)? {
             return Ok(Kind::Distinct(state));
+        }
+        if let Some(state) = top_k::TopK::parse(name, &mut values)? {
+            return Ok(Kind::TopK(state));
         }
         if let Some(sequence) = sequence::Sequence::parse(name, &mut values)? {
             return Ok(Kind::Sequence(sequence));
@@ -304,6 +313,7 @@ impl State {
                 out.push('}');
             }
             Kind::Distinct(state) => state.read(input, &mut out, remaining).await?,
+            Kind::TopK(state) => state.read(input, &mut out, remaining).await?,
             Kind::Sequence(series) => series.read(input, &mut out, remaining).await?,
         }
         Ok(out)
