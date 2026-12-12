@@ -48,7 +48,7 @@ public final class AlwaysEncryptedFixture {
     }
 
     private static void provision(String helperPath) throws Exception {
-        String[] profile = new String[14];
+        String[] profile = new String[15];
         var source = new DataInputStream(System.in);
         for (int i = 0; i < profile.length; i++) profile[i] = read(source);
         if (!(profile[0].equals("127.0.0.1") || profile[0].equals("localhost"))
@@ -100,7 +100,28 @@ public final class AlwaysEncryptedFixture {
         } finally {
             if (process.isAlive()) process.destroyForcibly();
         }
+        rejectToken(helper, profile);
         vaultRoundTrip(helper, profile, provider, encrypted);
+    }
+
+    // The disposable Developer server has no Entra provider. A token
+    // login must fail at authentication and never retry as a SQL login.
+    private static void rejectToken(ProcessBuilder helper, String[] profile) throws Exception {
+        String[] token = profile.clone();
+        token[3] = "";
+        token[4] = "synthetic.local.fixture";
+        token[14] = "token";
+        Process child = helper.start();
+        try (var out = new DataOutputStream(child.getOutputStream());
+             var in = new DataInputStream(child.getInputStream())) {
+            for (String field : token) send(out, field);
+            out.flush();
+            if (in.read() != 'E' || !read(in).equals("LOGIN"))
+                throw new IOException("Unexpected token response");
+        } finally {
+            if (child.isAlive()) child.destroyForcibly();
+            child.waitFor(5, TimeUnit.SECONDS);
+        }
     }
 
     // Production JDBC driver and callback protocol, with a local keystore

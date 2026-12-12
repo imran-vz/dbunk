@@ -1,4 +1,6 @@
 //! Run only from tools/native/adapter_fixtures.py against a new loopback fixture.
+#[path = "adapter_probe/debug.rs"]
+mod debug;
 use dbunk_lib::backend::{
     clickhouse::ClickHouseQueryOutcome,
     remote::{schema, CellChange, QueryOutcome, RemoteSession, RowsAction, RowsChange},
@@ -26,6 +28,14 @@ async fn main() -> Result<(), String> {
         .parse::<u16>()
         .map_err(|_| "invalid port")?;
     let secret = env::var("DBUNK_FIXTURE_SECRET").map_err(|_| "Missing fixture credential")?;
+    if kind == "postgres-debug" {
+        return tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            debug::run(port, &secret),
+        )
+        .await
+        .map_err(|_| "Debugger timed out")?;
+    }
     let root = tempfile::tempdir().map_err(|_| "Cannot create profile")?;
     let backend =
         Backend::create_native_profile(&root.path().canonicalize().unwrap().join("profile"))
@@ -46,6 +56,11 @@ async fn main() -> Result<(), String> {
             safe_mode: DevelopmentSafeMode::Strict,
             read_only: false,
         };
+        settings.options.sqlite_extensions.push(SqliteExtension {
+            path: env::var("DBUNK_EXTENSION").map_err(|_| "Missing fixture extension")?,
+            sha256: env::var("DBUNK_EXTENSION_PIN").map_err(|_| "Missing fixture hash")?,
+            entry_point: Some("sqlite3_fixture_init".into()),
+        });
         let key = if settings.options.sqlcipher {
             secret
         } else {
@@ -61,12 +76,13 @@ async fn main() -> Result<(), String> {
             .to_string_lossy()
             .into_owned();
         archive.options.sqlcipher = true;
+        archive.options.cipher_kdf_iter = Some(17000);
         let archive_key = id();
         backend
             .create_sqlite_database(archive.clone(), archive_key.clone())
             .await?;
         settings.options.sqlite_attachments = serde_json::from_value(json!([{
-            "schema": "archive", "path": archive.path, "key":"passphrase"
+            "schema": "archive", "path": archive.path, "key":"passphrase","kdfIter":17000
         }]))
         .unwrap();
         let keys = json!({"archive": archive_key}).to_string();
@@ -98,6 +114,16 @@ async fn main() -> Result<(), String> {
             "Incorrect attachment passphrase accepted"
         );
         let session = std::sync::Arc::new(backend.open_sqlite_session(saved.id).await?);
+        session.execute(session.ticket(),
+            "CREATE TEMP TABLE extension_check(n INTEGER CHECK(n=42)); INSERT INTO extension_check VALUES (dbunk_answer());".into(),true).await.map_err(|e|e.to_string())?;
+        assert!(session
+            .execute(
+                session.ticket(),
+                "SELECT load_extension('not-a-library')".into(),
+                true
+            )
+            .await
+            .is_err());
         session
             .execute(
                 session.ticket(),
@@ -339,10 +365,16 @@ async fn main() -> Result<(), String> {
             json!({"engine":"SQL Server","database":"tempdb","user":"sa","useTls":kind=="sqlserver-tls","verifyTlsCert":false})
         }
         "cassandra" | "cassandra-tls" | "cassandra-auth" | "cassandra-bundle" => {
-            json!({"engine":"Cassandra","database":"","user":"","useTls":kind.ends_with("-tls"),"verifyTlsCert":true,"options":{"cassandraPageSize":128,"cassandraKeepaliveSecs":20,"compression":"lz4","consistency":"LOCAL_ONE"}})
+            json!({"engine":"Cassandra","database":"","user":"","useTls":kind.ends_with("-tls"),"verifyTlsCert":true,"options":{"cassandraPageSize":128,"cassandraPoolSize":2,"cassandraConnectTimeoutMs":15000,"cassandraRequestTimeoutMs":10000,"cassandraSchemaAgreementMs":10000,"cassandraSchemaMetadata":"full","cassandraReadPolicy":if kind=="cassandra" {"speculative"} else {"retry"},"cassandraKeepaliveSecs":20,"compression":"lz4","consistency":"LOCAL_ONE"}})
         }
         _ => return Err("Unknown fixture".into()),
     };
+    if kind == "cassandra" {
+        extra["options"]["localDc"] = json!("datacenter1");
+        extra["options"]["cassandraRouting"] = json!("failover");
+        extra["options"]["consistency"] = json!("QUORUM");
+        extra["options"]["serialConsistency"] = json!("SERIAL");
+    }
     if kind == "cassandra-bundle" {
         form["host"] = json!("bundle.invalid");
         let local = root.path().join("bundle.zip");
@@ -420,6 +452,11 @@ async fn main() -> Result<(), String> {
     if kind.starts_with("mysql") || kind == "mariadb" {
         extra["options"]["mysqlSqlMode"] = json!("STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION");
         extra["options"]["mysqlLockWaitSecs"] = json!(13);
+        extra["options"]["mysqlConnectTimeoutMs"] = json!(15500);
+        extra["options"]["mysqlStatementTimeoutMs"] = json!(12345);
+        extra["options"]["mysqlWaitTimeoutSecs"] = json!(600);
+        extra["options"]["mysqlNetReadTimeoutSecs"] = json!(31);
+        extra["options"]["mysqlNetWriteTimeoutSecs"] = json!(62);
         extra["options"]["transactionIsolation"] = json!("READ COMMITTED");
     }
     if matches!(
@@ -598,6 +635,16 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             assert_eq!(rows.rows[0], [Some("42".into()), None, Some("13".into())]);
+            let timing = if kind == "mariadb" {
+                "ROUND(@@session.max_statement_time * 1000)"
+            } else {
+                "@@session.max_execution_time"
+            };
+            let settings=session.query(format!("SELECT {timing},@@session.wait_timeout,@@session.net_read_timeout,@@session.net_write_timeout"),None,false,session.request_id()).await.map_err(|e| format!("{e:?}"))?;
+            assert_eq!(
+                settings.rows[0],
+                ["12345", "600", "31", "62"].map(|v| Some(v.to_string()))
+            );
             if kind == "mysql-route" {
                 let role = session
                     .query(
@@ -965,6 +1012,30 @@ async fn main() -> Result<(), String> {
                 assert_eq!(json(1), serde_json::json!({"x":[1,2]}));
                 assert_eq!(row[2].as_deref(), Some("2025-02-03T01:02:03.123456+00:00"));
                 assert_eq!(json(3), serde_json::json!({"items":[{"k":1},{"k":2}]}));
+                let ClickHouseQueryOutcome::Rows(states) = session.query(
+                    "SELECT countState(), sumState(toInt32(number)-2), avgState(number), minState(toString(number)), maxState(number), groupArrayState(number), sumSimpleState(number), toUInt8(77) FROM numbers(3)",
+                    true,&id()
+                ).await.map_err(|e|format!("Aggregate states: {}",e.message))? else {return Err("No aggregate state results".into())};
+                let state = &states.rows[0];
+                for (n, expected) in [
+                    serde_json::json!({"count":3}),
+                    serde_json::json!({"sum":-3}),
+                    serde_json::json!({"sum":3,"count":3}),
+                    serde_json::json!({"min":"0"}),
+                    serde_json::json!({"max":2}),
+                    serde_json::json!({"groupArray":[0,1,2]}),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    assert_eq!(
+                        &serde_json::from_str::<serde_json::Value>(state[n].as_deref().unwrap())
+                            .unwrap(),
+                        expected
+                    );
+                }
+                assert_eq!(state[6].as_deref(), Some("3"));
+                assert_eq!(state[7].as_deref(), Some("77"));
                 for sql in [
                     "CREATE TEMPORARY TABLE precise (id UInt64, price Decimal(38,9), tags Array(String), item Tuple(Int32,String), matrix Array(Array(Int32)))",
                     r"INSERT INTO precise (id,price,tags,item,matrix) VALUES (1,1234567890123456789012345678.123456789,['it''s','a\nb'],(-7,'x\\y'),[[1,2],[3]]),(2,-0.010000001,[],(8,'ok'),[[],[4]])",
@@ -1471,6 +1542,13 @@ async fn main() -> Result<(), String> {
                 let ddl = diff.migration.ok_or("Missing PostgreSQL migration")?;
                 assert!(ddl.contains("TYPE pg_catalog.numeric(18,2)"));
                 assert!(ddl.contains("ix_amount") && ddl.contains("qty_ok"), "{ddl}");
+                assert!(
+                    ddl.contains("ix_hash")
+                        && ddl.contains("score")
+                        && ddl.contains("DEFAULT 7")
+                        && ddl.contains("tags"),
+                    "{ddl}"
+                );
                 assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
                 if kind == "postgres" {
                     let mut selected = Vec::new();
@@ -1891,6 +1969,48 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         command(session, &["EXISTS", "seen"]).await?,
         RedisValue::Int(0)
     );
+    command(session, &["XADD", "events", "*", "k", "seed"]).await?;
+    command(session, &["PEXPIRE", "events", "300000"]).await?;
+    let expiry = command(session, &["PEXPIRETIME", "events"]).await?;
+    let event = session
+        .inspect(0, "events".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let pairs = r#"[["kind","paid"],["tag","one"],["tag","two"]]"#;
+    let review = session
+        .review_module(&event, pairs.into(), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(
+        review.command(),
+        "XADD events NOMKSTREAM * kind paid tag one tag two"
+    );
+    let stale = session
+        .review_module(&event, pairs.into(), None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let entry = session
+        .apply_module_with_id(review)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Missing generated ID")?;
+    assert!(session.apply_module(stale).await.is_err());
+    assert_eq!(
+        command(session, &["XLEN", "events"]).await?,
+        RedisValue::Int(2)
+    );
+    assert_eq!(command(session, &["PEXPIRETIME", "events"]).await?, expiry);
+    let fields = ["kind", "paid", "tag", "one", "tag", "two"]
+        .into_iter()
+        .map(|s| RedisValue::Text(s.into()))
+        .collect();
+    assert_eq!(
+        command(session, &["XRANGE", "events", &entry, &entry]).await?,
+        RedisValue::Array(vec![RedisValue::Array(vec![
+            RedisValue::Text(entry),
+            RedisValue::Array(fields)
+        ])])
+    );
     let series = session
         .inspect(0, "metrics".into())
         .await
@@ -2177,17 +2297,26 @@ async fn exercise_rows(
         let outcome = session.apply_rows(reviewed, &id()).await?;
         assert_eq!(outcome.applied, 2, "{outcome:?}");
     }
-    // A conflict on the second row must not replay the first or remove the second.
+    // A stale second row rolls SQL Server back. Cassandra keeps its
+    // earlier conditional write, never replaying either statement.
+    let atomic = engine != "Cassandra";
     let mut stale = values("done");
     stale[1][1] = Some("outdated".into());
     let reviewed = session
         .review_rows(change(RowsAction::Delete, stale))
         .await?;
     let outcome = session.apply_rows(reviewed, &id()).await?;
-    assert_eq!(outcome.applied, 1, "{outcome:?}");
+    assert_eq!(outcome.applied, usize::from(!atomic), "{outcome:?}");
     assert!(outcome.error.is_some() && !outcome.uncertain, "{outcome:?}");
     let remaining = session.browse(db, table, None, 0, 101, &id()).await?;
-    assert_eq!(remaining.rows.len(), 2);
+    assert_eq!(remaining.rows.len(), if atomic { 3 } else { 2 });
+    if atomic {
+        assert!(remaining.rows.iter().any(|r| r[0].as_deref() == Some("2")));
+        let remove = session
+            .review_rows(change(RowsAction::Delete, vec![values("done")[0].clone()]))
+            .await?;
+        assert_eq!(session.apply_rows(remove, &id()).await?.applied, 1);
+    }
     assert!(remaining
         .rows
         .iter()

@@ -6,6 +6,7 @@ SQL Server requires --accept-sql-server-eula. No existing server or volume is re
 
 import argparse
 import asyncio
+import hashlib
 import os
 import re
 import secrets
@@ -28,6 +29,7 @@ CASES = {
         [5432],
         ["postgres", "postgres-alternate", "postgres-unix", "postgres-allow"],
     ),
+    "postgres-debug": ("postgres:18-bookworm", [5432], ["postgres-debug"]),
     "postgres-tls": (
         "postgres:18-alpine",
         [5432],
@@ -251,8 +253,25 @@ def run(kind, binary):
         "DBUNK_FIXTURE_SECRET": secret,
     }
     if image is None:
-        for probe in probes:
-            run_probe(binary, probe, "0", env, secret)
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "fixture.dylib"
+            subprocess.run(
+                [
+                    "cc",
+                    "-dynamiclib",
+                    "-o",
+                    library,
+                    ROOT / "tools/native/sqlite_extension_fixture.c",
+                ],
+                check=True,
+                timeout=30,
+            )
+            env["DBUNK_EXTENSION"] = str(library)
+            env["DBUNK_EXTENSION_PIN"] = hashlib.sha256(
+                library.read_bytes()
+            ).hexdigest()
+            for probe in probes:
+                run_probe(binary, probe, "0", env, secret)
         return
     flags = ["--name", name, "--label", "dbunk.adapter-test=" + name]
     for port in ports:
@@ -262,6 +281,12 @@ def run(kind, binary):
     tls = kind.endswith("-tls")
     if kind.startswith("postgres"):
         variables = {"POSTGRES_PASSWORD": secret, "POSTGRES_USER": "dbunk"}
+        if kind == "postgres-debug":
+            flags += ["--entrypoint", "sh"]
+            cmd = [
+                "-ec",
+                "apt-get -qq update && apt-get install -qqy --no-install-recommends postgresql-18-pldebugger && exec docker-entrypoint.sh postgres -c shared_preload_libraries=plugin_debugger",
+            ]
         if tls:
             flags += ["--entrypoint", "sh"]
             cmd = [
@@ -580,7 +605,7 @@ client_encryption_options:
                     "-v",
                     "ON_ERROR_STOP=1",
                     "-c",
-                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0); "
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text,score integer DEFAULT 7,tags text[]); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0); "
                     "CREATE SCHEMA db_source; CREATE SCHEMA db_target; "
                     "CREATE TABLE db_source.parent(id int PRIMARY KEY); CREATE TABLE db_target.parent(id int PRIMARY KEY); "
                     "CREATE TABLE db_source.child(id int PRIMARY KEY, parent_id int, CONSTRAINT fk_parent FOREIGN KEY(parent_id) REFERENCES db_source.parent(id) ON DELETE RESTRICT); "
