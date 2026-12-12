@@ -49,6 +49,7 @@ use crate::schema_edit::{SchemaBaseline, SchemaDraft, SchemaEditPreview, Session
 use crate::{quote_double, StoredConnection};
 
 mod grid;
+mod ordering;
 
 /// Rows retained per result set (query tab).
 pub const SQLITE_MAX_ROWS_PER_SET: usize = 2_000;
@@ -246,6 +247,7 @@ enum Work {
         name: String,
         offset: u64,
         limit: u32,
+        sort: Option<(String, bool)>,
         reply: oneshot::Sender<Result<SqlitePage, SqliteSessionError>>,
     },
     Structure {
@@ -659,11 +661,40 @@ impl SqliteSession {
         offset: u64,
         limit: u32,
     ) -> Result<SqlitePage, SqliteSessionError> {
+        self.browse_sorted(ticket, schema, name, offset, limit, None)
+            .await
+    }
+
+    /// Sort across the entire table before paging. The bool is true for
+    /// descending order. None preserves the existing natural scan order.
+    pub async fn browse_sorted(
+        &self,
+        ticket: u64,
+        schema: String,
+        name: String,
+        offset: u64,
+        limit: u32,
+        sort: Option<(String, bool)>,
+    ) -> Result<SqlitePage, SqliteSessionError> {
+        for identifier in [&schema, &name]
+            .into_iter()
+            .chain(sort.as_ref().map(|(column, _)| column))
+        {
+            if identifier.is_empty()
+                || identifier.contains('\0')
+                || identifier.len() > SQLITE_MAX_SQL_BYTES / 4
+            {
+                return Err(SqliteSessionError::Failed(
+                    "Invalid SQLite browse identifier".into(),
+                ));
+            }
+        }
         self.request(ticket, |reply| Work::Browse {
             schema,
             name,
             offset,
             limit: limit.clamp(1, SQLITE_MAX_PAGE_ROWS),
+            sort,
             reply,
         })
         .await
@@ -797,6 +828,7 @@ async fn run_worker(
                 name,
                 offset,
                 limit,
+                sort,
                 reply,
             } => {
                 page = grid::Page::begin(&mut connection, &schema, &name).await;
@@ -809,6 +841,7 @@ async fn run_worker(
                         &name,
                         offset,
                         limit,
+                        sort,
                         page.as_mut(),
                     )
                     .await,
@@ -1251,16 +1284,16 @@ async fn browse(
     name: &str,
     offset: u64,
     limit: u32,
+    sort: Option<(String, bool)>,
     mut page: Option<&mut grid::Page>,
 ) -> Result<SqlitePage, String> {
     let limit = limit.clamp(1, SQLITE_MAX_PAGE_ROWS);
     let started = Instant::now();
     refresh_catalog(connection, Some(schema)).await?;
-    // One extra row tells whether a next page exists. Natural order: rowid
-    // order for rowid tables, key order for WITHOUT ROWID tables.
+    let (select, columns) = ordering::select(connection, schema, name, sort).await?;
+    // One extra row tells whether a next page exists, in either order.
     let sql = format!(
-        "SELECT * FROM {} LIMIT {} OFFSET {}",
-        qualified(schema, name),
+        "{select} LIMIT {} OFFSET {}",
         u64::from(limit) + 1,
         offset.min(i64::MAX as u64)
     );
@@ -1283,7 +1316,7 @@ async fn browse(
     let mut set = collector.sets.pop().unwrap_or_default();
     if set.columns.is_empty() {
         // An empty page still names its columns.
-        set.columns = read_column_names(connection, schema, name).await?;
+        set.columns = columns;
     }
     // The page is the rows kept: the 16 MiB bound may keep fewer than
     // `limit`. Rows read but not kept are not lost; they start the next
@@ -1299,19 +1332,6 @@ async fn browse(
         has_more,
         elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
     })
-}
-
-async fn read_column_names(
-    connection: &mut SqliteConnection,
-    schema: &str,
-    name: &str,
-) -> Result<Vec<String>, String> {
-    sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_xinfo(?1, ?2) ORDER BY cid")
-        .bind(name)
-        .bind(schema)
-        .fetch_all(&mut *connection)
-        .await
-        .map_err(database_error)
 }
 
 async fn read_objects(connection: &mut SqliteConnection) -> Result<SqliteObjects, String> {

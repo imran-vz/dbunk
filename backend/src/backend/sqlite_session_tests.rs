@@ -1132,3 +1132,153 @@ async fn grid_preserves_caller_transactions_and_refuses_unsafe_rows() {
     change.rows[0][1] = Some("fake".into());
     assert!(session.review_rows(session.ticket(), change).await.is_err());
 }
+
+#[tokio::test]
+async fn sorted_pages_use_quoted_columns_and_composite_keys_and_keep_edits_on_the_selected_row() {
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            r#"CREATE TABLE "t""rank" (
+        tenant TEXT, id INTEGER, "r""k" INTEGER, note TEXT,
+        PRIMARY KEY(tenant,id)
+    ) WITHOUT ROWID;
+    INSERT INTO "t""rank" VALUES ('z',2,10,'old'),('a',7,2,'old'),('a',2,10,'old'),
+        ('z',1,10,'old'),('a',1,NULL,'old')"#,
+        )
+        .await,
+    );
+    let table = "t\"rank";
+    let page = |offset, descending| {
+        session.browse_sorted(
+            session.ticket(),
+            "main".into(),
+            table.into(),
+            offset,
+            2,
+            Some(("r\"k".into(), descending)),
+        )
+    };
+    let first = page(0, true).await.unwrap();
+    let second = page(2, true).await.unwrap();
+    assert!(first.has_more && second.has_more);
+    assert_eq!(second.offset, 2);
+    let ids: Vec<_> = first
+        .set
+        .rows
+        .iter()
+        .chain(&second.set.rows)
+        .map(|row| (row[0].as_deref().unwrap(), row[1].as_deref().unwrap()))
+        .collect();
+    // Three rows tied at 10 cross the page boundary. The numeric 2 comes later.
+    assert_eq!(ids, [("a", "2"), ("z", "1"), ("z", "2"), ("a", "7")]);
+    let review = session
+        .review_rows(
+            session.ticket(),
+            Change {
+                namespace: "main".into(),
+                table: table.into(),
+                columns: second.set.columns,
+                rows: vec![second.set.rows[0].clone()],
+                action: Action::Update {
+                    values: vec![(3, Some("edited".into()))],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(outcome.applied, 1, "{outcome:?}");
+    let last = page(4, true).await.unwrap();
+    assert!(!last.has_more);
+    assert_eq!(last.set.rows[0][2], None);
+    let first_asc = page(0, false).await.unwrap();
+    assert_eq!(first_asc.set.rows[0][2], None);
+    let empty = page(20, false).await.unwrap();
+    assert!(empty.set.rows.is_empty() && !empty.has_more);
+    assert_eq!(empty.set.columns, ["tenant", "id", "r\"k", "note"]);
+    let (sets, _) = completed(
+        run(
+            &session,
+            r#"SELECT tenant,id FROM "t""rank" WHERE note='edited'"#,
+        )
+        .await,
+    );
+    assert_eq!(sets[0].rows, [[Some("z".into()), Some("2".into())]]);
+}
+
+#[tokio::test]
+async fn sorted_browse_uses_a_real_rowid_when_sqlite_aliases_are_shadowed() {
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            "CREATE TABLE hits(_ROWID_ TEXT, rowid TEXT, rank INTEGER, v TEXT);
+        INSERT INTO hits VALUES('z','z',2,'first'),('a','a',2,'second'),('a','a',1,'third')",
+        )
+        .await,
+    );
+    for (offset, expected) in ["first", "second", "third"].into_iter().enumerate() {
+        let page = session
+            .browse_sorted(
+                session.ticket(),
+                "main".into(),
+                "hits".into(),
+                offset as u64,
+                1,
+                Some(("rank".into(), true)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.set.rows[0][3].as_deref(), Some(expected));
+    }
+    for missing in [
+        "",
+        "rank\0x",
+        "rank DESC",
+        "oid",
+        "rank\"; DELETE FROM hits; --",
+    ] {
+        assert!(session
+            .browse_sorted(
+                session.ticket(),
+                "main".into(),
+                "hits".into(),
+                0,
+                1,
+                Some((missing.into(), false))
+            )
+            .await
+            .is_err());
+    }
+    let natural = session
+        .browse(session.ticket(), "main".into(), "hits".into(), 0, 20)
+        .await
+        .unwrap();
+    assert_eq!(natural.set.rows.len(), 3);
+}
+
+#[tokio::test]
+async fn stale_sort_names_cannot_turn_into_quoted_constants_after_external_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(&path).await;
+    let other = open(&path).await;
+    let browse = |key: &str| {
+        session.browse_sorted(
+            session.ticket(),
+            "main".into(),
+            "authors".into(),
+            0,
+            1,
+            Some((key.into(), true)),
+        )
+    };
+    let old = browse("name").await.unwrap();
+    assert_eq!(old.set.rows[0][1].as_deref(), Some("Bo"));
+    completed(run(&other, "ALTER TABLE authors RENAME COLUMN name TO label").await);
+    assert!(browse("name").await.is_err());
+    let fresh = browse("label").await.unwrap();
+    assert_eq!(fresh.set.columns, ["id", "label"]);
+    assert_eq!(fresh.set.rows[0][1].as_deref(), Some("Bo"));
+}
