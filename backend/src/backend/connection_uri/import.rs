@@ -113,6 +113,8 @@ impl Parameters {
                 "sslmode"
                     | "passfile"
                     | "sslnegotiation"
+                    | "ssl_min_protocol_version"
+                    | "ssl_max_protocol_version"
                     | "requiressl"
                     | "sslrootcert"
                     | "sslcert"
@@ -298,6 +300,7 @@ fn extended_uri(input: &str) -> Result<Option<Parameters>, String> {
                 | "sslcompression"
                 | "sslnegotiation"
                 | "ssl_min_protocol_version"
+                | "ssl_max_protocol_version"
                 | "sslcertmode"
         ) || (key == "sslrootcert" && value != "system")
             || (key == "hostaddr" && value.contains(','));
@@ -410,6 +413,10 @@ fn jdbc_option(options: &mut Parameters, key: &str, value: String) -> Result<(),
         "channelBinding" => "channel_binding",
         "connectTimeout" => "connect_timeout",
         "sslNegotiation" => "sslnegotiation",
+        // dbunk import aliases. JDBC protocolVersion selects the PostgreSQL
+        // wire protocol and must never be interpreted as a TLS constraint.
+        "sslMinProtocolVersion" | "ssl_min_protocol_version" => "ssl_min_protocol_version",
+        "sslMaxProtocolVersion" | "ssl_max_protocol_version" => "ssl_max_protocol_version",
         "gssEncMode" => "gssencmode",
         "sslmode" => return options.put("sslmode", value.to_ascii_lowercase()),
         "ssl" => {

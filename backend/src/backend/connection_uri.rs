@@ -30,6 +30,8 @@ pub struct ParsedPostgresUri {
     pub load_balance_hosts: Option<String>,
     pub channel_binding: Option<String>,
     pub ssl_negotiation: Option<String>,
+    pub ssl_min_protocol_version: Option<String>,
+    pub ssl_max_protocol_version: Option<String>,
     pub application_name: Option<String>,
     pub connect_timeout_ms: Option<u32>,
     pub keepalive_seconds: Option<u32>,
@@ -86,6 +88,7 @@ pub enum UriError {
     ConflictingAllowOptions,
     InvalidDriverOption,
     InvalidChannelBinding,
+    InvalidProtocolVersion,
 }
 
 impl fmt::Display for UriError {
@@ -114,6 +117,7 @@ impl fmt::Display for UriError {
             }
             Self::ConflictingAllowOptions => "Choose a verifying TLS mode to use a root certificate or server name override",
             Self::InvalidDriverOption => "Invalid or conflicting PostgreSQL URI driver settings",
+            Self::InvalidProtocolVersion => "Use TLSv1.2 or TLSv1.3 in ascending order with sslmode=require, verify-ca or verify-full",
             Self::InvalidChannelBinding => {
                 "Use channel_binding=disable, prefer or require. Required binding needs a TLS-first mode"
             }
@@ -187,6 +191,8 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     let mut load_balance_hosts = None;
     let mut channel_binding = None;
     let mut ssl_negotiation = None;
+    let mut ssl_min_protocol_version = None;
+    let mut ssl_max_protocol_version = None;
     let mut application_name = None;
     let mut connect_timeout_ms = None;
     let mut ignored_params = Vec::new();
@@ -265,6 +271,14 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
             }
             "load_balance_hosts" => {
                 set_unique(&mut load_balance_hosts, value.into_owned())?;
+                continue;
+            }
+            "ssl_min_protocol_version" => {
+                set_unique(&mut ssl_min_protocol_version, value.into_owned())?;
+                continue;
+            }
+            "ssl_max_protocol_version" => {
+                set_unique(&mut ssl_max_protocol_version, value.into_owned())?;
                 continue;
             }
             "sslnegotiation" => {
@@ -362,6 +376,14 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         host = address;
     }
     validate_negotiation(ssl_negotiation.as_deref(), tls_mode)?;
+    // An empty libpq maximum means no ceiling. Normalize only after
+    // duplicate checks so a conflicting second value is still rejected.
+    let ssl_max_protocol_version = ssl_max_protocol_version.filter(|s| !s.is_empty());
+    validate_protocol_versions(
+        ssl_min_protocol_version.as_deref(),
+        ssl_max_protocol_version.as_deref(),
+        tls_mode,
+    )?;
     if tls_mode == Some(DevelopmentTlsMode::Allow)
         && (server_name.is_some()
             || ignored_params
@@ -388,6 +410,8 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         alternate_hosts,
         channel_binding,
         ssl_negotiation,
+        ssl_min_protocol_version,
+        ssl_max_protocol_version,
         application_name: application_name.or(fallback_name),
         connect_timeout_ms,
         host,
@@ -542,6 +566,18 @@ pub fn build_postgres_uri(
     if let Some(choice) = &options.ssl_negotiation {
         option("sslnegotiation", choice);
     }
+    let min = options.ssl_min_protocol_version.as_deref();
+    let max = options
+        .ssl_max_protocol_version
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    validate_protocol_versions(min, max, Some(tls.mode))?;
+    if let Some(value) = min {
+        option("ssl_min_protocol_version", value);
+    }
+    if let Some(value) = max {
+        option("ssl_max_protocol_version", value);
+    }
     if let Some(binding) = options.channel_binding.as_deref() {
         if !matches!(binding, "disable" | "prefer" | "require")
             || (binding == "require"
@@ -604,6 +640,24 @@ pub fn build_postgres_uri(
                     .is_some_and(|path| !path.is_empty()),
         },
     })
+}
+
+fn validate_protocol_versions(
+    min: Option<&str>,
+    max: Option<&str>,
+    mode: Option<DevelopmentTlsMode>,
+) -> Result<(), UriError> {
+    use DevelopmentTlsMode::*;
+    let mode = match mode {
+        Some(Require) => crate::PgTlsMode::Require,
+        Some(VerifyCa) => crate::PgTlsMode::VerifyCa,
+        Some(VerifyFull) => crate::PgTlsMode::VerifyFull,
+        Some(Disable) => crate::PgTlsMode::Disable,
+        Some(Allow) => crate::PgTlsMode::Allow,
+        Some(Prefer) | None => crate::PgTlsMode::Prefer,
+    };
+    crate::postgres::connect_spec::validate_protocol_versions(min, max, mode)
+        .map_err(|_| UriError::InvalidProtocolVersion)
 }
 
 fn validate_negotiation(

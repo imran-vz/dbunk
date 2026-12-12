@@ -1086,3 +1086,74 @@ fn gss_encryption_round_trips_and_does_not_enable_unprotected_uri_import() {
         .contains("SECRET"));
     }
 }
+
+#[test]
+fn tls_version_bounds_survive_secure_imports_and_password_free_export() {
+    let mut profile = input();
+    profile.tls.mode = DevelopmentTlsMode::VerifyFull;
+    profile.driver_options.ssl_min_protocol_version = Some("TLSv1.2".into());
+    profile.driver_options.ssl_max_protocol_version = Some("TLSv1.3".into());
+    let exported = build_postgres_uri(&profile).unwrap();
+    assert!(!exported.omissions.driver_options);
+    let basic = parse_postgres_uri(&exported.uri).unwrap();
+    assert_eq!(basic.ssl_min_protocol_version.as_deref(), Some("TLSv1.2"));
+    assert_eq!(basic.ssl_max_protocol_version.as_deref(), Some("TLSv1.3"));
+    assert!(basic.ignored_params.is_empty());
+    for parsed in [
+        imported(&exported.uri),
+        imported("host=db sslmode=verify-full ssl_min_protocol_version=TLSv1.2 ssl_max_protocol_version=TLSv1.3"),
+        imported("jdbc:postgresql://db/app?ssl=true&sslMinProtocolVersion=TLSv1.2&sslMaxProtocolVersion=TLSv1.3"),
+        parse_postgres_service("[app]\nhost=db\nsslrootcert=system\nssl_min_protocol_version=TLSv1.2\nssl_max_protocol_version=TLSv1.3","app").unwrap()
+    ]{
+        assert_eq!(parsed.tls.mode,DevelopmentTlsMode::VerifyFull);
+        assert_eq!(parsed.driver_options.ssl_min_protocol_version.as_deref(),Some("TLSv1.2"));
+        assert_eq!(parsed.driver_options.ssl_max_protocol_version.as_deref(),Some("TLSv1.3"));
+    }
+    let no_ceiling=imported("postgresql://db/app?sslmode=require&ssl_min_protocol_version=TLSv1.3&ssl_max_protocol_version=");
+    assert_eq!(
+        no_ceiling
+            .driver_options
+            .ssl_min_protocol_version
+            .as_deref(),
+        Some("TLSv1.3")
+    );
+    assert!(no_ceiling.driver_options.ssl_max_protocol_version.is_none());
+}
+
+#[test]
+fn tls_bounds_never_allow_plaintext_fallback_or_weaken_a_named_service() {
+    for query in [
+        "ssl_min_protocol_version=TLSv1.3",
+        "sslmode=disable&ssl_max_protocol_version=TLSv1.2",
+        "sslmode=allow&ssl_min_protocol_version=TLSv1.3",
+        "sslmode=prefer&ssl_min_protocol_version=TLSv1.2",
+        "sslmode=require&ssl_min_protocol_version=TLSv1.1",
+        "sslmode=require&ssl_min_protocol_version=TLSv1.3&ssl_max_protocol_version=TLSv1.2",
+        "sslmode=verify-full&ssl_max_protocol_version=&ssl_max_protocol_version=TLSv1.2",
+        "sslmode=verify-full&ssl_max_protocol_version=SECRET",
+    ] {
+        let uri = format!("postgresql://db/app?{query}");
+        assert!(parse_postgres_uri(&uri).is_err());
+        let error = parse_postgres_connection(&uri).unwrap_err();
+        assert!(!error.contains("SECRET"));
+    }
+    for input in [
+        "host=/var/run/postgresql ssl_max_protocol_version=TLSv1.3",
+        "host=db.example user=ops gssencmode=require ssl_min_protocol_version=TLSv1.3",
+        "jdbc:postgresql://db/app?ssl=true&sslMinProtocolVersion=TLSv1.3&ssl_min_protocol_version=TLSv1.2",
+        "jdbc:postgresql://db/app?ssl=true&protocolVersion=TLSv1.3",
+    ]{assert!(parse_postgres_connection(input).is_err());}
+    let PostgresImport::Service(request) =
+        parse_postgres_connection("service=app ssl_min_protocol_version=TLSv1.2").unwrap()
+    else {
+        panic!()
+    };
+    assert!(request.resolve("[app]\nhost=db\nsslmode=verify-full\nssl_min_protocol_version=TLSv1.3\npassword=SECRET").is_err());
+    let mut profile = input();
+    profile.tls.mode = DevelopmentTlsMode::Allow;
+    profile.driver_options.ssl_max_protocol_version = Some("TLSv1.3".into());
+    assert_eq!(
+        build_postgres_uri(&profile).unwrap_err(),
+        UriError::InvalidProtocolVersion
+    );
+}

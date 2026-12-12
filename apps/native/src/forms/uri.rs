@@ -177,6 +177,14 @@ impl Form {
                 options.ssl_negotiation.unwrap_or_default(),
             ),
             (
+                "pg-min-protocol",
+                options.ssl_min_protocol_version.unwrap_or_default(),
+            ),
+            (
+                "pg-max-protocol",
+                options.ssl_max_protocol_version.unwrap_or_default(),
+            ),
+            (
                 "channel-binding",
                 options.channel_binding.unwrap_or_default(),
             ),
@@ -332,6 +340,14 @@ impl Form {
             ("pg-passfile", String::new()),
             ("pg-kerberos", "postgres".into()),
             ("pg-negotiation", parsed.ssl_negotiation.unwrap_or_default()),
+            (
+                "pg-min-protocol",
+                parsed.ssl_min_protocol_version.unwrap_or_default(),
+            ),
+            (
+                "pg-max-protocol",
+                parsed.ssl_max_protocol_version.unwrap_or_default(),
+            ),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
             ("user", parsed.user),

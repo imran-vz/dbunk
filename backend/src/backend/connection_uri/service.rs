@@ -140,6 +140,11 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "options",
             _,
         ) => Ok(()),
+        ("ssl_min_protocol_version", "TLSv1.2" | "TLSv1.3")
+        | ("ssl_max_protocol_version", "" | "TLSv1.2" | "TLSv1.3") => Ok(()),
+        ("ssl_min_protocol_version" | "ssl_max_protocol_version", _) => {
+            Err("Use TLSv1.2 or TLSv1.3 for PostgreSQL TLS versions")
+        }
         // These settings already match the native driver.
         ("sslnegotiation", "postgres" | "direct")
         | ("sslsni", "1")
@@ -147,7 +152,6 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
         | ("gssdelegation", "0")
         | ("gsslib", "gssapi")
         | ("sslcompression", "0")
-        | ("ssl_min_protocol_version", "TLSv1.2")
         | ("sslcertmode", "allow" | "disable")
         | ("replication", "0" | "false" | "off" | "no") => Ok(()),
         ("client_encoding", name)
@@ -404,6 +408,14 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
     let ssl_negotiation = get("sslnegotiation");
     super::validate_negotiation(ssl_negotiation, Some(tls.mode))
         .map_err(|_| "Direct TLS needs sslmode=require, verify-ca or verify-full")?;
+    let ssl_min_protocol_version = get("ssl_min_protocol_version");
+    let ssl_max_protocol_version = get("ssl_max_protocol_version").filter(|s| !s.is_empty());
+    super::validate_protocol_versions(
+        ssl_min_protocol_version,
+        ssl_max_protocol_version,
+        Some(tls.mode),
+    )
+    .map_err(|error| error.to_string())?;
     let channel_binding = get("channel_binding");
     if !matches!(
         channel_binding,
@@ -479,6 +491,8 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             load_balance_hosts: load_balance_hosts.map(str::to_owned),
             channel_binding: channel_binding.map(str::to_owned),
             ssl_negotiation: ssl_negotiation.map(str::to_owned),
+            ssl_min_protocol_version: ssl_min_protocol_version.map(str::to_owned),
+            ssl_max_protocol_version: ssl_max_protocol_version.map(str::to_owned),
             application_name: get("application_name").map(str::to_owned),
             connect_timeout_ms,
             keepalive_seconds: get("keepalives_idle").map(seconds).transpose()?,
