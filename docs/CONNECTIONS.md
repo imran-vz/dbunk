@@ -46,7 +46,7 @@ Service timeouts use seconds. The form uses milliseconds. Review the imported fi
 
 To use an explicit [PostgreSQL password file](https://www.postgresql.org/docs/current/libpq-pgpass.html), choose **Use password file** and select the file. A pasted `passfile` path needs this selection before testing or saving. The app uses the first matching host, port, database and user entry. Put exact entries before wildcards. The file must belong to your user, have mode `0600` or `0400` and be a regular file up to 1 MiB. Symlinks are refused. A Unix socket entry matches the configured directory or a wildcard.
 
-Saving this mode removes the stored login password. A missing file or match stops that login. No ambient file is consulted. Use a dedicated PostgreSQL connection without SSH, a simultaneous Kerberos ticket or an inline password. Backup and restore require TCP with this option.
+Saving this mode removes the stored login password. A missing file or match stops that login. No ambient file is consulted. Use a dedicated PostgreSQL connection without SSH, a simultaneous Kerberos ticket or an inline password. Backup and restore require TCP with this option. Single-host SQLx metadata reads use a fresh login each time so file changes take effect on the next acquisition.
 
 Use the absolute socket directory as Host for a local Unix socket. Choose **Disable** and remove TLS fields, SSH and alternate hosts. Port selects the socket filename.
 
@@ -60,7 +60,20 @@ This is a narrower fallback than [libpq Allow](https://www.postgresql.org/docs/c
 
 Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH.
 
-**Kerberos ticket** uses the active macOS ticket for mutual GSSAPI authentication on the dedicated driver. Enter the PostgreSQL user, the full DNS name and the service name (usually `postgres`). The connection requires Verify full, a single direct host and a matching service principal. Leave the password, client certificate and hostname override empty. You can supply a trusted root. Switching to ticket authentication removes the saved password. Use another profile for SQLx pool operations and backup or restore. Required SCRAM channel binding and GSS transport encryption are separate features and cannot be combined with this mode.
+**Kerberos ticket** uses your current macOS ticket on a dedicated connection. Enter your PostgreSQL user, one fully qualified DNS host and the Kerberos service name (usually `postgres`). Leave the password, client certificate, SSH and hostname override empty. Saving in this mode removes the stored password.
+
+By default, Kerberos uses **Verify full** TLS. To use [GSSAPI encryption](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-GSSAPI), select **Use GSS encryption**. This requires mutual authentication and encrypted messages in both directions, including a new encrypted connection for cancellation. A refusal ends the attempt. For imports, select both switches before pasting `gssencmode=require`. Omit `sslmode` or set it to `disable`. SQLx, backup and restore do not support Kerberos profiles.
+
+### Debug a PL/pgSQL routine
+
+The server needs [pldebugger](https://github.com/EnterpriseDB/pldebugger) preloaded and the `pldbgapi` extension in the `public` schema. The app does not install either. Check that you have permission to debug the routine. Use two session-bound query tabs on the same database and login, both in autocommit mode. A breakpoint pauses the target, which can keep locks open.
+
+1. In the target tab, choose **Query → PL/pgSQL debugger → List routines and target PID**. Note the PID and the routine OID.
+2. In a second tab, choose **Listen for routine**, enter both numbers and click **Listen for routine**. Check the returned target and session ID. An empty result means no matching target was armed.
+3. Choose **Wait for target** in the debugger tab. Run the routine in the target tab. Execution stops on entry.
+4. Use **Step into**, **Step over**, **Variables**, **Call stack** or **Select frame**. **Source lines** numbers the routine body. **Set breakpoint** and **Remove breakpoint** take the routine OID and line number. **Continue** resumes execution.
+
+Keep both tabs connected. The debugger handle lives on the PostgreSQL backend. Reconnects require a new listener. To stop waiting, cancel the query. Check the target tab for the final result, including after the debugger reports that the target disconnected.
 
 ## MySQL and MariaDB
 
@@ -71,6 +84,10 @@ If a server requires the `mysql_clear_password` authentication plugin, choose **
 Use **Randomize host order** to distribute new connections across candidates. **Target** accepts `any`, `read-only` or `read-write`. For example, `mysql://db1.example,db2.example:3307/orders?load_balance_hosts=random&target_session_attrs=read-only` chooses a server whose global read-only setting is on. Role selection is checked at login. It does not continuously track role changes or enforce permissions.
 
 Authentication or TLS failure stops the search. User statements are never replayed. For routing, use direct TCP without a Unix socket or SSH. Seed jobs remember the reviewed server address and recheck the requested role before writing. If that server is unavailable, review a new seed job. Read-only targets cannot accept seeds. Older pooled operations refuse routing options they cannot enforce.
+
+**Connect timeout** covers the SSH route, host selection, login and startup. Enter 100 to 120,000 milliseconds. The default is 10 seconds. **Statement timeout** uses milliseconds. MySQL applies [max_execution_time](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_max_execution_time) to eligible read-only SELECTs. MariaDB uses [max_statement_time](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/system-variables/aborting-statements) in fractional seconds. Set this to zero to disable the server statement limit. Idle, server read and server write timeouts use seconds. They control individual server waits. A complete result transfer can take longer.
+
+For example, `mysql://db.example/orders?connectTimeoutMs=8000&statementTimeoutMs=12500&wait_timeout=600&net_read_timeout=30&net_write_timeout=60`. JDBC imports also accept `connectTimeout` in milliseconds.
 
 Use a matching UTF-8 character set and collation. Session settings include a time zone such as `+05:30`, a comma-separated SQL mode such as `STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION`, transaction isolation and the InnoDB lock wait in seconds. Some SQL modes restrict visual schema editing. Seed jobs apply their own strict session settings.
 
@@ -94,15 +111,23 @@ Leave **Source cipher options** empty for SQLCipher defaults. To read an older f
 [{"schema":"archive","path":"/absolute/path/archive.sqlite","key":"passphrase"}]
 ```
 
-Omit `key` or use `main` to inherit the main file's key. Choose `plain` for an unencrypted file or `passphrase` or `raw` for a separate key. Enter all separate keys in **Attachment keys** as a JSON object such as `{"archive":"your passphrase"}`. Keep passwords out of **Attachments**. A blank key field reuses saved values only for the same schema, path and key type. The app removes the saved key when you remove the attachment. Custom compatibility and KDF overrides apply to the main database only.
+Omit `key` or use `main` to inherit the main file's key. Choose `plain` for an unencrypted file or `passphrase` or `raw` for a separate key. Enter all separate keys in **Attachment keys** as a JSON object such as `{"archive":"your passphrase"}`. Keep passwords out of **Attachments**. A blank key field reuses saved values only when all attachment settings match. The app removes the saved key when you remove the attachment. For a live SQLCipher 4 attachment with a nonstandard iteration count, add `"kdfIter":17000` next to `"key":"passphrase"`. Use the file's actual count, between 1 and 10,000,000. All other settings must match SQLCipher 4 defaults.
+
+For legacy formats or custom page sizes, specify a **read-only snapshot**. For example, `{"schema":"legacy","path":"/data/old.db","key":"passphrase","snapshot":{"compatibility":3}}`. The snapshot accepts the source cipher options listed above. For a raw key, set `"key":"raw"` and `"rawKey":true` inside its snapshot settings. Opening the connection makes a private encrypted logical copy. Allow enough temporary disk space for it. Reconnect to see changes in the original file. To edit the original, open it as the main database with its cipher settings.
 
 Read-only sessions open attachments read-only. TLS does not apply to these local files.
+
+### Trusted SQLite extensions
+
+An extension runs native code with the app's permissions when you test or open the connection. Use only libraries you trust. In **Trusted extensions**, enter a JSON array with an absolute path and the 64 hexadecimal digits of the SHA-256 you verified for each file. You can add `"entryPoint":"sqlite3_extension_init"` to specify an initializer. On macOS, `shasum -a 256 /path/to/library.dylib` prints the file digest.
+
+The app checks up to eight libraries, 64 MiB combined, and loads a private copy of the verified bytes. Libraries that depend on sibling files through relative paths may fail to load. Updating the library requires a new digest. SQLite's SQL `load_extension()` function stays disabled.
 
 ## ClickHouse
 
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
-Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. TCP decodes native JSON, Dynamic and Variant values, including nested arrays, maps, tuples, enums and timestamps in shared storage. If the server uses a nested type that the decoder cannot read, try `output_format_native_write_json_as_string=1` or HTTP. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
+Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. TCP decodes common aggregate states as JSON objects. For example, an average retains its sum and count. To get the final result instead, use `finalizeAggregation(column)`. TCP also decodes native JSON, Dynamic and Variant values, including nested arrays, maps, tuples, enums and timestamps in shared storage. If the server uses a nested type that the decoder cannot read, try `output_format_native_write_json_as_string=1` or HTTP. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
 
@@ -111,6 +136,8 @@ For standalone access, enter the host, port, optional ACL user, password and dat
 For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel port, enter the service name and use the separate Sentinel credentials. The database credentials belong to the primary. The primary must allow `ROLE`. When the primary changes, the client refreshes its connections and withholds the pending command. Check the outcome before sending it again.
 
 For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts separated by commas. Every advertised primary must be reachable. Key scans span primaries. A topology change can invalidate a scan and require a restart. Server commands run on one node. Transactions and multi-key writes must stay in one hash slot. Use a shared hash tag such as `{order:42}` for related keys. Cross-slot `MGET` and `EXISTS` require confirmation and can see different points in time. The limit is 64 slots. `MGET` also needs `STRLEN` permission. The client can follow one verified redirect for supported commands. It never retries a write after an ambiguous network failure.
+
+For an existing stream, choose **Append entry** and enter ordered JSON string pairs such as `[["kind","paid"],["tag","one"],["tag","two"]]`. Review the generated `XADD` command. Redis assigns the entry ID and keeps the current expiry. The editor never trims the stream or recreates a missing key. Refresh and review again if another writer changes the stream.
 
 The key inspector shows up to 200 recent time-series samples, newest first. For Bloom and Cuckoo filters you can add a new item. For count-min sketches you can increment a count by 1 to 1,000,000. Top-K accepts positive increments up to 100,000 for an already ranked item. The sketch depth can lower this limit. A t-digest accepts a finite observation. Review the command before applying. The server rechecks the observed item, module settings, counters and expiry. A replacement key with identical observed state can be indistinguishable. These edits never create a missing key.
 
@@ -132,9 +159,9 @@ Set application name, language, date order, transaction isolation and lock timeo
 
 ### Always Encrypted
 
-Use **Always Encrypted** to access encrypted columns with the [Microsoft JDBC driver](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver). This option starts a separate Java process per session and needs a local JDK 17 or newer. The app includes the driver. Use a direct SQL login, a fixed TCP port and verified TLS. Choose a local JKS or PKCS#12 keystore, its password and one trusted RSA key alias. The private key and store must use the same password. Replacing the keystore requires fresh credentials.
+Use **Always Encrypted** to access encrypted columns with the [Microsoft JDBC driver](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver). This option starts a separate Java process per session and needs a local JDK 17 or newer. The app includes the driver. Choose SQL login, a Microsoft Entra token, Azure CLI or Azure VM managed identity. Use a fixed TCP port and direct verified TLS without redirection. Entra tokens go to JDBC through a private pipe. Kerberos is unavailable with Always Encrypted. Choose a local JKS or PKCS#12 keystore, its password and one trusted RSA key alias. The private key and store must use the same password. Replacing the keystore requires fresh credentials.
 
-To use **Azure Key Vault** instead, clear the keystore fields, enter the tenant UUID and pin a specific key version using `https://<vault>.vault.azure.net/keys/<name>/<version>`. The app uses Azure CLI for that tenant when JDBC requests a key operation. The key must permit signature verification and key unwrapping. The database cannot choose a different key URL. Rotation requires editing the connection. The token stays outside the Java helper.
+To use **Azure Key Vault** instead, clear the keystore fields, enter the tenant UUID and pin a specific key version using `https://<vault>.vault.azure.net/keys/<name>/<version>`. The app uses Azure CLI for that tenant when JDBC requests a key operation. The key must permit signature verification and key unwrapping. The database cannot choose a different key URL. Rotation requires editing the connection. The vault token stays outside the Java helper and is separate from the database login.
 
 For a VBS enclave, supply your trusted **Enclave attestation URL (HGS)** using `https://<host>/Attestation`. The JVM must trust that service. The app does not fall back to unattested operation. Azure Attestation and managed identity for vault access are unavailable. These integrations have local protocol tests. Verify your vault and attestation service before relying on them.
 
@@ -149,6 +176,14 @@ Each value must be a string or an explicit JSON null. Types include `int`, `bigi
 Parameter values are visible during review and clear after the run. Keep them out of SQL text and query history. Results and exports can include decrypted data. The grid does not edit encrypted columns. Vault providers, Windows certificate stores and secure enclave workflows are unavailable.
 
 ## Cassandra
+
+Use **Connections per host** for a pool of 1 to 16 connections. Connect and schema agreement timeouts accept 100 to 120,000 ms. The request timeout accepts 100 to 300,000 ms per request or page. Leave a setting blank to keep the driver or app default. Schema metadata accepts `none`, `basic` or `full`. Larger clusters can take longer to discover with full metadata.
+
+**Routing** accepts `local` for a selected datacenter or an Astra bundle. Use `failover` with an explicit datacenter, a non-local consistency such as `QUORUM`, and `SERIAL` for conditional writes. Bundles do not support this override. Contact points must be trusted before discovery.
+
+**Read policy** defaults to `none`. Choose `retry` to use the driver's retry policy for generated reads, or `speculative` to allow one additional coordinator request when a read is slow. This can increase cluster load. The app never applies either policy to user CQL or edits.
+
+For example, `cassandras://db.example/orders?poolSize=2&requestTimeoutMs=10000&schemaMetadata=basic&readPolicy=retry`. Other import keys include `connectTimeoutMs`, `schemaAgreementMs` and `routing`.
 
 List contact points as `cql-a.example,cql-b.example:9042`. Set the keyspace, local datacenter, optional rack, consistency and serial consistency. Page size ranges from 1 to 5000 rows. TCP keepalive uses seconds. Choose LZ4, Snappy or no compression.
 
@@ -177,7 +212,8 @@ For larger inputs use **Review file**. The app checks the complete CSV or TSV, i
 The file path supports up to 50 million rows and 8 GiB before and after decompression. The temporary review is limited to 16 GiB and 100,000 batches. The driver rechecks the target schema and SQL before each batch. **Stop after current batch** lets the in-flight operation finish. Earlier confirmed batches stay committed. Check the server before retrying an interrupted write.
 
 - SQLite and MySQL use a guarded transaction per batch. Finish any open transaction first. MySQL requires InnoDB.
-- SQL Server and Cassandra apply one statement per row. Earlier confirmed writes stay committed if a later one fails. Reload after a conflict. Cassandra uses conditional writes and refuses updates that could recreate a missing row.
+- SQL Server runs each multi-row review in one transaction. A conflict rolls back that batch, including the rows processed before the conflict. Finish any open transaction and disable implicit transactions first. If the server does not acknowledge a commit, check the stored rows before retrying.
+- Cassandra applies one conditional statement per row. Earlier confirmed writes stay committed if a later one fails. Reload after a conflict. The editor refuses updates that could recreate a missing row.
 - ClickHouse editing requires an eligible local MergeTree table with a stable UUID. Review and apply check for a single match. A concurrent writer can still change the match before a mutation runs. ClickHouse cannot roll these changes back. Confirmed insert batches stay committed if the next one fails.
 
 In SQL Server or Cassandra **Structure**, choose a column or index operation to open an editable statement in a query tab. SQL Server can also rename a table. Cassandra only permits renaming primary key columns. Review the draft and run it explicitly.
@@ -208,6 +244,6 @@ In **Export**, choose **Structure**. Leave **Table names** blank to pin the curr
 
 Open the destination table and choose **Compare structure**. A single pin compares with the current table, even when the names differ. With several pinned tables, a blank destination list reads the same names from the current namespace. You can also supply a different list. A failed catalog read stops the comparison. Tables in only one list need manual review.
 
-**Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. The preview also suggests widening eligible PostgreSQL `varchar` and SQL Server `varbinary` columns. For PostgreSQL `numeric` and SQL Server `decimal` or `numeric`, it can increase precision while keeping the scale fixed. Widening requires matching column positions and excludes keys, computed values and defaults. Eligible additions include simple indexes across all six tabular engines, selected CHECK constraints, PostgreSQL and SQL Server UNIQUE constraints, and PostgreSQL or MySQL foreign keys to an unchanged primary key in the selection. Include both tables on both sides. Cascades, expression indexes and partial indexes require manual review. Check for name conflicts outside the selection, existing rows, dependencies and locking before running any change. The preview never runs SQL. Each table can hold 4 MiB of metadata, with up to 16 MiB on each side. The report and script together can use 8 MiB. Cross-engine comparisons focus on columns and available primary keys. Catalog reads may reflect different points in time.
+**Preview migration** can suggest eligible nullable columns within the same dialect, including PostgreSQL arrays and Cassandra collections. Supported literal defaults include numbers, booleans and quoted strings where the catalog preserves the type. The preview can also set a missing literal default on an existing PostgreSQL, MySQL or SQL Server column. The preview also suggests widening eligible PostgreSQL `varchar` and SQL Server `varbinary` columns. For PostgreSQL `numeric` and SQL Server `decimal` or `numeric`, it can increase precision while keeping the scale fixed. Widening requires matching column positions and excludes keys, computed values and defaults. Eligible additions include simple indexes across all six tabular engines, selected CHECK constraints, PostgreSQL and SQL Server UNIQUE constraints, and PostgreSQL or MySQL foreign keys to an unchanged primary key in the selection. Include both tables on both sides. PostgreSQL previews also recognize additional index methods and simple partial predicates. Cascades, expression indexes, function defaults and ambiguous expressions require manual review. Check for name conflicts outside the selection, existing rows, dependencies and locking before running any change. The preview never runs SQL. Each table can hold 4 MiB of metadata, with up to 16 MiB on each side. The report and script together can use 8 MiB. Cross-engine comparisons focus on columns and available primary keys. Catalog reads may reflect different points in time.
 
 [Coverage and limitations](adapter-coverage.html) · [Local driver checks](LOCAL_CHECKS.md#disposable-adapter-checks)

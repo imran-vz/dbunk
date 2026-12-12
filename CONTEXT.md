@@ -22,14 +22,21 @@ kept until the native equivalents are documented.
   PostgreSQL Allow tries plaintext first. Only an initial access rejection
   can trigger one encrypted retry on the selected address. SQLx operations
   refuse this mode.
-  GSSAPI authentication uses a macOS Kerberos ticket over Verify full.
+  Kerberos uses a macOS ticket over verified TLS or mandatory GSS
+  encryption. A GSS session also encrypts cancellation requests. PostgreSQL
+  password files are matched per endpoint. SQLx reads a fresh credential
+  for each acquisition and keeps that connection out of the shared cache.
   SQL Server strict mode requires verified TLS before PRELOGIN. Always
-  Encrypted uses a separate JDBC session with a pinned local keystore or versioned Azure Key Vault key. Its
+  Encrypted uses SQL or Entra authentication on a separate JDBC session
+  with a pinned local keystore or versioned Azure Key Vault key. Its
   bound values are ephemeral and participate in the review digest.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
   ClickHouse supports HTTP and native TCP, both with optional verified TLS.
   Redis, SQL Server and Cassandra have explicit TLS and verification switches.
-  SQLite supports private in-memory sessions and local files with optional SQLCipher encryption. Each attached file can inherit the main key, use a separate key or remain plaintext. Certificate fields
+  SQLite supports private in-memory sessions and local files with optional SQLCipher encryption. Each
+  attachment can inherit the main key, use a separate key or remain
+  plaintext. Legacy cipher formats can use an encrypted read-only snapshot.
+  Trusted SQLite extension metadata pins the library digest. Certificate fields
   contain file paths. See [native coverage](docs/adapter-coverage.html).
 - **Managed Server** — a local database server that dbunk itself
   provisioned and whose lifecycle dbunk owns (create, start, stop,
@@ -111,8 +118,12 @@ kept until the native equivalents are documented.
   invalidates that review. An interrupted stream retires the session.
   Stopping a request cannot guarantee that the server rolled a write back.
   A reviewed grid change targets one base table. It checks key metadata
-  and guards updates and deletes against the original data. If a later
-  write fails, previously confirmed rows stay committed.
+  and guards updates and deletes against the original data. SQL Server
+  confirms multi-row edits only after commit. Cassandra confirms each row
+  independently, so the confirmed prefix survives a later conflict.
+- **Debugger session** is a PL/pgSQL listener owned by a dedicated query
+  tab's backend process. It targets a routine and one other backend PID
+  belonging to the same login and database. Reconnecting drops the handle.
 - **Pinned result** is one in-memory copy of a completed selection or
   retained grid. Compare matches exact, non-null keys. A destination can
   stage the pin as an editable insert, subject to its own write policy.

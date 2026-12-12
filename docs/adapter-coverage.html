@@ -15,37 +15,37 @@ li{padding-bottom:6px}ol{padding-left:21px}footer{font-size:12px;border-top:1px 
 </style></head><body><main>
 <h1>Native database support</h1>
 <p>All seven engines support connection import, browsing and commands. On eligible tables, review edits, export data, compare up to 64 tables per side, check files by key and generate INSERT scripts.</p>
-<p>December 12, 2026 · macOS pre-alpha. Managed deployments and production-scale workloads still need verification.</p>
+<p>December 13, 2026 · macOS pre-alpha. Managed deployments and production-scale workloads still need verification.</p>
 <table><thead><tr><th>Engine</th><th>In the app</th><th>Still missing or limited</th></tr></thead><tbody>
 <tr><th>PostgreSQL<a href="https://www.postgresql.org/docs/current/libpq-connect.html">libpq options</a></th>
-<td>Six TLS modes, direct TLS with PostgreSQL ALPN, certificates, SSH, Unix sockets, host selection by role, SCRAM channel binding, explicit password files and macOS Kerberos. URI, JDBC, libpq keyword and service import. Transactions, schema changes, plans, backup and restore.<span>TCP 5432</span></td>
-<td>Allow tries plaintext first. SQLx rejects direct TLS and password files. Kerberos requires direct, verified TLS and a dedicated session. No GSS transport encryption, full libpq service support or PL/pgSQL debugger.</td></tr>
+<td>Six TLS modes, direct TLS, SSH, sockets, role selection, channel binding, password files and macOS Kerberos over TLS or GSS. JDBC, URI and libpq imports. Transactions, plans, backups and PL/pgSQL debugging.<span>TCP 5432</span></td>
+<td>Allow tries plaintext first. SQLx lacks direct TLS, GSS and alternate hosts. Debugging requires pldbgapi in public and two session-bound tabs.</td></tr>
 <tr><th>MySQL<a href="https://dev.mysql.com/doc/refman/8.4/en/connection-options.html">Connection options</a></th>
-<td>TCP, sockets, SSH, randomized hosts, read-only or writable targets, five TLS modes, client certificates and optional mysql_clear_password with verified TLS. UTF-8 charset, collation, time zone, SQL mode, isolation and lock wait. Schema editing, cancellation and InnoDB edits.<span>TCP 3306</span></td>
+<td>TCP, sockets, SSH, randomized hosts, read-only or writable targets, five TLS modes, client certificates and optional mysql_clear_password with verified TLS. UTF-8, collation, time zone, SQL mode, isolation, lock waits, connect, statement and network timeouts. Schema editing, cancellation and InnoDB edits.<span>TCP 3306</span></td>
 <td>Preferred permits plaintext. Role checks run only at login. Seeds pin the reviewed address and refuse read-only targets. No arbitrary authentication plugins or non-UTF-8 client encodings.</td></tr>
 <tr><th>SQLite<a href="https://sqlite.org/pragma.html">Pragmas</a></th>
-<td>Open or create a file, or use :memory: for a private temporary database. SQLCipher passphrase or raw key, page size, compatibility, iterations and hash settings, public header and external salt, separate attachment keys, encrypted or plaintext copies, read-only access, foreign keys, busy timeout, cache and memory mapping. Scripts, schema changes, sorted pages and transactional grid edits.</td>
-<td>Local files do not use TLS. Key changes create a copy with independent cipher settings. Attachments use default cipher settings. No custom extensions.</td></tr>
+<td>Files or private memory databases. SQLCipher with raw keys, salts, public headers and separate attachment keys. Verified extensions, encryption copies, cache settings, scripts and transactional edits.</td>
+<td>Local files do not use TLS. Attachments with legacy formats require read-only snapshots. Extensions require trusted SHA-256 pins and run native code.</td></tr>
 <tr><th>ClickHouse<a href="https://clickhouse.com/docs/interfaces/http">HTTP interface</a></th>
 <td>HTTP or native TCP, JDBC import, optional verified TLS, custom CA, client identity, hostname override, SSH, persistent HTTP sessions and query settings. Browse tables, views and dictionaries. Inspect mutations, replicas, parts and queries. Edit local MergeTree tables. Preserve wide integers, exact decimals and timestamp precision.<span>HTTP 8123 / 8443 · TCP 9000 / 9440</span></td>
-<td>TCP accepts INSERT SELECT and typed VALUES including maps, arrays and tuples. Native JSON, Dynamic and Variant are supported. Opaque types and aggregate states may require a cast or HTTP. Settings are allowlisted. Concurrent writers can race a mutation. No rollback.</td></tr>
+<td>TCP reads native JSON, Dynamic, Variant and common aggregate states. Other states need a cast or finalization. Query settings are allowlisted. Mutations can race other writers and cannot roll back.</td></tr>
 <tr><th>Redis<a href="https://redis.io/docs/latest/develop/clients/redis-py/connect/">Connection modes</a></th>
-<td>ACL and password login, TLS or plaintext, custom CA, client identity, SSH or Unix socket for standalone, RESP2 or RESP3. RedisJSON and time-series edits, Bloom and Cuckoo filters, count-min, Top-K and t-digest additions. Sentinel primary checks, Cluster slot routing, scans across primaries, verified redirects and cross-slot MGET and EXISTS.<span>Standalone 6379 · Sentinel 26379</span></td>
+<td>ACLs, TLS, client identity, SSH, sockets, RESP2/3, Cluster and Sentinel. Reviewed JSON, time series, stream appends, filters, count-min, Top-K and t-digest. Cross-slot MGET and EXISTS.<span>Standalone 6379 · Sentinel 26379</span></td>
 <td>Cluster uses DB 0. Cross-slot reads require confirmation and can see different points in time. Writes require one slot. Module previews require command access. Top-K increments require an existing ranked item. Time-series edits exclude compaction and changes that would expire or skip samples.</td></tr>
 <tr><th>SQL Server<a href="https://learn.microsoft.com/en-us/sql/connect/ado-net/connection-string-syntax">Connection options</a></th>
-<td>SQL login, Entra token, Azure CLI, VM managed identity, Kerberos, redirection, named instances and SSH. Plaintext, TLS, CA bundles, TDS 8 strict encryption and Always Encrypted with bound parameters. GO batches, locks and permissions.<span>TCP 1433 · Browser UDP 1434</span></td>
-<td>Always Encrypted needs JDK 17+, SQL login and a local key alias or versioned Azure Key Vault key. Enclave attestation supports HGS. Cloud access needs deployment testing. CLI and VM identity require direct public Azure SQL.</td></tr>
+<td>SQL and Entra logins, CLI, managed identity, Kerberos, redirection, named instances and SSH. TLS, plaintext, TDS 8 strict encryption, Always Encrypted, GO batches and transactional edits.<span>TCP 1433 · Browser UDP 1434</span></td>
+<td>Always Encrypted requires JDK 17+, verified direct TCP and a local or pinned vault key. HGS and cloud sign-in need deployment checks. No Kerberos or redirects with encrypted columns.</td></tr>
 <tr><th>Cassandra<a href="https://docs.rs/scylla/latest/scylla/client/session_builder/type.SessionBuilder.html">Driver options</a></th>
-<td>Contact points, DNS SNI, Astra secure connect bundles, peer mapping, datacenter, rack, consistency and compression. Anonymous or password login, TLS, client certificates, plaintext, single-host SSH, conditional writes, nested collections, tuples, vectors and user-defined types.<span>CQL 9042</span></td>
-<td>Translated IPs need a shared verified name. Bundles support up to 1 MiB and refresh discovery on reconnect. No automatic SSH forwarding for peers. Frozen keys support guarded edits. Lossy or ambiguous keys remain read-only.</td></tr>
+<td>Contact points, SNI, Astra bundles, peer mapping, datacenter routing, pools, timeouts, consistency, read policies and compression. TLS, plaintext, client certificates, SSH, conditional writes and nested types.<span>CQL 9042</span></td>
+<td>Translated IPs need a shared verified name. Bundles refresh on reconnect. SSH supports a single host. Retry and speculation are limited to generated reads. Ambiguous keys remain read-only.</td></tr>
 </tbody></table>
 <h2>What the tests cover</h2>
 <p>Local fixtures cover PostgreSQL 18, MySQL 8.4, MariaDB 11.4, Redis 7, ClickHouse 25.8, SQL Server 2022 and 2025 Developer and Cassandra 5.0. All network engines passed plaintext and verified TLS checks. PostgreSQL, MySQL, ClickHouse, Cassandra and Redis passed mutual TLS checks and rejected missing client certificates. SQLite tests cover temporary sessions, encrypted files, wrong keys and read-only attachments.</p>
-<p>Redis tests cover Cluster, Sentinel failover and conflicting JSON and time-series edits. SQLite, MySQL and ClickHouse tests import 10,001 rows. SQL Server tests exercise encrypted values and a local vault simulation. Astra discovery, Kerberos and Azure VM metadata use local simulations.</p>
+<p>Local tests cover debugger stepping, Redis failover, SQL Server rollback and 10,001-row imports on SQLite, MySQL and ClickHouse. Vault operations, Astra discovery, Kerberos and Azure VM metadata use simulations.</p>
 <h2>Before switching clients</h2>
 <ol>
 <li>Check authentication, SSH, failover and cancellation on disposable servers.</li>
-<li>Check large binaries, decimals, time zones and composite keys. SQL Server and Cassandra stop at the first failed row. ClickHouse stops at the first failed batch. Earlier confirmed rows stay committed.</li>
+<li>Check large binaries, decimals, time zones and composite keys. Earlier import batches stay committed after a later failure. Cassandra commits by row.</li>
 <li>Check the workflows you rely on in <a href="https://docs.tableplus.com/">TablePlus</a> and <a href="https://dbeaver.com/docs/dbeaver/">DBeaver</a>. Migration previews cover selected columns, indexes and constraints. Use Review file for imports above the 1 MiB editor limit. It stages encrypted batches.</li>
 </ol>
 <footer>SQL Server and Cassandra tabs share a session per connection. SQL Server allows 64 batches including GO repetitions. Interactive results are bounded to 10,000 rows and 32 MiB per request. A driver may allocate a value before the display limit applies. Check the server before retrying an interrupted write.</footer>

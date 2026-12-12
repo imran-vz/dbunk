@@ -4,16 +4,16 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-All six tabular engines support reviewed edits and whole-table export. The shared grid stages large CSV and TSV imports, including gzip, in encrypted batches. PostgreSQL has its own transfer workflow. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, time series, filters and sketches.
+All six tabular engines support reviewed edits and whole-table export. The shared grid stages large CSV and TSV imports, including gzip, in encrypted batches. PostgreSQL has its own transfer workflow. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, streams, time series, filters and sketches.
 
-Connection options include PostgreSQL password files, direct TLS and macOS Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite can change encryption by copying into a new file.
+Connection options include PostgreSQL password files, direct TLS, macOS Kerberos and GSS encryption, MySQL host and role selection, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
 
 ### Remaining compatibility work
 
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
-- PostgreSQL SQLx pooling still has driver limits. GSS transport encryption and a PL/pgSQL debugger are unavailable. MySQL requires UTF-8 and supported driver authentication.
-- Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. Large imports commit by batch. SQL Server and Cassandra commit by row.
-- Custom SQLCipher settings apply to the main file and copy source. SQLite attachments still use default cipher settings. ClickHouse leaves opaque types and aggregate states to explicit casts or HTTP. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
+- PostgreSQL SQLx pooling still lacks direct TLS, GSS, required channel binding and alternate-host routing. Debugging requires a session-bound connection and pldbgapi in public. MySQL requires UTF-8 and supported driver authentication.
+- Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. SQL Server rolls back an entire reviewed batch on conflict. Larger imports still commit by batch. Cassandra commits by row.
+- SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse needs explicit casts or finalization for opaque and unsupported aggregate states. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
 
 ## Historical PostgreSQL baseline
 
@@ -84,7 +84,7 @@ Today: schemas → tables + views + the items below.
 - ✅ EXPLAIN / EXPLAIN ANALYZE plan visualizer (tree + cost, JSON + text)
 - ✅ SQL templates / snippets library (toolbar dropdown)
 - 🟡 Bind variables — `:name` values are substituted into the SQL text as literals (`src/lib/bind-variables.ts`); the match is not string-, comment-, or slice-aware. The backend for driver-bound parameters is built in [Plan 023](https://github.com/imran-vz/dbunk/blob/3e66b65537bbddc18232d8726fb2989b8650c406/plans/023-query-session-bound-parameters-and-row-limit.md) (dark, done at `645417c`); the editor switches over in a later activation plan.
-- ❌ PL/pgSQL debugger (breakpoints, step, variable inspect)
+- ✅ Native PL/pgSQL debugger with breakpoints, stepping and variable inspection via pldbgapi
 - ❌ Visual query builder
 - ✅ SQL formatting (Format toolbar button + Cmd/Ctrl+Shift+F via `sql-formatter`)
 
@@ -149,7 +149,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
 - **Connection Settings tab expansion** — `settings-tab.tsx` is a read-only
   mirror; expand it to edit the driver/session knobs the connection form
   already exposes (ADR-0006).
-- **PL/pgSQL debugger**, **visual query builder**, **Parquet export / XML
+- **Visual query builder**, **Parquet export / XML
   import-export** — unbuilt; see the ❌ rows in the gap sections above. Their
   retired proposals (old ADR-0015/0016/0017, git history at `40f5b86`) hold
   the rejected options: no SQL round-tripping for the builder, `pldbgapi`
