@@ -4,6 +4,7 @@
 //! writers can still affect the result, and cancellation cannot roll it back.
 use super::*;
 use crate::backend::grid_changes::{Action, Change, Outcome, Review};
+use crate::clickhouse::temporal;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -365,7 +366,7 @@ impl ClickHouseSession {
 }
 
 const BAD_VALUE: &str = "A grid value cannot be represented exactly by its ClickHouse column";
-const BAD_TYPE: &str = "Grid edits support exact integers, Decimal, Bool, text, UUID, IP addresses, dates and UTC timestamps. Use SQL for other ClickHouse types";
+const BAD_TYPE: &str = "Grid edits support exact integers, Decimal, Bool, text, UUID, IP addresses, dates, times and unambiguous timestamps. Use SQL for other ClickHouse types";
 
 fn inner<'a>(ty: &'a str, name: &str) -> Option<&'a str> {
     ty.strip_prefix(name)?.strip_prefix('(')?.strip_suffix(')')
@@ -373,13 +374,23 @@ fn inner<'a>(ty: &'a str, name: &str) -> Option<&'a str> {
 
 enum Scalar {
     Text(Option<usize>),
-    Integer { signed: bool, bits: usize },
-    Decimal { precision: usize, scale: usize },
+    Integer {
+        signed: bool,
+        bits: usize,
+    },
+    Decimal {
+        precision: usize,
+        scale: usize,
+    },
     Bool,
     Uuid,
     Ip(bool),
     Date(bool),
-    Utc(Option<usize>),
+    Timestamp {
+        scale: Option<usize>,
+        zone: Option<klickhouse::Tz>,
+    },
+    Clock(usize),
 }
 
 impl Scalar {
@@ -390,7 +401,26 @@ impl Scalar {
             "UUID" => Some(Self::Uuid),
             "IPv4" | "IPv6" => Some(Self::Ip(ty == "IPv4")),
             "Date" | "Date32" => Some(Self::Date(ty == "Date32")),
-            "DateTime('UTC')" => Some(Self::Utc(None)),
+            "Time" => Some(Self::Clock(0)),
+            "DateTime" => Some(Self::Timestamp {
+                scale: None,
+                zone: None,
+            }),
+            _ if ty.starts_with("Time64(") => {
+                let scale = inner(ty, "Time64")?.parse().ok()?;
+                (scale <= 9).then_some(Self::Clock(scale))
+            }
+            _ if ty.starts_with("DateTime(") => {
+                let zone = inner(ty, "DateTime")?
+                    .strip_prefix('\'')?
+                    .strip_suffix('\'')?
+                    .parse()
+                    .ok()?;
+                Some(Self::Timestamp {
+                    scale: None,
+                    zone: Some(zone),
+                })
+            }
             _ if ty.starts_with("FixedString(") => {
                 let size = inner(ty, "FixedString")?.parse::<usize>().ok()?;
                 (1..=65536)
@@ -404,10 +434,38 @@ impl Scalar {
                 ((1..=76).contains(&precision) && scale <= precision)
                     .then_some(Self::Decimal { precision, scale })
             }
+            _ if ty.starts_with("Decimal") => {
+                let (name, args) = ty.split_once('(')?;
+                let precision = match name {
+                    "Decimal32" => 9,
+                    "Decimal64" => 18,
+                    "Decimal128" => 38,
+                    "Decimal256" => 76,
+                    _ => return None,
+                };
+                let scale = args.strip_suffix(')')?.parse::<usize>().ok()?;
+                (scale <= precision).then_some(Self::Decimal { precision, scale })
+            }
             _ if ty.starts_with("DateTime64(") => {
-                let (scale, zone) = inner(ty, "DateTime64")?.split_once(',')?;
+                let args = inner(ty, "DateTime64")?;
+                let (scale, zone) = match args.split_once(',') {
+                    None => (args, None),
+                    Some((scale, zone)) => (
+                        scale,
+                        Some(
+                            zone.trim()
+                                .strip_prefix('\'')?
+                                .strip_suffix('\'')?
+                                .parse()
+                                .ok()?,
+                        ),
+                    ),
+                };
                 let scale = scale.parse::<usize>().ok()?;
-                (scale <= 9 && zone.trim() == "'UTC'").then_some(Self::Utc(Some(scale)))
+                (scale <= 9).then_some(Self::Timestamp {
+                    scale: Some(scale),
+                    zone,
+                })
             }
             _ => {
                 let signed = ty.starts_with("Int");
@@ -457,13 +515,8 @@ impl Scalar {
                 }
             }
             Self::Decimal { precision, scale } => {
-                // JSON numeric tokens may already have crossed f64. Refuse
-                // wide decimal predicates on HTTP rather than round a match.
-                if original && !native && precision > 15 {
-                    return Err(
-                        "Use native TCP for row edits with Decimal precision above 15".into(),
-                    );
-                }
+                // HTTP keeps the original JSON token and TCP decodes the
+                // scaled integer. Neither path rounds through floating point.
                 let unsigned = value.strip_prefix('-').unwrap_or(value);
                 let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
                 if !digits(whole)
@@ -495,44 +548,17 @@ impl Scalar {
                 return Ok(ip.to_string());
             }
             Self::Date(wide) => {
-                let date =
-                    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| BAD_VALUE)?;
-                let (min, max) = if wide {
-                    ("1900-01-01", "2299-12-31")
-                } else {
-                    ("1970-01-01", "2149-06-06")
-                };
-                if value != date.to_string() || value < min || value > max {
+                if !temporal::date(value, wide) {
                     return Err(BAD_VALUE.into());
                 }
             }
-            Self::Utc(scale) => {
-                let dt = if let Ok(v) = chrono::DateTime::parse_from_rfc3339(value) {
-                    v.naive_utc()
-                } else {
-                    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
-                        .map_err(|_| BAD_VALUE)?
-                }
-                .and_utc();
-                let nanos = dt.timestamp_subsec_nanos();
-                let decimal = scale.unwrap_or(0);
-                if (scale.is_none() && u32::try_from(dt.timestamp()).is_err())
-                    || !(-2208988800..10413792000).contains(&dt.timestamp())
-                    || (decimal == 9 && dt.timestamp_nanos_opt().is_none())
-                    || nanos >= 1_000_000_000
-                    || !nanos.is_multiple_of(10u32.pow(9 - decimal as u32))
-                    || value.split_once('.').is_some_and(|(_, frac)| {
-                        frac.bytes().take_while(u8::is_ascii_digit).count() > 9
-                    })
-                {
+            Self::Timestamp { scale, zone } => {
+                return temporal::utc(value, scale, zone).ok_or_else(|| BAD_VALUE.into());
+            }
+            Self::Clock(scale) => {
+                if !temporal::clock(value, scale, original && !native) {
                     return Err(BAD_VALUE.into());
                 }
-                let mut text = dt.format("%Y-%m-%d %H:%M:%S").to_string();
-                if decimal > 0 {
-                    text.push('.');
-                    text.push_str(&format!("{nanos:09}")[..decimal]);
-                }
-                return Ok(text);
             }
         }
         Ok(value.to_owned())
@@ -555,6 +581,18 @@ fn typed(
             .replace('\t', "\\t"),
         None if nullable.is_some() => "NULL".into(),
         None => return Err("NULL requires a Nullable ClickHouse column".into()),
+    };
+    // Parse UTC once, then change the display zone through the column cast.
+    // Parsing the same wall time directly in the target zone can change ticks.
+    let text = match (kind, value) {
+        (
+            Scalar::Timestamp {
+                scale: Some(scale), ..
+            },
+            Some(_),
+        ) => format!("toDateTime64({text}, {scale}, 'UTC')"),
+        (Scalar::Timestamp { scale: None, .. }, Some(_)) => format!("toDateTime({text}, 'UTC')"),
+        _ => text,
     };
     Ok(format!("CAST({text}, {})", literal(ty)))
 }
@@ -873,7 +911,9 @@ mod tests {
         assert!(typed(&col, Some(exact), true, true)
             .unwrap()
             .contains(exact));
-        assert!(typed(&col, Some(exact), true, false).is_err());
+        assert!(typed(&col, Some(exact), true, false)
+            .unwrap()
+            .contains(exact));
         assert!(typed(&col, None, false, true).is_err());
         let edit = change(Action::Insert);
         let cols = columns(&edit, &metadata()).unwrap();
@@ -912,5 +952,34 @@ mod tests {
         state.invalidate();
         assert_ne!(epoch, state.snapshot.lock().unwrap().epoch);
         assert!(!state.accepts(&edit, &cols));
+    }
+
+    #[test]
+    fn temporal_edits_preserve_instants_and_refuse_ambiguous_local_values() {
+        let render = |ty: &str, value: &str, native| {
+            typed(
+                &Column {
+                    ty: ty.to_owned(),
+                    key: false,
+                },
+                Some(value),
+                true,
+                native,
+            )
+        };
+        let ty = "DateTime64(4, 'America/New_York')";
+        let earlier = render(ty, "2024-11-03T01:30:00.0030-04:00", true).unwrap();
+        let later = render(ty, "2024-11-03T01:30:00.0030-05:00", true).unwrap();
+        assert!(earlier.contains("toDateTime64('2024-11-03 05:30:00.0030', 4, 'UTC')"));
+        assert!(later.contains("toDateTime64('2024-11-03 06:30:00.0030', 4, 'UTC')"));
+        assert!(render(ty, "2024-11-03 01:30:00", false).is_err());
+        assert!(render(ty, "2024-03-10 02:30:00", false).is_err());
+        assert!(render("DateTime64(3)", "2025-03-20 00:00:00", false).is_err());
+        assert!(render("Time64(6)", "-25:00:01.000001", true).is_ok());
+        assert!(render("Time64(6)", "-25:00:01.0000001", true).is_err());
+        assert!(render("Time", "25:60:00", true).is_err());
+        assert!(render("Time", "999:59:59", false).is_err());
+        assert!(render("Time", "999:59:59", true).is_ok());
+        assert!(render("Decimal128(3)", "12345678901234567890.100", false).is_ok());
     }
 }

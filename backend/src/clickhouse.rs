@@ -8,6 +8,7 @@ pub(crate) mod driver;
 mod http;
 mod native;
 mod settings;
+pub(crate) mod temporal;
 use driver::Driver;
 
 pub(crate) fn validate_options(ch: &ClickHouseStoredConnection) -> Result<(), String> {

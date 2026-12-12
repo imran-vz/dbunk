@@ -9,6 +9,8 @@
 //! `query_id`, so a server profile with `readonly=1` (which forbids changing
 //! settings over HTTP) still works. Bounds are enforced by this client.
 
+mod fields;
+
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -240,6 +242,7 @@ pub(super) async fn http(
                 {
                     output.flush(&mut reader.result).await?;
                     reader.consumed = 0;
+                    reader.row_bytes = 0;
                 }
             }
         } else if reader.push(&chunk)? == Flow::Stop {
@@ -297,6 +300,8 @@ pub(crate) struct RowReader {
     /// split across many chunks is scanned once, not once per chunk.
     scanned: usize,
     consumed: usize,
+    // Small cells can have far more retained storage than wire bytes.
+    row_bytes: usize,
     result: ClickHouseRows,
     done: bool,
 }
@@ -309,6 +314,7 @@ impl RowReader {
             pending: Vec::new(),
             scanned: 0,
             consumed: 0,
+            row_bytes: 0,
             result: ClickHouseRows::default(),
             done: false,
         }
@@ -365,8 +371,10 @@ impl RowReader {
         if raw.iter().all(u8::is_ascii_whitespace) && self.stage != Stage::Text {
             return Ok(Flow::Continue);
         }
-        let parsed = serde_json::from_slice::<Vec<serde_json::Value>>(raw).ok();
-        let Some(values) = parsed.filter(|_| self.stage != Stage::Text) else {
+        let parsed = (self.stage != Stage::Text)
+            .then(|| serde_json::from_slice::<fields::Fields>(raw).ok())
+            .flatten();
+        let Some(fields::Fields(values)) = parsed else {
             let text = String::from_utf8_lossy(raw);
             if text.contains("DB::Exception") || text.trim_start().starts_with("Code:") {
                 return Err(ClickHouseError::new(
@@ -391,12 +399,20 @@ impl RowReader {
                 )),
             };
         };
+        if values.len() > fields::MAX_WIDTH
+            || (self.stage != Stage::Names && values.len() != self.result.columns.len())
+        {
+            return Err(ClickHouseError::new(
+                ClickHouseErrorKind::Protocol,
+                "Invalid or inconsistent ClickHouse HTTP column count",
+            ));
+        }
         match self.stage {
             Stage::Names => {
                 self.result.columns = values
-                    .iter()
+                    .into_iter()
                     .map(|value| ClickHouseColumn {
-                        name: cell(value).unwrap_or_default(),
+                        name: value.unwrap_or_default(),
                         type_name: String::new(),
                     })
                     .collect();
@@ -404,13 +420,13 @@ impl RowReader {
                 Ok(Flow::Continue)
             }
             Stage::Types => {
-                for (column, value) in self.result.columns.iter_mut().zip(&values) {
-                    column.type_name = cell(value).unwrap_or_default();
+                for (column, value) in self.result.columns.iter_mut().zip(values) {
+                    column.type_name = value.unwrap_or_default();
                 }
                 self.stage = Stage::Rows;
                 Ok(Flow::Continue)
             }
-            Stage::Rows => self.row(values.iter().map(cell).collect()),
+            Stage::Rows => self.row(values),
             Stage::Text => unreachable!("text lines never parse as rows"),
         }
     }
@@ -419,18 +435,15 @@ impl RowReader {
         if self.result.rows.len() >= self.limits.max_rows {
             return Ok(self.stop(ClickHouseTruncation::Rows));
         }
+        let retained = std::mem::size_of_val(&row)
+            + row.capacity() * std::mem::size_of::<Option<String>>()
+            + row.iter().flatten().map(String::capacity).sum::<usize>();
+        self.row_bytes = self.row_bytes.saturating_add(retained);
+        if self.row_bytes > self.limits.max_bytes {
+            return Ok(self.stop(ClickHouseTruncation::Bytes));
+        }
         self.result.rows.push(row);
         Ok(Flow::Continue)
-    }
-}
-
-fn cell(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Bool(flag) => Some(flag.to_string()),
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Some(value.to_string()),
     }
 }
 
@@ -585,5 +598,39 @@ mod tests {
         assert_eq!(written_rows(r#"{"written_rows":"12"}"#), Some(12));
         assert_eq!(written_rows(r#"{"written_rows":"0"}"#), None);
         assert_eq!(written_rows("nope"), None);
+    }
+
+    #[test]
+    fn keeps_numeric_tokens_and_duplicate_map_entries_across_chunks() {
+        let wide = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let decimal = "12345678901234567890123456789.123456700";
+        let nested = format!(r#"{{"z":[{wide}],"z":{decimal},"a":-0.00}}"#);
+        let body = format!(
+            "[\"u\",\"price\",\"map\",\"text\"]\n[\"UInt256\",\"Decimal(38,9)\",\"Map(String,JSON)\",\"String\"]\n[{wide},{decimal},{nested},\"null\"]\n"
+        );
+        let chunks = body.as_bytes().chunks(13).collect::<Vec<_>>();
+        let rows = read(&chunks, limits(10, 4096)).unwrap();
+        assert_eq!(
+            rows.rows[0],
+            [
+                Some(wide.into()),
+                Some(decimal.into()),
+                Some(nested),
+                Some("null".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_widths_cannot_be_used_as_a_complete_page() {
+        for bytes in [
+            &b"[\"n\"]\n[\"UInt8\",\"String\"]\n"[..],
+            &b"[\"n\"]\n[\"UInt8\"]\n[1,2]\n"[..],
+        ] {
+            assert_eq!(
+                read(&[bytes], limits(10, 4096)).unwrap_err().kind,
+                ClickHouseErrorKind::Protocol
+            );
+        }
     }
 }
