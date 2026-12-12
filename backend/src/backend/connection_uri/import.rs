@@ -89,7 +89,10 @@ impl Parameters {
     ) -> Result<ParsedPostgresService, String> {
         // A pasted endpoint or verifier must never redirect a service's
         // password/client certificate or weaken a verification requirement.
+        let bound_file = base.contains_key("passfile")
+            || (!base.is_empty() && self.values.contains_key("passfile"));
         let has_identity = base.contains_key("password")
+            || base.contains_key("passfile")
             || base.contains_key("sslcert")
             || base.contains_key("sslkey");
         for (key, value) in &self.values {
@@ -98,6 +101,7 @@ impl Parameters {
             let security = matches!(
                 key,
                 "sslmode"
+                    | "passfile"
                     | "sslnegotiation"
                     | "requiressl"
                     | "sslrootcert"
@@ -108,7 +112,9 @@ impl Parameters {
             let destination = matches!(key, "host" | "hostaddr" | "port" | "user");
             let default_port = key == "port" && previous.is_none() && value == "5432";
             let changed = previous != Some(value.as_str()) && !default_port;
-            let protected = if key == "options" {
+            let protected = if bound_file && (destination || matches!(key, "dbname" | "password")) {
+                true
+            } else if key == "options" {
                 previous.is_some()
             } else if security {
                 has_identity || previous.is_some()
@@ -238,6 +244,7 @@ fn extended_uri(input: &str) -> Result<Option<Parameters>, String> {
         extended |= matches!(
             key.as_str(),
             "password"
+                | "passfile"
                 | "service"
                 | "sslcert"
                 | "sslkey"

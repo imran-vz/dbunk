@@ -545,13 +545,49 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
             break client;
         }
         choice.reset(report);
-        let Some((stream, selected)) = report_dial(report, overall, progress, result) else {
+        let Some((stream, mut selected)) = report_dial(report, overall, progress, result) else {
             return;
         };
+        let started = Instant::now();
+        match tokio::time::timeout_at(deadline, routes.bind_passfile(&mut selected)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                return passfile_failure(
+                    report,
+                    started,
+                    FailureKind::InvalidLocalMaterial,
+                    message,
+                )
+            }
+            Err(_) => {
+                return passfile_failure(
+                    report,
+                    started,
+                    FailureKind::TimedOut,
+                    "Reading the PostgreSQL password file timed out",
+                )
+            }
+        }
         let attempt = diagnose_startup(stream, &selected, report, connect_timeout);
         let client = match tokio::time::timeout_at(deadline, attempt).await {
             Ok(Some(client)) => client,
-            Ok(None) => return,
+            Ok(None) => {
+                if selected.driver_options.passfile.is_some() {
+                    for stage in &mut report.stages {
+                        if matches!(
+                            stage.stage,
+                            DiagnosisStageKind::Authentication | DiagnosisStageKind::Database
+                        ) {
+                            if let StageResult::Failed { message, .. } = &mut stage.result {
+                                *message =
+                                    "PostgreSQL startup failed with the selected password file"
+                                        .into();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             Err(_) => {
                 report.fail(
                     STAGE_ORDER[report.stages.len()],
@@ -609,7 +645,11 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                 DiagnosisStageKind::Database,
                 started,
                 FailureKind::Other,
-                view.db_message.unwrap_or(view.message),
+                if spec.driver_options.passfile.is_some() {
+                    "Could not read the PostgreSQL server version".into()
+                } else {
+                    view.db_message.unwrap_or(view.message)
+                },
             );
             return;
         }
@@ -643,6 +683,18 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
         DiagnosisStageKind::Database,
         started,
         Some(StageDetail::Database { server_version }),
+    );
+}
+
+fn passfile_failure(report: &mut Report, started: Instant, kind: FailureKind, message: &str) {
+    // Matching requires the selected endpoint. Stop before writing any
+    // startup bytes if that endpoint cannot be given its own login.
+    report.skip(DiagnosisStageKind::Tls, SkipReason::NotApplicable);
+    report.fail(
+        DiagnosisStageKind::Authentication,
+        started,
+        kind,
+        message.into(),
     );
 }
 

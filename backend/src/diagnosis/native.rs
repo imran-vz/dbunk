@@ -197,9 +197,21 @@ async fn diagnose(
             break candidate;
         }
         choice.reset(report);
-        let Some((stream, selected)) = report_dial(report, overall, progress, result) else {
+        let Some((stream, mut selected)) = report_dial(report, overall, progress, result) else {
             return Ok(());
         };
+        let started = Instant::now();
+        match probe.wait(routes.bind_passfile(&mut selected)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                passfile_failure(report, started, FailureKind::InvalidLocalMaterial, message);
+                return Ok(());
+            }
+            Err(stop) => {
+                report.skip(DiagnosisStageKind::Tls, SkipReason::NotApplicable);
+                return stopped(stop, report, DiagnosisStageKind::Authentication, started);
+            }
+        }
         let Some(started) = diagnose_startup(stream, &selected, probe, report).await? else {
             return Ok(());
         };

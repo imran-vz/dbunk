@@ -1,4 +1,7 @@
 mod kerberos;
+mod passfile;
+pub(crate) use passfile::validate_path as validate_passfile_path;
+pub(super) use passfile::ToolPassword;
 mod routing;
 pub(crate) use routing::{validate_routing, Routes, Target, Verdict, NO_MATCH, PROBE_FAILED};
 mod socket;
@@ -53,6 +56,12 @@ pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u1
 }
 
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
+    if let Some(path) = options.passfile.as_deref() {
+        validate_passfile_path(path)?;
+        if options.kerberos_service.is_some() {
+            return Err("Choose either a PostgreSQL password file or Kerberos".into());
+        }
+    }
     kerberos::validate_options(options)?;
     if !matches!(
         options.ssl_negotiation.as_deref(),
@@ -146,6 +155,14 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
+        if options.passfile.is_some() {
+            if pg.ssh_tunnel.enabled {
+                return Err(
+                    "PostgreSQL password files require a direct TCP or socket connection".into(),
+                );
+            }
+            passfile::validate_login(&pg.host, &pg.database, &pg.user, &pg.password)?;
+        }
         if options.ssl_negotiation.as_deref() == Some("direct")
             && !matches!(
                 pg.resolved_tls_mode(),
@@ -190,6 +207,13 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
 /// SQLx 0.8 has no hostaddr, host selection or required channel binding.
 /// Do not open a weaker or different connection for legacy pool operations.
 pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
+    if pg
+        .driver_options
+        .as_ref()
+        .is_some_and(|options| options.passfile.is_some())
+    {
+        return Err("PostgreSQL password files require the dedicated query driver".into());
+    }
     if pg
         .driver_options
         .as_ref()
@@ -239,6 +263,16 @@ pub(crate) struct DialProgress {
     pub local: bool,
     pub addresses: Vec<std::net::SocketAddr>,
     pub tcp_started: Option<std::time::Instant>,
+}
+
+/// A libpq job receives only its selected endpoint and, when applicable,
+/// a private passfile record scoped to that endpoint.
+pub(crate) struct ToolTarget {
+    pub host: String,
+    pub port: u16,
+    pub tls: ResolvedTls,
+    pub role: Option<String>,
+    pub password: Option<ToolPassword>,
 }
 
 #[derive(Clone)]
@@ -373,6 +407,75 @@ impl std::fmt::Debug for ResolvedPostgresConnectSpec {
 mod tests {
     use super::*;
     use crate::{PgTlsMode, PgTlsOptions, SshTunnelConfig};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selected_password_is_bound_to_the_logical_route_not_tls_or_a_previous_host() {
+        use std::borrow::Cow;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        std::fs::write(
+            path,
+            concat!(
+                "localhost:5432:postgres:postgres:primary\n",
+                "db2:6432:postgres:postgres:alternate\n",
+                "tls.example:*:*:*:wrong\n",
+            ),
+        )
+        .unwrap();
+        let mut pg = connection(Some(PgDriverOptions {
+            passfile: Some(path.into()),
+            alternate_hosts: Some("db2:6432,other".into()),
+            ..Default::default()
+        }));
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        let mut spec = ResolvedPostgresConnectSpec::from_postgres(&pg);
+        spec.tls.server_name = "tls.example".into();
+        let mut routes = Routes::new(&spec).unwrap();
+        let mut primary = Cow::Borrowed(&spec);
+        routes.bind_passfile(&mut primary).await.unwrap();
+        assert_eq!(primary.password, "primary");
+        assert!(spec.password.is_empty());
+        std::fs::write(path, "*:*:*:*:replaced").unwrap();
+        let mut alternate = Cow::Borrowed(&spec);
+        alternate.to_mut().host = "db2".into();
+        alternate.to_mut().port = 6432;
+        routes.bind_passfile(&mut alternate).await.unwrap();
+        assert_eq!(
+            alternate.tokio_config().get_password(),
+            Some(b"alternate".as_slice())
+        );
+        let diagnostic = format!("{alternate:?}");
+        assert!(!diagnostic.contains(path) && !diagnostic.contains("alternate"));
+        for (host, port, user, db) in [
+            ("other", 5432, "postgres", "postgres"),
+            ("db2", 5432, "postgres", "postgres"),
+            ("db2", 6432, "other", "postgres"),
+            ("db2", 6432, "postgres", "other"),
+        ] {
+            let mut changed = Cow::Borrowed(&spec);
+            let next = changed.to_mut();
+            next.host = host.into();
+            next.port = port;
+            next.user = user.into();
+            next.database = db.into();
+            assert!(routes.bind_passfile(&mut changed).await.is_err());
+            assert!(changed.password.is_empty());
+        }
+        let mut fresh = Cow::Borrowed(&spec);
+        Routes::new(&spec)
+            .unwrap()
+            .bind_passfile(&mut fresh)
+            .await
+            .unwrap();
+        assert_eq!(fresh.password, "replaced");
+        pg.password = "conflict".into();
+        assert!(validate_connection(&pg).is_err());
+        pg.password.clear();
+        pg.ssh_tunnel.enabled = true;
+        assert!(validate_connection(&pg).is_err());
+    }
 
     fn connection(driver_options: Option<PgDriverOptions>) -> PgStoredConnection {
         PgStoredConnection {

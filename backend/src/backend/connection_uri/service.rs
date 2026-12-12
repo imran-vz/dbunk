@@ -121,6 +121,7 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "dbname"
             | "user"
             | "password"
+            | "passfile"
             | "sslmode"
             | "requiressl"
             | "sslrootcert"
@@ -149,7 +150,7 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
         {
             Ok(())
         }
-        ("passfile" | "service" | "servicefile" | "sslpassword", _) => {
+        ("service" | "servicefile" | "sslpassword", _) => {
             Err("External credentials and nested services are unsupported")
         }
         _ if [
@@ -325,6 +326,21 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
         return Err("PostgreSQL user and database must each fit 256 bytes".into());
     }
     let password = get("password").filter(|v| !v.is_empty());
+    let passfile = get("passfile");
+    if let Some(path) = passfile {
+        // Import a path only. File access follows explicit approval in the
+        // connection form and never happens while parsing pasted text.
+        crate::postgres::connect_spec::validate_passfile_path(path)?;
+        if password.is_some() {
+            return Err("Choose either a PostgreSQL password file or an inline password".into());
+        }
+        if user.trim().is_empty() || database.trim().is_empty() {
+            return Err("Specify a user and database with the PostgreSQL password file".into());
+        }
+        if hosts.is_some() && addresses.is_some() {
+            return Err("Use either host or hostaddr with a PostgreSQL password file".into());
+        }
+    }
     if password.is_some_and(|s| s.len() > MAX_PASSWORD_BYTES) {
         return Err("PostgreSQL password exceeds 4096 bytes".into());
     }
@@ -352,6 +368,7 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
         tls,
         read_only: false,
         driver_options: DevelopmentDriverOptions {
+            passfile: passfile.map(str::to_owned),
             alternate_hosts,
             target_session_attrs: target_session_attrs.map(str::to_owned),
             load_balance_hosts: load_balance_hosts.map(str::to_owned),

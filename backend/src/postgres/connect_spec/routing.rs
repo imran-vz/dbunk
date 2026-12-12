@@ -107,12 +107,25 @@ pub(crate) struct Routes<'a> {
     pending: Vec<SocketAddr>,
     budget: Duration,
     random: bool,
+    passfile: Option<super::passfile::Passwords>,
     pub(crate) target: Target,
 }
 
 impl<'a> Routes<'a> {
     pub(crate) fn new(spec: &'a Spec) -> Result<Self, String> {
         let options = &spec.driver_options;
+        if let Some(path) = &options.passfile {
+            super::validate_passfile_path(path)?;
+            super::passfile::validate_login(
+                &spec.host,
+                &spec.database,
+                &spec.user,
+                &spec.password,
+            )?;
+            if options.kerberos_service.is_some() {
+                return Err("Choose either a PostgreSQL password file or Kerberos".into());
+            }
+        }
         if options.kerberos_service.is_some() {
             super::kerberos::validate_options(options)?;
             super::kerberos::validate_target(&spec.tls, &spec.host, &spec.user, &spec.password)?;
@@ -143,8 +156,27 @@ impl<'a> Routes<'a> {
             pending: Vec::new(),
             budget,
             random,
+            passfile: None,
             target,
         })
+    }
+
+    /// Load once per connection. Match the logical endpoint picked by dial,
+    /// never its DNS answer or an unrelated TLS server-name override.
+    pub(crate) async fn bind_passfile(
+        &mut self,
+        selected: &mut Cow<'a, Spec>,
+    ) -> Result<(), &'static str> {
+        if let Some(path) = self.spec.driver_options.passfile.as_deref() {
+            if self.passfile.is_none() {
+                self.passfile = Some(super::passfile::Passwords::load(self.spec, path).await?);
+            }
+            self.passfile
+                .as_ref()
+                .expect("just loaded")
+                .bind(selected.to_mut())?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn dial(

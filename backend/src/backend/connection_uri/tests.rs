@@ -422,6 +422,64 @@ fn imported(text: &str) -> ParsedPostgresService {
     *settings
 }
 
+#[cfg(unix)]
+#[test]
+fn passfile_is_a_path_only_prefill_and_never_an_exported_credential() {
+    for parsed in [
+        imported("host=db user=ops dbname=orders passfile='/not-opened/team login'"),
+        imported("postgresql://ops@db/orders?passfile=%2Fnot-opened%2Fteam%20login"),
+        parse_postgres_service(
+            "[team]\nhost=db\nuser=ops\ndbname=orders\npassfile=/not-opened/team login",
+            "team",
+        )
+        .unwrap(),
+    ] {
+        assert!(parsed.password.is_none());
+        assert_eq!(
+            parsed.driver_options.passfile.as_deref(),
+            Some("/not-opened/team login")
+        );
+        assert!(!format!("{parsed:?}").contains("not-opened"));
+    }
+    let mut profile = input();
+    profile.driver_options.passfile = Some("/SECRET".into());
+    let exported = build_postgres_uri(&profile).unwrap();
+    assert!(exported.omissions.driver_options);
+    assert!(!exported.uri.contains("SECRET"));
+    for uri in [
+        "postgres://ops:SECRET@db/orders?passfile=/file",
+        "postgres://ops@db/orders?passfile=relative/SECRET",
+        "postgres://ops@db/orders?passfile=/SECRET&hostaddr=192.0.2.1",
+        "host=db user=ops dbname=orders passfile=/SECRET passfile=/other",
+        "host=db user=ops dbname=orders passfile=/SECRET password=other",
+    ] {
+        assert!(!parse_postgres_connection(uri)
+            .unwrap_err()
+            .contains("SECRET"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn service_overrides_cannot_redirect_a_password_file_login() {
+    let base = "[team]\nhost=db\nuser=ops\ndbname=orders\npassfile=/SECRET\nsslmode=verify-full";
+    for option in [
+        "host=other",
+        "port=5433",
+        "user=other",
+        "dbname=other",
+        "passfile=/other",
+        "sslmode=disable",
+    ] {
+        let PostgresImport::Service(request) =
+            parse_postgres_connection(&format!("service=team {option}")).unwrap()
+        else {
+            panic!("expected service request");
+        };
+        assert!(!request.resolve(base).unwrap_err().contains("SECRET"));
+    }
+}
+
 #[test]
 fn allow_imports_explicitly_and_rejects_conflicting_security_settings() {
     for profile in [

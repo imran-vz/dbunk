@@ -54,6 +54,43 @@ async fn closed(mut stream: TcpStream) {
     .await
     .expect("owned probe socket must close before joined completion");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_passfile_entry_fails_before_startup_without_disclosing_the_path_or_value() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut profile = pg(
+        listener.local_addr().unwrap().port(),
+        PgTlsMode::Disable,
+        2000,
+    );
+    profile.password.clear();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "other.example:*:*:*:SECRET").unwrap();
+    profile.driver_options.as_mut().unwrap().passfile = Some(file.path().to_str().unwrap().into());
+    let (_cancel, receiver) = watch::channel(false);
+    let result = run(&profile, &DriverJoins::default(), receiver)
+        .await
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.read(&mut [0u8; 1]).await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(sent, 0);
+    assert!(matches!(
+        result.outcome,
+        NativeDiagnosisOutcome::Failed {
+            stage: NativeStageKind::Authentication
+        }
+    ));
+    let NativeStageResult::Failed { message, .. } = &result.stages[4].result else {
+        panic!("expected failed authentication")
+    };
+    assert!(message.contains("password file"));
+    assert!(!message.contains("SECRET") && !message.contains(file.path().to_str().unwrap()));
+}
 #[tokio::test]
 async fn database_deadline_is_not_misattributed_and_driver_is_joined() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

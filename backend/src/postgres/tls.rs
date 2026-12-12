@@ -643,6 +643,12 @@ pub(crate) struct LibpqTlsMaterial {
     _isolated_home: tempfile::TempDir,
 }
 
+impl LibpqTlsMaterial {
+    pub(super) fn isolated_home(&self) -> &Path {
+        self._isolated_home.path()
+    }
+}
+
 pub(crate) fn apply_to_command(
     tls: &ResolvedTls,
     host: &str,

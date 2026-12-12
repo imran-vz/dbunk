@@ -216,6 +216,19 @@ impl Ready {
 }
 
 pub(super) fn validate_tool_auth(pg: &PgStoredConnection) -> Result<(), PgToolJobError> {
+    if pg.host.starts_with('/')
+        && pg
+            .driver_options
+            .as_ref()
+            .is_some_and(|o| o.passfile.is_some())
+    {
+        // A libpq build can replace its compiled-in default socket directory
+        // with localhost during passfile matching. Never guess that mapping.
+        return Err(PgToolJobError::invalid(
+            "passfile",
+            "Use a direct TCP host for PostgreSQL password-file backup and restore",
+        ));
+    }
     if pg
         .driver_options
         .as_ref()
@@ -498,7 +511,7 @@ async fn job_command(
 /// TLS name. A failed startup or partial restore must never be replayed.
 async fn tool_target(
     spec: &connect_spec::ResolvedPostgresConnectSpec,
-) -> Result<(String, u16, tls::ResolvedTls, Option<String>), PgToolJobError> {
+) -> Result<connect_spec::ToolTarget, PgToolJobError> {
     // An SSLRequest cannot tell us whether plaintext startup is permitted.
     // Resolve Allow even for one host, so pg_dump workers and pg_restore
     // cannot each retry authentication under a different transport.
@@ -519,11 +532,18 @@ async fn tool_target(
     // PGHOSTADDR must be numeric when --host supplies a separate TLS name.
     let resolve_override = spec.tls.server_name_differs_from(&spec.host)
         && spec.host.parse::<std::net::IpAddr>().is_err();
-    if spec.driver_options.alternate_hosts.is_none()
+    if spec.driver_options.passfile.is_none()
+        && spec.driver_options.alternate_hosts.is_none()
         && spec.driver_options.load_balance_hosts.as_deref() != Some("random")
         && !resolve_override
     {
-        return Ok((spec.host.clone(), spec.port, spec.tls.clone(), None));
+        return Ok(connect_spec::ToolTarget {
+            host: spec.host.clone(),
+            port: spec.port,
+            tls: spec.tls.clone(),
+            role: None,
+            password: None,
+        });
     }
     let mut routes = connect_spec::Routes::new(spec)
         .map_err(|_| PgToolJobError::invalid("host", "Invalid PostgreSQL routing settings"))?;
@@ -531,33 +551,46 @@ async fn tool_target(
         .connect_timeout
         .unwrap_or(connect_spec::DEFAULT_CONNECT_TIMEOUT);
     let select = async {
+        let io = |error: std::io::Error| PgToolJobError::io("selectPostgresHost", &error);
+        let passfile = |message: &str| PgToolJobError::invalid("passfile", message);
         let mut progress = connect_spec::DialProgress::default();
-        let (mut socket, selected) = routes.dial(&mut progress).await?;
+        let (mut socket, mut selected) = routes.dial(&mut progress).await.map_err(io)?;
+        routes
+            .bind_passfile(&mut selected)
+            .await
+            .map_err(passfile)?;
         let address = match &socket {
-            connect_spec::Socket::Tcp(stream) => stream.peer_addr()?,
+            connect_spec::Socket::Tcp(stream) => stream.peer_addr().map_err(io)?,
             #[cfg(unix)]
-            connect_spec::Socket::Unix(..) => return Err(std::io::ErrorKind::InvalidInput.into()),
+            connect_spec::Socket::Unix(..) => {
+                return Err(io(std::io::ErrorKind::InvalidInput.into()))
+            }
         };
         let mut tls = selected.tls.clone();
         // Prefer may let libpq retry a failed handshake in plaintext. Decide
         // once from SSLRequest, before starting the tool or authenticating.
         if tls.mode == crate::PgTlsMode::Prefer {
-            tls.mode = if socket.ssl_request().await? {
+            tls.mode = if socket.ssl_request().await.map_err(io)? {
                 crate::PgTlsMode::Require
             } else if tls.client_auth_configured() || tls.root_cert_path.is_some() {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
+                return Err(io(std::io::ErrorKind::PermissionDenied.into()));
             } else {
                 crate::PgTlsMode::Disable
             };
         }
-        Ok::<_, std::io::Error>((address.ip().to_string(), address.port(), tls, None))
+        Ok(connect_spec::ToolTarget {
+            host: address.ip().to_string(),
+            port: address.port(),
+            tls,
+            role: None,
+            password: connect_spec::ToolPassword::selected(&selected).map_err(passfile)?,
+        })
     };
     tokio::time::timeout(timeout, select)
         .await
         .map_err(|_| PgToolJobError::Timeout {
             operation: "selectPostgresHost".into(),
         })?
-        .map_err(|error| PgToolJobError::io("selectPostgresHost", &error))
 }
 
 async fn connection_command(
@@ -570,7 +603,13 @@ async fn connection_command(
         .map_err(|_| PgToolJobError::invalid("driver", "Invalid PostgreSQL connection policy"))?;
     let spec = connect_spec::ResolvedPostgresConnectSpec::from_postgres(connection);
     let driver = connection.driver_options.as_ref();
-    let (host, port, resolved, target) = tool_target(&spec).await?;
+    let connect_spec::ToolTarget {
+        host,
+        port,
+        tls: resolved,
+        role: target,
+        password,
+    } = tool_target(&spec).await?;
     if host.is_empty()
         || host.contains(',')
         || resolved.server_name.starts_with('@')
@@ -584,6 +623,18 @@ async fn connection_command(
     }
     let material = tls::apply_to_command(&resolved, &host, &mut command)
         .map_err(|_| PgToolJobError::invalid("tls", "Unable to prepare TLS material"))?;
+    if let Some(password) = password {
+        password
+            .install(material.isolated_home(), &mut command)
+            .map_err(|_| {
+                PgToolJobError::invalid(
+                    "passfile",
+                    "Could not prepare a private PostgreSQL job password file",
+                )
+            })?;
+    } else {
+        command.env("PGPASSWORD", &connection.password);
+    }
     if let Some(timeout) = spec.connect_timeout {
         command.env(
             "PGCONNECT_TIMEOUT",
@@ -622,7 +673,6 @@ async fn connection_command(
         .arg("--dbname")
         .arg(conninfo)
         .arg("--no-password")
-        .env("PGPASSWORD", &connection.password)
         .env("PGAPPNAME", "dbunk-pg-tool");
     Ok((Command::from(command), material))
 }
@@ -1255,6 +1305,60 @@ mod tests {
         for forbidden in ["secret", "/private", "TLS-KEY", "INSERT"] {
             assert!(!message.contains(forbidden));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passfile_job_gets_one_private_record_for_the_pinned_peer_and_tls_name() {
+        use std::os::unix::fs::MetadataExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let StoredConnection::PostgreSQL(mut pg) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        pg.host = "127.0.0.1".into();
+        pg.port = port;
+        pg.user = "ops".into();
+        pg.database = "db:name".into();
+        pg.password.clear();
+        pg.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Disable,
+            server_name: Some("db.example".into()),
+            ..Default::default()
+        });
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!("127.0.0.1:{port}:db\\:name:ops:secret\\:part\\\\last\n*:*:*:*:NOT_SELECTED\n"),
+        )
+        .unwrap();
+        pg.driver_options = Some(crate::PgDriverOptions {
+            passfile: Some(file.path().to_str().unwrap().into()),
+            ..Default::default()
+        });
+        let (cmd, material) = connection_command(&pg, Path::new("pg_dump")).await.unwrap();
+        let command = cmd.as_std();
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find_map(|(key, value)| (key == name).then_some(value))
+                .flatten()
+        };
+        assert_eq!(env("PGHOSTADDR"), Some(OsStr::new("127.0.0.1")));
+        assert!(env("PGPASSWORD").is_none());
+        assert!(!format!("{command:?}").contains("secret"));
+        let path = PathBuf::from(env("PGPASSFILE").unwrap());
+        assert_ne!(path, file.path());
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("db.example:{port}:db\\:name:ops:secret\\:part\\\\last\n")
+        );
+        drop(material);
+        assert!(!path.exists());
+        assert!(file.path().exists());
     }
 
     #[tokio::test]

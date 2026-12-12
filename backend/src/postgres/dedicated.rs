@@ -322,7 +322,7 @@ async fn open<'a>(
             kind: TlsFailureKind::InvalidLocalMaterial,
             message: error.to_string(),
         })?;
-    let mut routes = Routes::new(spec).map_err(|_| selection_error(connect_spec::PROBE_FAILED))?;
+    let mut routes = Routes::new(spec).map_err(|message| selection_error(&message))?;
     with_deadline(spec, async {
         let mut fallback = None;
         let mut mismatch = false;
@@ -345,6 +345,10 @@ async fn open<'a>(
                     });
                 }
             };
+            routes
+                .bind_passfile(&mut selected)
+                .await
+                .map_err(selection_error)?;
             // Only a successful, negative role probe permits another login.
             // No application settings or statements run on rejected peers.
             let connection = authenticate(
@@ -458,6 +462,21 @@ async fn authenticate_once(
     };
     config.ssl_mode(tls::tokio_ssl_mode(mode));
     let socket = Observed::socket(socket, wire.clone());
+    let startup_error = |error: tokio_postgres::Error| {
+        let mut failure = classify(&error, client_cert);
+        if selected.driver_options.passfile.is_some() {
+            // Do not pass through an authentication server's arbitrary text.
+            // Keep the SQLSTATE for the protocol's pre-authentication TLS retry.
+            if let DedicatedError::Database {
+                message, severity, ..
+            } = &mut failure
+            {
+                *message = "PostgreSQL rejected startup with the selected password file".into();
+                *severity = None;
+            }
+        }
+        failure
+    };
     let (client, driver) = match &tls_config {
         Some(tls_config) => {
             let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
@@ -469,14 +488,14 @@ async fn authenticate_once(
             let (client, connection) = config
                 .connect_raw(socket, tls)
                 .await
-                .map_err(|error| classify(&error, client_cert))?;
+                .map_err(startup_error)?;
             (client, spawn_driver(connection, notices, reported.clone()))
         }
         None => {
             let (client, connection) = config
                 .connect_raw(socket, NoTls)
                 .await
-                .map_err(|error| classify(&error, client_cert))?;
+                .map_err(startup_error)?;
             (client, spawn_driver(connection, notices, reported.clone()))
         }
     };
@@ -501,7 +520,7 @@ async fn authenticate_once(
 /// settings, then make libpq verify the target again on its own connection.
 pub(super) async fn tool_target(
     spec: &ResolvedPostgresConnectSpec,
-) -> Result<(String, u16, tls::ResolvedTls, Option<String>), DedicatedError> {
+) -> Result<connect_spec::ToolTarget, DedicatedError> {
     let (session, selected) = open(spec, NoticeSink::Ignore, None).await?;
     if detect_pooling(&selected, &session.client, &session.wire)
         .await
@@ -525,12 +544,13 @@ pub(super) async fn tool_target(
         };
     }
     session.close().await;
-    Ok((
+    Ok(connect_spec::ToolTarget {
         host,
-        selected.port,
+        port: selected.port,
         tls,
-        selected.driver_options.target_session_attrs.clone(),
-    ))
+        role: selected.driver_options.target_session_attrs.clone(),
+        password: connect_spec::ToolPassword::selected(&selected).map_err(selection_error)?,
+    })
 }
 
 /// Map a tokio-postgres connect error onto the dedicated error space.
@@ -667,8 +687,10 @@ async fn with_deadline<T>(
     future: impl std::future::Future<Output = Result<T, DedicatedError>>,
 ) -> Result<T, DedicatedError> {
     let timeout = spec.connect_timeout.or_else(|| {
-        (spec.has_target() || spec.driver_options.kerberos_service.is_some())
-            .then_some(connect_spec::DEFAULT_CONNECT_TIMEOUT)
+        (spec.has_target()
+            || spec.driver_options.kerberos_service.is_some()
+            || spec.driver_options.passfile.is_some())
+        .then_some(connect_spec::DEFAULT_CONNECT_TIMEOUT)
     });
     match timeout {
         Some(limit) => {
