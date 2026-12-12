@@ -1,6 +1,7 @@
 //! Profile-owned CSV inspections and jobs. Synchronous registration precedes all
 //! owned preparation. Backend workspace permits are independent of UI budgets.
 mod artifacts;
+pub(super) use artifacts::workbook_table;
 mod cleanup;
 mod prepare;
 mod workbook;

@@ -426,3 +426,31 @@ fn json_array_finds_quoted_boundaries_and_checks_every_record() {
         assert!(read().is_err());
     }
 }
+
+#[test]
+fn single_sheet_import_requires_exact_headers_and_preserves_text_only_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.xlsx");
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    for (r, values) in [["code", "label"], ["0005", "a\tb"], ["0006", "\\N"]]
+        .iter()
+        .enumerate()
+    {
+        for (c, value) in values.iter().enumerate() {
+            sheet.write_string(r as u32, c as u16, *value).unwrap();
+        }
+    }
+    book.save(&path).unwrap();
+    let read = || review_rows(&path, true, None, &Cancellation::default());
+    let (table, total) = read().unwrap();
+    assert_eq!(table.columns, ["code", "label"]);
+    assert_eq!(total, 2);
+    assert_eq!(table.rows[0], [Some("0005".into()), Some("a\tb".into())]);
+    assert_eq!(table.rows[1], [Some("0006".into()), None]);
+    book.add_worksheet()
+        .write_string(0, 0, "unrelated")
+        .unwrap();
+    book.save(&path).unwrap();
+    assert!(read().err().unwrap().contains("exactly one"));
+}

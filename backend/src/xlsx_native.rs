@@ -155,6 +155,34 @@ impl<R: Read + Seek> Workbook<R> {
         output: &mut impl Write,
         cancelled: &AtomicBool,
     ) -> Result<MaterializedSheet, XlsxError> {
+        self.write(sheet, null_token, output, cancelled, Header::Detect)
+    }
+
+    /// Grid review has no column mapper, so never infer names or shift a row
+    /// into the data based on its values.
+    pub fn write_table(
+        &mut self,
+        null_token: &str,
+        output: &mut impl Write,
+        cancelled: &AtomicBool,
+    ) -> Result<MaterializedSheet, XlsxError> {
+        let [sheet] = self.sheets.as_slice() else {
+            return Err(XlsxError::InvalidSheet);
+        };
+        if sheet.visibility != SheetVisibility::Visible {
+            return Err(XlsxError::InvalidSheet);
+        }
+        self.write(sheet.id, null_token, output, cancelled, Header::Required)
+    }
+
+    fn write(
+        &mut self,
+        sheet: SheetId,
+        null_token: &str,
+        output: &mut impl Write,
+        cancelled: &AtomicBool,
+        header: Header,
+    ) -> Result<MaterializedSheet, XlsxError> {
         check_cancel(cancelled)?;
         if null_token.len() > 1024
             || null_token.chars().count() > 64
@@ -185,7 +213,14 @@ impl<R: Read + Seek> Workbook<R> {
         // Escaping quote-heavy cells must not produce one filesystem syscall per
         // quote. Explicitly disassemble on error so Drop cannot flush cancelled work.
         let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, output);
-        let result = sheet::write(&bytes, &strings, null_token, &mut buffered, cancelled);
+        let result = sheet::write(
+            &bytes,
+            &strings,
+            null_token,
+            &mut buffered,
+            cancelled,
+            header,
+        );
         let result = result.and_then(|summary| {
             buffered.flush().map_err(|_| XlsxError::OutputIo)?;
             check_cancel(cancelled)?;
@@ -194,6 +229,11 @@ impl<R: Read + Seek> Workbook<R> {
         let _ = buffered.into_parts();
         result
     }
+}
+
+enum Header {
+    Detect,
+    Required,
 }
 
 fn check_cancel(cancelled: &AtomicBool) -> Result<(), XlsxError> {

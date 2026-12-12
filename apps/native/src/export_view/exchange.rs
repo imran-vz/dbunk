@@ -481,7 +481,7 @@ impl ExportView {
         }
         if matches!(x.mode, Mode::Compare | Mode::Insert) && x.artifact.is_none() {
             body = body.child(div().child(
-                "CSV, TSV, JSON, JSON Lines, XML or Parquet. Use the TSV action for tab-separated text.",
+                "CSV, TSV, JSON, JSON Lines, XML, Parquet or single-sheet XLSX. Use the TSV action for tab-separated text.",
             ));
         }
         body.child(bar)

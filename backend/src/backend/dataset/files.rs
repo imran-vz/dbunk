@@ -176,6 +176,19 @@ impl Source {
             Box::new(reader)
         };
         let ext = extension(&self.path);
+        let canonical;
+        let (stream, options) = if ext == "xlsx" {
+            let file =
+                crate::backend::csv_transfers::workbook_table(stream, &options.null_token, cancel)?;
+            self.verify()?;
+            canonical = CsvOptions {
+                null_token: options.null_token.clone(),
+                ..Default::default()
+            };
+            (Box::new(file) as Box<dyn Read>, &canonical)
+        } else {
+            (stream, options)
+        };
         let records = if structured_file(&self.path) {
             Records::Structured(structured::open(
                 &ext,

@@ -321,6 +321,54 @@ fn parser_error(error: crate::xlsx_native::XlsxError) -> CsvError {
     }
 }
 
+/// Normalize one selected workbook on the file worker. Only anonymous files
+/// survive the conversion and the parser reservation ends before the next side.
+pub(in crate::backend) fn workbook_table(
+    input: impl std::io::Read,
+    null: &str,
+    cancel: &crate::backend::result_files::Cancellation,
+) -> Result<std::fs::File, String> {
+    use crate::xlsx_native::{Workbook, XlsxError};
+    use std::io::Read;
+    static PARSER: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(64 * 1024 * 1024 / crate::xlsx_native::WORKING_BYTES);
+    let _permit = PARSER
+        .try_acquire()
+        .map_err(|_| "Another workbook is being read. Try again when it finishes")?;
+    let io = "Could not prepare the workbook. Check the file and available disk space";
+    let mut snapshot = tempfile::tempfile().map_err(|_| io)?;
+    let copied = std::io::copy(&mut input.take(MAX_WORKBOOK_BYTES + 1), &mut snapshot);
+    if cancel.is_cancelled() {
+        return Err("Workbook import cancelled".into());
+    }
+    if copied.map_err(|_| io)? > MAX_WORKBOOK_BYTES {
+        return Err("Choose a workbook up to 256 MiB".into());
+    }
+    snapshot.rewind().map_err(|_| io)?;
+    let mut workbook = Workbook::open(snapshot, cancel.interrupted()).map_err(|e| e.to_string())?;
+    let mut output = tempfile::tempfile().map_err(|_| io)?;
+    let mut bounded = LimitedWriter {
+        file: &mut output,
+        written: 0,
+        exceeded: false,
+    };
+    let result = workbook.write_table(null, &mut bounded, cancel.interrupted());
+    if bounded.exceeded {
+        return Err("Converted workbook exceeds 512 MiB".into());
+    }
+    let summary = result.map_err(|e| match e {
+        XlsxError::InvalidSheet => {
+            "Choose a workbook with exactly one visible sheet and a complete header row".into()
+        }
+        _ => e.to_string(),
+    })?;
+    if summary.cached_formula_cells > 0 {
+        return Err("Save the worksheet as values before importing formulas into the grid".into());
+    }
+    output.rewind().map_err(|_| io)?;
+    Ok(output)
+}
+
 fn canonicalize(
     path: &std::path::Path,
     options: &crate::postgres::transfer::csv::CsvOptions,

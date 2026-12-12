@@ -7,7 +7,7 @@ use std::{
     io::{self, Cursor, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
 };
@@ -25,21 +25,36 @@ const FINISHED: u8 = 3;
 
 /// One token per file job. cancel never waits for filesystem or encoding work.
 #[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicU8>);
+pub struct Cancellation(Arc<JobState>);
+
+#[derive(Debug, Default)]
+struct JobState {
+    phase: AtomicU8,
+    // The workbook reader also checks for cancellation during in-memory XML scans.
+    interrupted: AtomicBool,
+}
 impl Cancellation {
     /// True only when cancellation wins publication admission (or already won).
     pub fn cancel(&self) -> bool {
-        matches!(
+        let won = matches!(
             self.0
+                .phase
                 .compare_exchange(ACTIVE, CANCELLED, Ordering::AcqRel, Ordering::Acquire),
             Ok(_) | Err(CANCELLED)
-        )
+        );
+        if won {
+            self.0.interrupted.store(true, Ordering::Release);
+        }
+        won
+    }
+    pub(super) fn interrupted(&self) -> &AtomicBool {
+        &self.0.interrupted
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == CANCELLED
+        self.0.phase.load(Ordering::Acquire) == CANCELLED
     }
     fn check(&self) -> Result<(), Error> {
-        match self.0.load(Ordering::Acquire) {
+        match self.0.phase.load(Ordering::Acquire) {
             ACTIVE => Ok(()),
             CANCELLED => Err(Error::Cancelled),
             _ => Err(Error::JobFinished),
@@ -47,6 +62,7 @@ impl Cancellation {
     }
     fn admit_publication(&self) -> Result<(), Error> {
         self.0
+            .phase
             .compare_exchange(ACTIVE, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
             .map_err(|state| {
@@ -380,7 +396,7 @@ pub(super) fn publish_temporary(
 ) -> Result<(), Error> {
     cancel.admit_publication()?;
     let result = temporary.persist_noclobber(destination);
-    cancel.0.store(FINISHED, Ordering::Release);
+    cancel.0.phase.store(FINISHED, Ordering::Release);
     result.map_err(|error| {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
             Error::DestinationExists

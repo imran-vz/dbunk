@@ -868,7 +868,7 @@ impl GridChanges {
                         ),
                     )
                 })
-                .child("CSV/TSV with header (\\N is NULL), JSON, JSONL, XML or Parquet");
+                .child("CSV/TSV with header (\\N is NULL), JSON, JSONL, XML, Parquet or single-sheet XLSX");
         }
         bar = bar.child(ui::grow()).child(
             ui::button(

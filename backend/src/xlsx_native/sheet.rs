@@ -24,6 +24,7 @@ pub(super) fn write(
     null: &str,
     output: &mut impl Write,
     cancel: &AtomicBool,
+    mode: super::Header,
 ) -> Result<MaterializedSheet, XlsxError> {
     let mut extent = Extent::default();
     cells::scan(bytes, strings, cancel, |cell| {
@@ -80,9 +81,11 @@ pub(super) fn write(
         });
     }
     let width = (extent.right - extent.left + 1) as usize;
-    let header = extent.last > extent.first
-        && extent.first_text
-        && (extent.second_numeric || extent.second_cells < width);
+    let required = matches!(mode, super::Header::Required);
+    let header = required
+        || extent.last > extent.first
+            && extent.first_text
+            && (extent.second_numeric || extent.second_cells < width);
     let mut columns = Vec::with_capacity(width);
     // Synthetic names are small. Existing headings borrow the first row until the
     // header is written, so normalization cannot clone an 8 MiB row.
@@ -92,7 +95,15 @@ pub(super) fn write(
     let mut labels = Vec::with_capacity(width);
     for (i, generated) in columns.iter().enumerate() {
         let col = extent.left + i as u32;
-        let label = if header {
+        let label = if required {
+            extent
+                .first_values
+                .iter()
+                .find(|(c, _)| *c == col)
+                .map(|(_, value)| value.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .ok_or(XlsxError::InvalidSheet)?
+        } else if header {
             extent
                 .first_values
                 .iter()
