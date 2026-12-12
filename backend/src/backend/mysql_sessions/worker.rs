@@ -33,6 +33,7 @@ pub(super) struct Opened {
     pub connection_id: String,
     pub resolved: StoredConnection,
     pub route: ProbeRoute,
+    pub bridge: Option<super::bridge::Bridge>,
     pub options: MySqlConnectOptions,
     pub session: Session,
 }
@@ -106,6 +107,10 @@ pub(super) fn spawn(
         retire,
         status: observe,
         cancel: kill.clone(),
+        socket_directory: opened
+            .bridge
+            .as_ref()
+            .map(|bridge| Arc::downgrade(&bridge.directory)),
         tracker: tracker.clone(),
         next_id: std::sync::atomic::AtomicU64::new(0),
     });
@@ -124,8 +129,10 @@ pub(super) fn spawn(
         server_version: opened.session.server.version.clone(),
     };
     let route = opened.route;
+    let bridge = opened.bridge;
     inner.tasks.track_task(tokio::spawn(async move {
         worker.run(receive, retired).await;
+        drop(bridge);
         drop(route);
         owner.mysql.remove(key);
     }));

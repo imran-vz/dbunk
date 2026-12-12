@@ -51,6 +51,8 @@ pub(crate) struct ForeignKey {
 /// `AUTO_INCREMENT=` counter, which the seed's own inserts advance.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Catalog {
+    /// Failover can pick a different host between review and apply.
+    selected_peer: Option<std::net::SocketAddr>,
     database: String,
     table: String,
     definition: String,
@@ -229,6 +231,7 @@ fn group(rows: Vec<(String, String)>) -> Vec<(String, Vec<String>)> {
 async fn inspect_catalog(
     connection: &mut MySqlConnection,
     endpoint: &TableSeedEndpoint,
+    selected_peer: Option<std::net::SocketAddr>,
 ) -> Result<Catalog, Failure> {
     let (database, table) = (endpoint.schema.as_str(), endpoint.table.as_str());
     let kind = sqlx::query(
@@ -350,6 +353,7 @@ async fn inspect_catalog(
         return Err(TableSeedError::Limit.into());
     }
     Ok(Catalog {
+        selected_peer,
         database: database.to_owned(),
         table: table.to_owned(),
         definition,
@@ -373,7 +377,13 @@ async fn route(
     inner: &crate::backend::Inner,
     stored: &crate::MySqlStoredConnection,
     deadline: Instant,
-) -> Result<(crate::backend::bastions::ProbeRoute, MySqlConnectOptions), Failure> {
+) -> Result<
+    (
+        crate::backend::bastions::ProbeRoute,
+        crate::backend::mysql_sessions::Prepared,
+    ),
+    Failure,
+> {
     let (route, resolved) = crate::backend::bastions::route_probe(
         &inner.state,
         crate::StoredConnection::MySQL(stored.clone()),
@@ -384,13 +394,11 @@ async fn route(
     let crate::StoredConnection::MySQL(resolved) = &resolved else {
         return Err(TableSeedError::UnsupportedTarget.into());
     };
-    let options = tokio::time::timeout_at(
-        deadline,
-        crate::backend::mysql_sessions::connect_options(resolved),
-    )
-    .await
-    .map_err(|_| TableSeedError::Timeout)?
-    .map_err(|_| TableSeedError::UnsupportedTarget)?;
+    let options =
+        tokio::time::timeout_at(deadline, crate::backend::mysql_sessions::prepare(resolved))
+            .await
+            .map_err(|_| TableSeedError::Timeout)?
+            .map_err(|_| TableSeedError::UnsupportedTarget)?;
     Ok((route, options))
 }
 
@@ -458,12 +466,21 @@ pub(crate) async fn inspect(
         _ = control.cancelled() => Err(TableSeedError::Cancelled.into()),
         r = route(inner, stored, deadline) => r,
     };
-    let (_route, options) = resolved?;
-    inspect_with(&options, intent, target, control, deadline).await
+    let (_route, prepared) = resolved?;
+    inspect_with(
+        &prepared.options,
+        prepared.selected_peer,
+        intent,
+        target,
+        control,
+        deadline,
+    )
+    .await
 }
 
 async fn inspect_with(
     options: &MySqlConnectOptions,
+    selected_peer: Option<std::net::SocketAddr>,
     intent: TableSeedIntent,
     target: TableSeedConnection,
     control: &Control,
@@ -477,7 +494,7 @@ async fn inspect_with(
                 .execute("START TRANSACTION READ ONLY")
                 .await
                 .map_err(|e| sqlx_failure(&e))?;
-            inspect_catalog(&mut session.connection, &intent.endpoint).await
+            inspect_catalog(&mut session.connection, &intent.endpoint, selected_peer).await
         }
         .await;
         let _ = session.connection.close().await;
@@ -613,7 +630,16 @@ pub(crate) async fn execute(
         r = route(inner, stored, deadline) => r,
     };
     match resolved {
-        Ok((_route, options)) => execute_with(&options, plan, control, deadline).await,
+        Ok((_route, prepared)) => {
+            // A multi-host review is for the peer that supplied the catalog.
+            // A recovered primary or a different replica needs a fresh review.
+            if !target_of(&plan)
+                .is_ok_and(|catalog| catalog.selected_peer == prepared.selected_peer)
+            {
+                return Execution::failed(false, TableSeedError::TargetChanged.into());
+            }
+            execute_with(&prepared.options, plan, control, deadline).await
+        }
         Err(failure) => Execution::failed(false, failure),
     }
 }
@@ -641,7 +667,9 @@ async fn execute_with(
             .execute(format!("SELECT 1 FROM {target} LIMIT 0").as_str())
             .await
             .map_err(|e| sqlx_failure(&e))?;
-        if &inspect_catalog(connection, &plan.intent.endpoint).await? != catalog {
+        if &inspect_catalog(connection, &plan.intent.endpoint, catalog.selected_peer).await?
+            != catalog
+        {
             return Err(TableSeedError::TargetChanged.into());
         }
         let seed = finalize(connection, &plan, catalog).await?;
@@ -681,7 +709,9 @@ async fn execute_with(
             offset += count;
             control.progress(u64::from(offset));
         }
-        if &inspect_catalog(connection, &plan.intent.endpoint).await? != catalog {
+        if &inspect_catalog(connection, &plan.intent.endpoint, catalog.selected_peer).await?
+            != catalog
+        {
             return Err(TableSeedError::TargetChanged.into());
         }
         Ok::<u64, Failure>(inserted)
@@ -746,6 +776,7 @@ mod tests {
     #[test]
     fn catalogs_become_seed_tables() {
         let catalog = Catalog {
+            selected_peer: None,
             database: "shop".into(),
             table: "orders".into(),
             definition: String::new(),
@@ -872,6 +903,7 @@ mod tests {
 
         let refused = inspect_with(
             &options,
+            None,
             intent("native_seed_log", 5),
             target.clone(),
             &control,
@@ -888,6 +920,7 @@ mod tests {
 
         let plan = inspect_with(
             &options,
+            None,
             intent("native_seed_orders", 500),
             target.clone(),
             &control,
@@ -913,6 +946,7 @@ mod tests {
         // A change between review and run is refused and writes nothing.
         let plan = inspect_with(
             &options,
+            None,
             intent("native_seed_orders", 10),
             target,
             &control,

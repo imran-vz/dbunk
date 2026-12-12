@@ -87,6 +87,61 @@ pub(crate) fn mysql_encoding(
     Ok((charset, collation))
 }
 
+/// Hostnames and bare IPv6 addresses inherit the configured port. An explicit
+/// port on an IPv6 address requires brackets.
+pub(crate) fn mysql_hosts(connection: &MySqlStoredConnection) -> Result<Vec<(&str, u16)>, String> {
+    fn host(value: &str) -> Result<&str, String> {
+        let name = value
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(value);
+        if name.is_empty()
+            || name.len() > 253
+            || rustls_pki_types::ServerName::try_from(name).is_err()
+        {
+            return Err("Enter a valid MySQL hostname or IP address".into());
+        }
+        Ok(name)
+    }
+
+    let port = if connection.port == 0 {
+        3306
+    } else {
+        connection.port
+    };
+    let mut targets = vec![(host(&connection.host)?, port)];
+    let Some(hosts) = connection.options.mysql_hosts.as_deref() else {
+        return Ok(targets);
+    };
+    if connection.options.mysql_socket.is_some()
+        || connection.ssh_tunnel.enabled
+        || connection.options.tunnel_server_name.is_some()
+    {
+        return Err("MySQL alternate hosts require a direct TCP connection".into());
+    }
+    if hosts.len() > 4096 || hosts.split(',').count() > 8 {
+        return Err("Use up to eight MySQL alternate hosts".into());
+    }
+    for entry in hosts.split(',').map(str::trim) {
+        let target = if entry.parse::<std::net::Ipv6Addr>().is_ok() || entry.ends_with(']') {
+            (host(entry)?, port)
+        } else if let Some((name, explicit)) = entry.rsplit_once(':') {
+            let port = explicit
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or("MySQL alternate port must be between 1 and 65535")?;
+            (host(name)?, port)
+        } else {
+            (host(entry)?, port)
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
+}
+
 /// SQLx accepts underscore spellings on URLs. Both the native driver and
 /// the legacy catalog path parse this same value.
 pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static str, String> {
@@ -119,6 +174,14 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
     let mode = options
         .mysql_tls
         .unwrap_or(if connection.ssl { Preferred } else { Disabled });
+    if let Some(name) = options.server_name.as_deref() {
+        if mode == Disabled || rustls_pki_types::ServerName::try_from(name).is_err() {
+            return Err("A MySQL TLS server name requires TLS and a valid DNS name or IP".into());
+        }
+    }
+    if options.mysql_hosts.is_some() {
+        mysql_hosts(connection)?;
+    }
     validate_material(
         options,
         !matches!(mode, Disabled),

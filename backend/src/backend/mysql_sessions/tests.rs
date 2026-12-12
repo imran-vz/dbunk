@@ -923,3 +923,123 @@ async fn live_session_tree_documents_cancel_and_failures() {
     assert_eq!(observer.closed().await, None);
     assert_eq!(backend.0.mysql.len(), 0);
 }
+
+#[test]
+fn alternate_hosts_validate_addresses_and_reject_ambiguous_routes() {
+    use crate::dispatch::transport::{mysql_hosts, mysql_mode};
+
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.port = 4406;
+    mysql.options.mysql_hosts = Some("db2, db3:3306, [::1]:4407, ::2, db2".into());
+    assert_eq!(
+        mysql_hosts(&mysql).unwrap(),
+        [
+            ("db.example", 4406),
+            ("db2", 4406),
+            ("db3", 3306),
+            ("::1", 4407),
+            ("::2", 4406)
+        ]
+    );
+    mysql.ssh_tunnel.enabled = true;
+    assert!(mysql_mode(&mysql).is_err());
+    mysql.ssh_tunnel.enabled = false;
+    mysql.options.mysql_socket = Some("/tmp/mysql.sock".into());
+    assert!(mysql_mode(&mysql).is_err());
+    mysql.options.mysql_socket = None;
+    for invalid in [
+        "db2,,db3",
+        "db:0",
+        "db:65536",
+        "mysql://db",
+        "user@db",
+        "db/a",
+        "a,b,c,d,e,f,g,h,i",
+    ] {
+        mysql.options.mysql_hosts = Some(invalid.into());
+        assert!(mysql_mode(&mysql).is_err(), "{invalid}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ssh_bridge_keeps_the_remote_identity_and_removes_the_private_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.host = "127.0.0.1".into();
+    mysql.port = listener.local_addr().unwrap().port();
+    mysql.ssh_tunnel.enabled = true;
+    mysql.options.tunnel_server_name = Some("original.example".into());
+    mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
+    let prepared = prepare(&mysql).await.unwrap();
+    assert_eq!(prepared.options.get_host(), "original.example");
+    assert!(matches!(
+        prepared.options.get_ssl_mode(),
+        MySqlSslMode::VerifyIdentity
+    ));
+    let socket = prepared.options.get_socket().unwrap().clone();
+    let parent = socket.parent().unwrap();
+    assert_eq!(
+        parent.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        prepared.resolved.options.mysql_socket.as_deref(),
+        socket.to_str()
+    );
+    assert_eq!(prepared.resolved.host, "original.example");
+
+    // No database protocol: synthetic peers exercise both the initial stream
+    // and a second connection for metadata or cancellation.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for byte in [42, 56] {
+            let mut local = UnixStream::connect(&socket).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_u8(byte).await.unwrap();
+            assert_eq!(local.read_u8().await.unwrap(), byte);
+            local.write_u8(byte + 1).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), byte + 1);
+        }
+    })
+    .await
+    .unwrap();
+    drop(prepared);
+    assert!(!parent.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tcp_failure_can_select_a_replica_without_overriding_the_tls_name() {
+    use tokio::net::{TcpListener, TcpSocket};
+    let unused = TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let secondary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = secondary.local_addr().unwrap();
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.host = "127.0.0.1".into();
+    mysql.port = unused.local_addr().unwrap().port();
+    mysql.options.mysql_hosts = Some(address.to_string());
+    mysql.options.server_name = Some("cluster.example".into());
+    mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
+    let prepared = prepare(&mysql).await.unwrap();
+    assert_eq!(prepared.selected_peer, Some(address));
+    assert_eq!(prepared.options.get_host(), "cluster.example");
+    assert_eq!(prepared.options.get_port(), address.port());
+    assert!(prepared.resolved.options.mysql_hosts.is_none());
+}
