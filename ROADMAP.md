@@ -4,11 +4,16 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-The six tabular engines support reviewed edits and whole-table export. A grid import can review up to 10,000 rows within 1 MiB. Export compares up to 64 tables per side and suggests nullable column additions and selected PostgreSQL and SQL Server type widening. File tools compare CSV or TSV exports by key and convert them to INSERT scripts without retaining every row. Redis supports standalone sockets, Cluster routing, Sentinel primary checks and reviewed edits for RedisJSON and time-series samples.
+All six tabular engines support reviewed edits and whole-table export. The shared grid stages large CSV and TSV imports, including gzip, in encrypted batches. PostgreSQL has its own transfer workflow. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, time series, filters and sketches.
 
-Connection options now include PostgreSQL direct TLS and Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with a local Java keystore, Cassandra secure connect bundles and separate SQLCipher attachment keys. Five engines have read-only tools for inspecting server state and metadata.
+Connection options include PostgreSQL password files, direct TLS and macOS Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite can change encryption by copying into a new file.
 
-Remaining work includes streaming imports beyond the grid review limit, schema synchronization for indexes and constraints, additional Redis module editors, vault and enclave providers for Always Encrypted, and wider native type support. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) cover local servers. Azure CLI, VM managed identity, enterprise Kerberos and managed deployments still need environment-specific verification.
+### Remaining compatibility work
+
+- Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
+- PostgreSQL SQLx pooling still has driver limits. GSS transport encryption and a PL/pgSQL debugger are unavailable. MySQL requires UTF-8 and supported driver authentication.
+- Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. Large imports commit by batch. SQL Server and Cassandra commit by row.
+- SQLCipher copy sources require default settings. ClickHouse has limits for dynamically typed overflow values. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
 
 ## Historical PostgreSQL baseline
 

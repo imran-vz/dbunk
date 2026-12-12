@@ -24,7 +24,7 @@ kept until the native equivalents are documented.
   refuse this mode.
   GSSAPI authentication uses a macOS Kerberos ticket over Verify full.
   SQL Server strict mode requires verified TLS before PRELOGIN. Always
-  Encrypted is a separate JDBC session with a pinned local keystore. Its
+  Encrypted uses a separate JDBC session with a pinned local keystore or versioned Azure Key Vault key. Its
   bound values are ephemeral and participate in the review digest.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
   ClickHouse supports HTTP and native TCP, both with optional verified TLS.
@@ -120,7 +120,10 @@ kept until the native equivalents are documented.
 - **Pinned structure** holds bounded snapshots of up to 64 tables' catalog
   metadata. The comparison reports unavailable categories. A migration
   preview can suggest adding nullable columns in the same dialect and
-  widening selected PostgreSQL or SQL Server types. It cannot execute DDL.
+  widening selected PostgreSQL or SQL Server types. It also covers eligible indexes and constraints. It cannot execute DDL.
+- **File import review** captures driver-validated batches and SQL on encrypted
+  temporary storage. Applying consumes the review once. Completed batches
+  survive cancellation or failure of a later batch.
 - **Whole-table export** reads the relation again. It ignores the grid's
   selection, ordering and page. File comparison sorts two completed exports
   by key on disk. Script conversion uses grid column metadata and takes
