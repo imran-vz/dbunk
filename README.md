@@ -10,7 +10,7 @@ The app is built with Rust and [GPUI](https://www.gpui.rs/) (Zed's UI framework,
 
 dbunk is **pre-alpha** and under heavy development. Expect rough edges, missing features, and breaking changes between releases. Do not point it at production databases yet.
 
-The native app connects to PostgreSQL, MySQL, SQLite, ClickHouse, Redis, Microsoft SQL Server and Cassandra. You can review row changes on all six tabular engines, compare captured results by key and generate INSERT scripts for another engine. Redis has a key browser and command console. PostgreSQL has the broadest administration tools. See [connection settings](docs/CONNECTIONS.md) for examples and [adapter coverage](docs/adapter-coverage.html) for limits.
+The native app connects to PostgreSQL, MySQL, SQLite, ClickHouse, Redis, Microsoft SQL Server and Cassandra. You can review row changes on all six tabular engines, compare table structures and export whole tables. Compare large CSV or TSV files by key or convert them to INSERT scripts for another engine. Redis has a key browser, a command console and reviewed JSON edits. PostgreSQL has the broadest administration tools. See [connection settings](docs/CONNECTIONS.md) for examples and [adapter coverage](docs/adapter-coverage.html) for limits.
 
 ## Install (pre-alpha)
 

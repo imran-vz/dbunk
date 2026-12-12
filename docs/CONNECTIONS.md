@@ -6,7 +6,7 @@ Use server-side permissions for read-only access. Review a write before applying
 
 ## Importing a connection
 
-On a new connection, select the engine and choose **Import connection string**. PostgreSQL has its own URI and service import. Import reads clipboard text and fills the form. Review the host, credentials, TLS settings and read-only switch before testing or saving. Unknown or conflicting options stop the import. It never starts a sign-in process.
+On a new connection, select the engine and choose **Import connection string**. Import reads clipboard text and fills the form. Review the host, credentials, TLS settings and read-only switch before testing or saving. Unknown or conflicting options stop the import. It never starts a sign-in process.
 
 | Engine | Example without credentials |
 |---|---|
@@ -17,11 +17,11 @@ On a new connection, select the engine and choose **Import connection string**. 
 | SQL Server | `Server=tcp:db.example,1433;Initial Catalog=orders;Encrypt=True;TrustServerCertificate=False` |
 | Cassandra | `cassandras://node-a.example,node-b.example/orders?localDC=dc1&pageSize=500` |
 
-SQL Server accepts ADO.NET and JDBC syntax. MySQL also accepts MariaDB URLs. ClickHouse uses `clickhouse` and `clickhouses` for TCP, `clickhouse+http` and `clickhouse+https` for HTTP. In a URI, percent-encode delimiters inside usernames and passwords. Clear the clipboard after importing secrets.
+SQL Server accepts ADO.NET and JDBC syntax. MySQL also accepts MariaDB URLs. ClickHouse uses `clickhouse` and `clickhouses` for TCP, `clickhouse+http` and `clickhouse+https` for HTTP. [ClickHouse JDBC](https://clickhouse.com/docs/integrations/language-clients/java/jdbc) defaults to HTTP. Use `jdbc:clickhouse:https://db.example:8443/default` for HTTPS. In a URI, percent-encode delimiters inside usernames and passwords. Clear the clipboard after importing secrets.
 
 ## PostgreSQL
 
-Use **Import URI from clipboard** on a new connection, or enter a service name and choose **Import service file**. The file picker reads one named section from a local UTF-8 file up to 1 MiB. For example, a service called `reporting` can use these settings.
+Use **Import connection string** on a new connection. It accepts PostgreSQL URIs, compatible JDBC URLs such as `jdbc:postgresql://db.example/reports?ssl=true` and libpq keyword strings such as `host=db.example dbname='daily reports' sslmode=verify-full`. JDBC `ssl=true` requires certificate and hostname verification. For a named service, enter the service name and choose **Import service file**. The file picker reads one named section from a local UTF-8 file up to 1 MiB. For example, a service called `reporting` can use these settings.
 
 ```ini
 [reporting]
@@ -38,11 +38,17 @@ application_name=dbunk
 connect_timeout=8
 ```
 
+The importer maps supported startup settings to the form, including statement, lock and idle transaction timeouts, time zone, search path, application name and read-only mode. The driver applies these settings after login. Unsupported startup flags and conflicting credentials stop the import.
+
 Service timeouts use seconds. The form uses milliseconds. Review the imported fields before connecting. The importer does not follow includes or consult password files. In the form, alternate hosts without a port inherit the primary port. Use brackets around an IPv6 address when specifying a port.
 
 Use the absolute socket directory as Host for a local Unix socket. Choose **Disable** and remove TLS fields, SSH and alternate hosts. Port selects the socket filename.
 
 For direct TCP, the dedicated driver can try another host after a DNS or TCP failure or a successful login to a server that does not match the requested target. TLS and authentication errors stop the search. Choose `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. Random order shuffles the candidates before connecting. This selection never replays a user query. Backup and restore pin one endpoint for the job. Pooled operations that cannot enforce a setting refuse it.
+
+Choose **Allow** only when a deployment requires a plaintext-first connection. Login details may travel without encryption. The dedicated driver retries with mandatory TLS on the same TCP peer only if the first reply is an access rejection (SQLSTATE `28000`). It never retries after a password challenge, an ambiguous disconnect or a query. The TLS retry does not verify server identity. Prefer **Verify full** for authenticated TLS.
+
+This is a narrower fallback than [libpq Allow](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-SSLMODE). SQLx pool operations reject Allow. Backup and restore pin the transport discovered before starting the tool. Do not combine Allow with certificate files, a TLS name override or required channel binding.
 
 Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH.
 
@@ -56,7 +62,9 @@ Use a matching UTF-8 character set and collation. Session settings include a tim
 
 Choose an existing absolute path, or turn on **Create new file on save** and type a new path. Creation refuses to overwrite an existing file. If saving the profile fails after file creation, turn off creation before retrying. Enter `:memory:` for a writable temporary database that disappears when the session closes.
 
-For SQLCipher, enter a passphrase and choose compatibility version 1 through 4 if the file needs it. An incorrect passphrase fails the open. Turning off SQLCipher does not decrypt a file.
+For SQLCipher, enter a passphrase or enable **Raw key** and enter 64 hexadecimal digits for a 32-byte key. If you also supply a 16-byte salt, append its 32 hex digits. Switching key formats requires re-entry. Incorrect credentials fail the open. Turning off SQLCipher does not decrypt a file.
+
+Match the original [SQLCipher settings](https://www.zetetic.net/sqlcipher/sqlcipher-api/). Compatibility versions 1 through 4 set defaults. You can override the page size (a power of two from 512 through 65,536), passphrase iteration count, KDF hash and HMAC hash (SHA1, SHA256 or SHA512). Leave overrides blank to use defaults.
 
 **Attachments** accepts a JSON array of up to ten existing files. Each schema needs a unique name other than `main` or `temp`.
 
@@ -64,25 +72,33 @@ For SQLCipher, enter a passphrase and choose compatibility version 1 through 4 i
 [{"schema":"archive","path":"/absolute/path/archive.sqlite"}]
 ```
 
-An encrypted session uses the same passphrase for each attachment. Read-only sessions open attachments read-only. TLS does not apply to these local files.
+An encrypted session uses the main key settings for each attachment. Read-only sessions open attachments read-only. TLS does not apply to these local files.
 
 ## ClickHouse
 
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
-Enter settings as comma-separated pairs, for example `max_block_size=8192,join_use_nulls=1,session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. TCP accepts INSERT SELECT and typed VALUES, including decimals, nested arrays, tuples and maps. Use HTTP for other expressions or input formats. To read JSON over TCP on servers that support it, set `output_format_native_write_json_as_string=1`. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
+Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. TCP accepts INSERT SELECT and typed VALUES, including decimals, nested arrays, tuples and maps. Use HTTP for other expressions or input formats. To read JSON over TCP on servers that support it, set `output_format_native_write_json_as_string=1`. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
 
-For standalone access, enter the host, port, ACL user if required, password and database number. For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel port, enter the service name and use the separate Sentinel credentials. The database credentials belong to the primary. The primary must allow `ROLE`. When the primary changes, the client refreshes its connections and withholds the pending command. Check the outcome before sending it again.
+For standalone access, enter the host, port, optional ACL user, password and database number. For a local socket, enter its absolute path in Host or import `redis+unix:///tmp/redis%20test.sock?db=2&protocol=3`. Sockets cannot use TLS, SSH, Sentinel or Cluster.
+
+For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel port, enter the service name and use the separate Sentinel credentials. The database credentials belong to the primary. The primary must allow `ROLE`. When the primary changes, the client refreshes its connections and withholds the pending command. Check the outcome before sending it again.
 
 For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts separated by commas. Every advertised primary must be reachable. Key scans span primaries. A topology change can invalidate a scan and require a restart. Server commands run on one node. Transactions and multi-key writes must stay in one hash slot. Use a shared hash tag such as `{order:42}` for related keys. Cross-slot `MGET` and `EXISTS` require confirmation and can see different points in time. The limit is 64 slots. `MGET` also needs `STRLEN` permission. The client can follow one verified redirect for supported commands. It never retries a write after an ambiguous network failure.
+
+The key inspector shows up to 200 recent time-series samples, newest first. For Bloom and Cuckoo filters, count-min sketches, Top-K and t-digest, it shows read-only statistics when the account can run the corresponding INFO command.
+
+Open a RedisJSON key to inspect up to 256 KiB. Review a replacement of up to 64 KiB before applying. If the key changed, reload and review the new document. Expiring documents require Redis 7 or later. The editor checks the original document and preserves its absolute expiry. The server must permit the JSON, expiry and transaction commands it uses.
 
 ## Microsoft SQL Server
 
 Enter a host and TCP port, or enter `host\instance` and clear Port for discovery. SSH requires a fixed TCP port. Choose SQL credentials, a supplied Microsoft Entra token or the current macOS Kerberos ticket. Kerberos needs a fully qualified service name. Kerberos and Azure redirects both require verified TLS and a direct connection.
 
 **Azure CLI** uses the active local [Azure CLI account](https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-get-access-token) to obtain a token on each new connection. Use a direct public `*.database.windows.net` logical server on port 1433 with system trust and verified TLS. Leave the login and password empty. A pasted token must be replaced manually when it expires.
+
+**Managed identity** requests a token from [Azure VM metadata](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-use-vm-token) on the machine running the app. Leave the client ID empty for the system identity or supply a user-assigned client UUID. This requires the same public Azure SQL endpoint and trust settings as Azure CLI. A laptop connected to an Azure VM over SSH cannot borrow its identity.
 
 Set application name, language, date order, transaction isolation and lock timeout in milliseconds as needed. A lock timeout of zero fails immediately on contention. Select the full script to run multiple batches. A line containing `GO 2` repeats the preceding batch twice. The limit is 64 batches including repetitions.
 
@@ -100,7 +116,9 @@ On MySQL, SQLite, SQL Server and ClickHouse data pages, click a column heading t
 
 PostgreSQL has its own staged table editor. In a writable MySQL, SQLite, SQL Server, Cassandra or eligible ClickHouse table, double-click a cell or check rows and choose **Update** or **Delete**. For a multi-row update, enter a header and one row of replacements. Use **Review SQL** to check the statements and affected rows before applying them.
 
-**Add rows** accepts pasted or local UTF-8 CSV and TSV. Include column names and omit generated columns. An unquoted `\N` means NULL. Quote it for literal text. A review accepts up to 1,000 rows, 100,000 cells and 1 MiB of input. Individual values, generated statements and specific engines can have tighter limits.
+**Add rows** accepts pasted or local UTF-8 CSV and TSV, including gzip files. To stage part of a file, enter a range such as `1001-1500` in **File rows** before choosing **Open file**. Records start at 1 after the header. A quoted value with a line break stays in one record. Leave the field blank to request every row. Each selection scans the file for parsing errors and checks its width. Only the selected values go to the editor. Review each batch separately. Earlier batches remain committed if a later one fails.
+
+Include column names and omit generated columns. An unquoted `\N` means NULL. Quote it for literal text. A review accepts up to 1,000 rows, 100,000 cells and 1 MiB of input. Individual values, generated statements and specific engines can have tighter limits.
 
 - SQLite and MySQL use a guarded transaction. Finish any open transaction first. MySQL requires InnoDB.
 - SQL Server and Cassandra apply one statement per row. Earlier confirmed writes stay committed if a later one fails. Reload after a conflict. Cassandra uses conditional writes and refuses updates that could recreate a missing row.
@@ -115,6 +133,21 @@ In SQL Server or Cassandra **Structure**, choose a column or index operation to 
 3. For a file, choose **Insert script**, set the destination engine, schema or keyspace and table, and preview the script. Check types and keys before running it. Cassandra INSERT can overwrite an existing key.
 4. For a writable destination with **Add rows**, choose **Use pinned rows**, check the headers and values, and review the generated changes.
 
-These tools use captured rows only. A page or a selection can cover part of a table. Partial results with omitted data cannot be compared or transferred. A capture is limited to 8 MiB and 100,000 cells including headings. Comparison and INSERT scripts accept up to 10,000 rows. The preview shows the first 64 KiB of a report or script. Saved output is limited to 8 MiB.
+The steps above use captured rows only. A page or a selection can cover part of a table. Partial results with omitted data cannot be compared or transferred. A capture is limited to 8 MiB and 100,000 cells including headings. Comparison and INSERT scripts accept up to 10,000 rows. The preview shows the first 64 KiB of a report or script. Saved output is limited to 8 MiB.
+
+### Whole tables and large files
+
+Open a table and choose **Export** and **Whole table**. SQLite, MySQL, SQL Server, Cassandra and ClickHouse read every column and row again on the current session. Grid selection, page and sort do not apply. Use PostgreSQL's separate whole-table CSV export on PostgreSQL.
+
+The shared exporter supports UTF-8 CSV, TSV and JSON Lines, with optional gzip. CSV and TSV include headers and use an unquoted `\N` for NULL. JSON Lines contains strings or null. A decoded row must fit 16 MiB, including cell overhead. Driver and server limits can stop the read earlier. Cancellation may close a busy session. Choose a new file each time.
+
+- For a comparison, open **Compare**, enter a unique non-null key and choose **Compare CSV files** or **Compare TSV files**. Select the original, then the new file, then a new JSON report. Both files need the same named columns. Column order may differ. Allow temporary disk space for sorting. The files can reflect different points in time.
+- For an INSERT script, open a grid with matching headers in the same order. In **Insert script**, set the destination and choose **CSV to script** or **TSV to script**. The converter uses the grid's column types when available and preserves input order and duplicates. It does not run the script. Review types and keys before executing it.
+
+File inputs accept UTF-8, plain or gzip, up to 8 GiB each before and after decompression, 50 million rows, 1,600 columns, 1 MiB per field and 8 MiB per record. An INSERT script can reach 8 GiB with up to 8 MiB per statement. A failed conversion or comparison leaves no partial output.
+
+### Comparing table structures
+
+In **Export**, choose **Structure** and **Pin structure** on the source table. Open the destination table and choose **Compare structure**. The report lists available metadata and omissions. Cross-engine comparisons focus on columns and available primary keys. **Preview migration** can suggest adding eligible nullable scalar columns within the same dialect. Review other changes manually. The preview never runs SQL. Each snapshot can hold 4 MiB of metadata and the combined output can reach 8 MiB.
 
 [Coverage and limitations](adapter-coverage.html) · [Local driver checks](LOCAL_CHECKS.md#disposable-adapter-checks)

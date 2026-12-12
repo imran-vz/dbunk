@@ -19,6 +19,9 @@ kept until the native equivalents are documented.
   Cassandra use separate variants with a shared network record. Credentials
   come from the selected credential store when the connection opens.
   PostgreSQL keeps its legacy `ssl` mirror, with `tlsOptions` taking precedence.
+  PostgreSQL Allow tries plaintext first. Only an initial access rejection
+  can trigger one encrypted retry on the selected address. SQLx operations
+  refuse this mode.
   MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
   ClickHouse supports HTTP and native TCP, both with optional verified TLS.
   Redis, SQL Server and Cassandra have explicit TLS and verification switches.
@@ -109,7 +112,15 @@ kept until the native equivalents are documented.
 - **Pinned result** is one in-memory copy of a completed selection or
   retained grid. Compare matches exact, non-null keys. A destination can
   stage the pin as an editable insert, subject to its own write policy.
-  A pin never includes an open session or credentials.
+  The pin does not retain a connection handle. Treat the values as sensitive.
+- **Pinned structure** holds a bounded snapshot of one table's catalog
+  metadata. The comparison reports unavailable categories. A migration
+  preview can suggest adding nullable columns in the same dialect. It
+  cannot execute DDL.
+- **Whole-table export** reads the relation again. It ignores the grid's
+  selection, ordering and page. File comparison sorts two completed exports
+  by key on disk. Script conversion uses grid column metadata and takes
+  every value from the selected file.
 
 ## Schema model (relational class only)
 
