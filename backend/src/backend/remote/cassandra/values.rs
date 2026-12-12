@@ -1,5 +1,5 @@
 //! Decode one cell at a time and charge its display size before retaining it.
-use chrono::{DateTime, NaiveDate, SecondsFormat};
+use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat};
 use num_bigint::BigInt;
 use scylla::deserialize::{row::ColumnIterator, value::DeserializeValue};
 use scylla::value::CqlValue;
@@ -46,39 +46,126 @@ impl Write for Cell {
 }
 
 fn render(value: CqlValue, limit: usize) -> Option<String> {
-    // Very large arbitrary-precision values keep the driver's exact binary
-    // literal syntax. Base-10 conversion can be quadratic in the input size.
-    const MAX_INTEGER_BYTES: usize = 4096;
-    let text = match value {
-        CqlValue::Text(s) | CqlValue::Ascii(s) => s,
-        CqlValue::Inet(ip) => ip.to_string(),
-        CqlValue::Varint(ref n) if n.as_signed_bytes_be_slice().len() <= MAX_INTEGER_BYTES => {
-            BigInt::from_signed_bytes_be(n.as_signed_bytes_be_slice()).to_string()
-        }
-        CqlValue::Decimal(ref d)
-            if d.as_signed_be_bytes_slice_and_exponent().0.len() <= MAX_INTEGER_BYTES =>
-        {
-            let (bytes, scale) = d.as_signed_be_bytes_slice_and_exponent();
-            decimal(bytes, scale)
-        }
-        CqlValue::Timestamp(t) => DateTime::from_timestamp_millis(t.0).map_or_else(
-            || t.0.to_string(),
-            |time| time.to_rfc3339_opts(SecondsFormat::Millis, true),
-        ),
-        CqlValue::Date(d) => NaiveDate::from_epoch_days((i64::from(d.0) - (1 << 31)) as i32)
-            .map_or_else(|| d.0.to_string(), |date| date.to_string()),
-        // The driver formats lists, maps, sets, tuples, vectors and UDTs
-        // with CQL quoting for nested strings and a distinct null marker.
-        other => {
-            let mut cell = Cell {
-                text: String::new(),
-                limit,
-            };
-            write!(&mut cell, "{other}").ok()?;
-            cell.text
-        }
+    let mut cell = Cell {
+        text: String::new(),
+        limit,
     };
-    (text.len() <= limit).then_some(text)
+    cell.value(&value, 0).ok()?;
+    Some(cell.text)
+}
+
+impl Cell {
+    // Driver Display falls back to placeholders for out-of-range temporal
+    // values and leaves UDT field identifiers unquoted. Descend into every
+    // container, retaining the wire value and charging one shared byte limit.
+    fn value(&mut self, value: &CqlValue, depth: usize) -> fmt::Result {
+        if depth > 32 {
+            return Err(fmt::Error);
+        }
+        const MAX_INTEGER_BYTES: usize = 4096;
+        match value {
+            CqlValue::Text(s) | CqlValue::Ascii(s) if depth == 0 => self.write_str(s),
+            CqlValue::Inet(ip) if depth == 0 => write!(self, "{ip}"),
+            CqlValue::Varint(n) if n.as_signed_bytes_be_slice().len() <= MAX_INTEGER_BYTES => {
+                write!(
+                    self,
+                    "{}",
+                    BigInt::from_signed_bytes_be(n.as_signed_bytes_be_slice())
+                )
+            }
+            CqlValue::Decimal(d)
+                if d.as_signed_be_bytes_slice_and_exponent().0.len() <= MAX_INTEGER_BYTES =>
+            {
+                let (bytes, scale) = d.as_signed_be_bytes_slice_and_exponent();
+                self.write_str(&decimal(bytes, scale))
+            }
+            CqlValue::Timestamp(t) => match DateTime::from_timestamp_millis(t.0) {
+                Some(time) if (0..=9999).contains(&time.year()) => {
+                    let text = time.to_rfc3339_opts(SecondsFormat::Millis, true);
+                    if depth == 0 {
+                        self.write_str(&text)
+                    } else {
+                        write!(self, "'{text}'")
+                    }
+                }
+                _ => write!(self, "{}", t.0),
+            },
+            CqlValue::Date(d) => {
+                match NaiveDate::from_epoch_days((i64::from(d.0) - (1 << 31)) as i32) {
+                    Some(date) if (0..=9999).contains(&date.year()) => {
+                        if depth == 0 {
+                            write!(self, "{date}")
+                        } else {
+                            write!(self, "'{date}'")
+                        }
+                    }
+                    _ => write!(self, "{}", d.0),
+                }
+            }
+            CqlValue::Duration(d) => {
+                if d.months < 0 || d.days < 0 || d.nanoseconds < 0 {
+                    if d.months > 0 || d.days > 0 || d.nanoseconds > 0 {
+                        return Err(fmt::Error);
+                    }
+                    self.write_char('-')?;
+                }
+                write!(
+                    self,
+                    "{}mo{}d{}ns",
+                    d.months.unsigned_abs(),
+                    d.days.unsigned_abs(),
+                    d.nanoseconds.unsigned_abs()
+                )
+            }
+            CqlValue::Tuple(items) => {
+                self.sequence('(', ')', items, |cell, item| cell.optional(item, depth + 1))
+            }
+            CqlValue::UserDefinedType { fields, .. } => {
+                self.sequence('{', '}', fields, |cell, (name, item)| {
+                    write!(cell, "{}:", crate::quote_double(name))?;
+                    cell.optional(item, depth + 1)
+                })
+            }
+            CqlValue::List(items) | CqlValue::Vector(items) => {
+                self.sequence('[', ']', items, |cell, item| cell.value(item, depth + 1))
+            }
+            CqlValue::Set(items) => {
+                self.sequence('{', '}', items, |cell, item| cell.value(item, depth + 1))
+            }
+            CqlValue::Map(items) => self.sequence('{', '}', items, |cell, (key, item)| {
+                cell.value(key, depth + 1)?;
+                cell.write_char(':')?;
+                cell.value(item, depth + 1)
+            }),
+            // Avoid quadratic base-10 conversions for exceptionally large
+            // varints and decimals. Their exact binary display stays read-only.
+            other => write!(self, "{other}"),
+        }
+    }
+
+    fn optional(&mut self, item: &Option<CqlValue>, depth: usize) -> fmt::Result {
+        match item {
+            Some(value) => self.value(value, depth),
+            None => self.write_str("null"),
+        }
+    }
+
+    fn sequence<T>(
+        &mut self,
+        open: char,
+        close: char,
+        items: &[T],
+        write: impl Fn(&mut Self, &T) -> fmt::Result,
+    ) -> fmt::Result {
+        self.write_char(open)?;
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.write_char(',')?;
+            }
+            write(self, item)?;
+        }
+        self.write_char(close)
+    }
 }
 
 fn decimal(bytes: &[u8], scale: i32) -> String {
@@ -143,7 +230,10 @@ mod tests {
                 ("city".into(), None),
             ],
         };
-        assert_eq!(render(udt, 64).unwrap(), "{name:'D''Angelo',city:null}");
+        assert_eq!(
+            render(udt, 64).unwrap(),
+            r#"{"name":'D''Angelo',"city":null}"#
+        );
         assert_eq!(render(CqlValue::Text("null".into()), 4).unwrap(), "null");
         assert!(render(CqlValue::Blob(vec![0xff; 8]), 17).is_none());
         assert_eq!(render(CqlValue::Blob(vec![0, 15]), 6).unwrap(), "0x000f");
@@ -159,5 +249,32 @@ mod tests {
             render(CqlValue::Timestamp(CqlTimestamp::MAX), 32).unwrap(),
             i64::MAX.to_string()
         );
+    }
+
+    #[test]
+    fn nested_temporal_and_precise_values_never_become_placeholders() {
+        use scylla::value::{CqlDecimal, CqlDuration, CqlTime};
+        let value = CqlValue::List(vec![CqlValue::Tuple(vec![
+            Some(CqlValue::Date(CqlDate(0))),
+            Some(CqlValue::Timestamp(CqlTimestamp(i64::MIN))),
+            Some(CqlValue::Timestamp(CqlTimestamp(1))),
+            Some(CqlValue::Time(CqlTime(123))),
+            Some(CqlValue::Decimal(
+                CqlDecimal::from_signed_be_bytes_and_exponent(vec![1, 44], 2),
+            )),
+            Some(CqlValue::Varint(CqlVarint::from_signed_bytes_be(vec![
+                0xff,
+            ]))),
+            Some(CqlValue::Duration(CqlDuration {
+                months: -1,
+                days: -2,
+                nanoseconds: -3,
+            })),
+            Some(CqlValue::Text("null".into())),
+            None,
+        ])]);
+        let expected="[(0,-9223372036854775808,'1970-01-01T00:00:00.001Z','00:00:00.000000123',3.00,-1,-1mo2d3ns,'null',null)]";
+        assert!(render(value.clone(), expected.len() - 1).is_none());
+        assert_eq!(render(value, expected.len()).unwrap(), expected);
     }
 }

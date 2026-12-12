@@ -45,6 +45,9 @@ pub struct CellReview {
 #[derive(PartialEq, Eq)]
 struct Column {
     ty: String,
+    // Expanded field order and types participate in the apply-time schema
+    // check even when ALTER TYPE leaves system_schema.columns unchanged.
+    user_type: Option<Box<collection::Type>>,
     // (partition or clustering, ordinal). SQL Server has a single key.
     key: Option<(u8, i32)>,
     writable: bool,
@@ -122,6 +125,7 @@ fn sql_shape(result: Rows) -> Result<Shape, String> {
         let column = Column {
             key,
             ty: cell(row, 1)?.to_owned(),
+            user_type: None,
             writable: usable && key.is_none() && cell(row, 3)? == "0",
             insertable: usable && cell(row, 3)? == "0",
             optional_insert: cell(row, 10)? == "1",
@@ -161,6 +165,7 @@ fn cql_shape(table: Rows, result: Rows) -> Result<Shape, String> {
         }
         let column = Column {
             ty: ty.to_owned(),
+            user_type: None,
             key,
             writable: kind == "regular",
             insertable: kind != "static",
@@ -212,7 +217,20 @@ impl RemoteSession {
                     )
                     .await?;
                 let columns = self.metadata(&format!(r#"SELECT column_name, "type", kind, "position" FROM system_schema.columns WHERE {filter}"#), CATALOG, id).await?;
-                cql_shape(table, columns)
+                let mut shape = cql_shape(table, columns)?;
+                if shape
+                    .columns
+                    .values()
+                    .any(|col| collection::needs_schema(&col.ty))
+                {
+                    let types = self.metadata(
+                        &format!("SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = {}", literal(schema)),
+                        CATALOG,
+                        id,
+                    ).await?;
+                    collection::bind(&mut shape, &types)?;
+                }
+                Ok(shape)
             }
             _ => Err(UNSUPPORTED.into()),
         }
@@ -263,7 +281,7 @@ fn applied(engine: DatabaseEngine, result: &Rows) -> Option<bool> {
 
 impl Column {
     fn encode(&self, tds: bool, value: &str, new: bool) -> Result<String, String> {
-        if !tds && self.ty.contains('<') {
+        if !tds && (self.ty.contains('<') || self.user_type.is_some()) {
             return collection::encode(self, value, new);
         }
         self.scalar(tds, &self.ty, value, new)
@@ -361,35 +379,9 @@ impl Column {
                     "CONVERT(decimal({precision},{scale}), '{sign}{whole}{point}{fraction}')"
                 ))
             }
-            (false, "decimal") if value.len() <= 4096 => {
-                // Preserve the scale, including trailing zeros in partition keys.
-                let unsigned = value.strip_prefix('-').unwrap_or(value);
-                let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-                if whole.is_empty()
-                    || unsigned.ends_with('.')
-                    || !whole
-                        .bytes()
-                        .chain(fraction.bytes())
-                        .all(|b| b.is_ascii_digit())
-                {
-                    return Err(invalid());
-                }
-                let whole = whole.trim_start_matches('0');
-                let sign = if value.starts_with('-')
-                    && (!whole.is_empty() || fraction.contains(|c| c != '0'))
-                {
-                    "-"
-                } else {
-                    ""
-                };
-                let whole = if whole.is_empty() { "0" } else { whole };
-                let point = if fraction.is_empty() { "" } else { "." };
-                Ok(format!("{sign}{whole}{point}{fraction}"))
+            (false, "decimal" | "varint" | "float" | "double" | "duration") => {
+                collection::number(ty, value)
             }
-            (false, "varint") if value.len() <= 4096 => value
-                .parse::<num_bigint::BigInt>()
-                .map(|n| n.to_string())
-                .map_err(|_| invalid()),
             (true, "uniqueidentifier") | (false, "uuid" | "timeuuid") => {
                 let uuid = Uuid::parse_str(value).map_err(|_| invalid())?;
                 if ty == "timeuuid" && uuid.get_version_num() != 1 {

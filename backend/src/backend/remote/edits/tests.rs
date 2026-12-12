@@ -466,7 +466,7 @@ fn cql_collections_reject_ambiguous_types_duplicates_and_non_literals() {
         ("list<int>", "[1); DELETE FROM t; --]"),
         ("list<smallint>", "[32768]"),
         ("list<ascii>", r#"["é"]"#),
-        ("map<text,frozen<list<int>>>", r#"{"x":[1]}"#),
+        ("map<text,frozen<list<int>>>", r#"{"x":[null]}"#),
         ("list<uuid>", "[uuid()]"),
         ("list<blob>", r#"["0x1"]"#),
         ("list<text>", "['unterminated]"),
@@ -487,4 +487,143 @@ fn cql_collections_reject_ambiguous_types_duplicates_and_non_literals() {
     let key = shape.columns.get_mut("name").unwrap();
     key.key = Some((0, 0));
     assert!(key.encode(false, "[1]", false).is_err());
+}
+
+#[test]
+fn cql_tuples_and_nested_collections_preserve_null_order_precision_and_dates() {
+    let shape = collection_shape(
+        "map<text, frozen<list<frozen<tuple<text, varint, decimal, timestamp, time, date>>>>>",
+    );
+    let column = &shape.columns["name"];
+    let json = r#"{"key":[[null,18446744073709551617,"1.2300","1970-01-01T00:00:00.001Z","12:34:56.000000123","1970-01-01"],["null",0,-0.01,null,null,"4294967295"]]}"#;
+    let expected = "{'key':[(null,18446744073709551617,1.2300,1,'12:34:56.000000123',2147483648),('null',0,-0.01,null,null,4294967295)]}";
+    assert_eq!(column.encode(false, json, true).unwrap(), expected);
+    assert_eq!(column.encode(false, expected, false).unwrap(), expected);
+
+    let shape = collection_shape("frozen<tuple<text,bigint>>");
+    let mut edit = change();
+    edit.row[0] = Some("('O''Neil',9007199254740993)".into());
+    edit.value = Some(r#"[null,9007199254740995]"#.into());
+    let sql = statement(Cassandra, &shape, &edit).unwrap();
+    assert!(sql.contains(r#"SET "name" = (null,9007199254740995)"#));
+    assert!(sql.ends_with(r#"IF "name" = ('O''Neil',9007199254740993);"#));
+    for invalid in [
+        r#"["one"]"#,
+        r#"["x",1,2]"#,
+        r#"["x",now()]"#,
+        "('x',1) IF EXISTS",
+    ] {
+        edit.value = Some(invalid.into());
+        assert!(statement(Cassandra, &shape, &edit).is_err());
+    }
+}
+
+#[test]
+fn cql_udts_resolve_nested_fields_and_recheck_the_full_definition() {
+    let user_type = |nested: &str| {
+        let mut shape = collection_shape("frozen<profile>");
+        collection::bind(
+            &mut shape,
+            &rows(&[
+                &[
+                    "profile",
+                    "['display\"name','address','scores']",
+                    "['text','frozen<address>','frozen<list<int>>']",
+                ],
+                &["address", "['city','zip']", nested],
+            ]),
+        )
+        .unwrap();
+        shape
+    };
+    let shape = user_type("['text','int']");
+    assert!(shape != user_type("['text','bigint']"));
+    let mut edit = change();
+    edit.row[0] = Some(
+        r#"{"display""name":'O''Brien',"address":{"city":'Paris',"zip":75001},"scores":[7,8]}"#
+            .into(),
+    );
+    edit.value=Some(r#"{"scores":[2,1],"address":{"zip":null,"city":"x'}; DELETE FROM t; --"},"display\"name":"A"}"#.into());
+    let sql = statement(Cassandra, &shape, &edit).unwrap();
+    assert!(sql.contains(r#"SET "name" = {"display""name":'A',"address":{"city":'x''}; DELETE FROM t; --',"zip":null},"scores":[2,1]}"#));
+    assert!(sql.ends_with(r#"IF "name" = {"display""name":'O''Brien',"address":{"city":'Paris',"zip":75001},"scores":[7,8]};"#));
+    for invalid in [
+        r#"{"display\"name":"missing","scores":[1]}"#,
+        r#"{"display\"name":"x","address":null,"wrong":[]}"#,
+        r#"{"display\"name":"x","address":null,"address":null}"#,
+        r#"{"display\"name":null,"address":null,"scores":null}"#,
+        r#"{"display\"name":"x","address":{"city":"A","zip":"bad"},"scores":[1]}"#,
+    ] {
+        edit.value = Some(invalid.into());
+        assert!(statement(Cassandra, &shape, &edit).is_err());
+    }
+}
+
+#[test]
+fn cql_udt_metadata_must_be_complete_acyclic_and_unambiguous() {
+    let mut shape = collection_shape("list<frozen<profile>>");
+    for invalid in [
+        rows(&[&["other", "['x']", "['int']"]]),
+        rows(&[&["profile", "['x']", "['frozen<profile>']"]]),
+        rows(&[&["profile", "['x','y']", "['text']"]]),
+        rows(&[&["profile", "['x','x']", "['text','text']"]]),
+        rows(&[
+            &["profile", "['x']", "['text']"],
+            &["profile", "['y']", "['int']"],
+        ]),
+    ] {
+        assert!(collection::bind(&mut shape, &invalid).is_err());
+    }
+    let mut truncated = rows(&[&["profile", "['x']", "['text']"]]);
+    truncated.truncated = true;
+    assert!(collection::bind(&mut shape, &truncated).is_err());
+    let deep = format!("{}int{}", "list<".repeat(128), ">".repeat(128));
+    assert!(collection_shape(&deep).columns["name"]
+        .encode(false, "[1]", true)
+        .is_err());
+}
+
+#[test]
+fn cql_vectors_and_numeric_inputs_do_not_round_or_admit_expressions() {
+    let shape = collection_shape("vector<float, 3>");
+    let column = &shape.columns["name"];
+    assert_eq!(
+        column.encode(false, "[-0, 1e-2, 0.1]", true).unwrap(),
+        "[-0.0,0.01,0.1]"
+    );
+    for invalid in [
+        "[1,2]",
+        "[1,2,3,4]",
+        "[1,2,null]",
+        "[1,2,16777217]",
+        "[1,2,NaN]",
+        "[1,2,1e500]",
+    ] {
+        assert!(column.encode(false, invalid, true).is_err());
+    }
+    for (ty, raw, expected) in [
+        ("double", "-0", "-0.0"),
+        ("decimal", "12.3400e2", "1234.00"),
+        ("decimal", "-120e3", "-120e3"),
+        ("duration", "-1mo2d3ns", "-1mo2d3ns"),
+    ] {
+        assert_eq!(
+            collection_shape(ty).columns["name"]
+                .encode(false, raw, true)
+                .unwrap(),
+            expected
+        );
+    }
+    for (ty, raw) in [
+        ("double", "9007199254740993"),
+        ("float", "1.0000000000000000001"),
+        ("decimal", "1e-2147483648"),
+        ("varint", "1_0"),
+        ("duration", "1mo-2d3ns"),
+        ("duration", "1mo2d3ns; DROP TABLE t"),
+    ] {
+        assert!(collection_shape(ty).columns["name"]
+            .encode(false, raw, true)
+            .is_err());
+    }
 }

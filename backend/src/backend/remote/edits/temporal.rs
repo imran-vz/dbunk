@@ -34,6 +34,11 @@ pub(super) fn cql(ty: &str, value: &str) -> Result<String, String> {
     check_input(value)?;
     match ty {
         "date" => {
+            // The decoder emits the exact unsigned day count for dates
+            // outside the portable four-digit ISO year range.
+            if let Ok(days) = value.parse::<u32>() {
+                return Ok(days.to_string());
+            }
             let date = value.parse::<NaiveDate>().map_err(|_| INVALID)?;
             // Numeric CQL dates use an unsigned day count centered at 2^31.
             let days = i64::from(date.to_epoch_days()) + (1_i64 << 31);
