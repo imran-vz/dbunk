@@ -10,24 +10,11 @@ pub struct SqliteCopySource {
     pub cipher_options: String,
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-struct SourceCipher {
-    compatibility: Option<u8>,
-    page_size: Option<u32>,
-    raw_key: bool,
-    plaintext_header_size: Option<u32>,
-    salt: Option<String>,
-    use_hmac: Option<bool>,
-    kdf_iter: Option<u32>,
-    kdf_hash: Option<crate::CipherHash>,
-    hmac_hash: Option<crate::CipherHash>,
-}
-
+use crate::SqliteCipherSettings;
 impl SqliteCopySource {
     fn settings(&self) -> Result<AdapterOptions, String> {
-        let values: SourceCipher = if self.cipher_options.trim().is_empty() {
-            SourceCipher::default()
+        let values: SqliteCipherSettings = if self.cipher_options.trim().is_empty() {
+            SqliteCipherSettings::default()
         } else {
             if self.key.is_empty() {
                 return Err("Source cipher settings need a source key".into());
@@ -35,19 +22,7 @@ impl SqliteCopySource {
             serde_json::from_str(&self.cipher_options)
                 .map_err(|_| "Check the source cipher JSON and option names")?
         };
-        Ok(AdapterOptions {
-            sqlcipher: !self.key.is_empty(),
-            cipher_compatibility: values.compatibility,
-            cipher_page_size: values.page_size,
-            cipher_raw_key: values.raw_key,
-            cipher_plaintext_header_size: values.plaintext_header_size,
-            cipher_salt: values.salt,
-            cipher_use_hmac: values.use_hmac,
-            cipher_kdf_iter: values.kdf_iter,
-            cipher_kdf_hash: values.kdf_hash,
-            cipher_hmac_hash: values.hmac_hash,
-            ..Default::default()
-        })
+        Ok(values.settings(!self.key.is_empty()))
     }
 }
 

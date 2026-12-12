@@ -14,7 +14,10 @@ pub mod clickhouse;
 pub mod remote;
 pub mod server_tools;
 mod session_settings;
-pub use crate::types::{AdapterOptions, AttachmentKey, CipherHash, MySqlTlsMode, SqliteAttachment};
+pub use crate::types::{
+    AdapterOptions, AttachmentKey, CipherHash, MySqlTlsMode, SqliteAttachment,
+    SqliteCipherSettings, SqliteExtension,
+};
 pub mod completion;
 pub mod connection_diagnosis;
 pub mod connection_string;
@@ -37,6 +40,7 @@ mod native_profile;
 pub mod object_ddl;
 pub mod objects;
 pub mod overview;
+pub mod pg_debug;
 pub mod pg_tools;
 mod profile;
 mod query_confirmation;

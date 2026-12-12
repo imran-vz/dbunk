@@ -7,7 +7,9 @@ use crate::{AdapterOptions, AttachmentKey, SqliteStoredConnection};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::Path;
+mod attachment;
 mod copy;
+mod extensions;
 pub use copy::SqliteCopySource;
 
 pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
@@ -72,6 +74,7 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     if options.cipher_use_hmac == Some(false) && options.cipher_hmac_hash.is_some() {
         return Err("Remove the HMAC hash when page authentication is off".into());
     }
+    extensions::validate(&options.sqlite_extensions)?;
     if options.sqlite_attachments.len() > 10 {
         return Err("Attach up to ten databases".into());
     }
@@ -88,6 +91,7 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
             );
         }
         validate_sqlite_path(&attachment.path)?;
+        attachment::validate_options(attachment)?;
     }
     crate::dispatch::transport::busy_timeout(options).map(|_| ())
 }
@@ -218,7 +222,20 @@ pub(super) async fn open(
         config
     };
     let options = configured(config, settings, secret)?;
+    let (options, _extensions) = if settings.sqlite_extensions.is_empty() {
+        (options, None)
+    } else {
+        let list = settings.sqlite_extensions.clone();
+        let (options, snapshots) =
+            tokio::task::spawn_blocking(move || extensions::stage(options, list))
+                .await
+                .map_err(|_| "Could not prepare SQLite extensions")??;
+        (options, Some(snapshots))
+    };
     let mut conn = options.connect().await.map_err(|e| {
+        if !settings.sqlite_extensions.is_empty() {
+            return "Could not open SQLite. Check the trusted extensions, file and encryption settings.".into()
+        }
         if settings.sqlcipher {
             "Could not unlock the file. Check the SQLCipher key and encryption options.".to_owned()
         } else {
@@ -241,41 +258,7 @@ pub(super) async fn open(
         .await
         .map_err(|_| "SQLite database is unreadable. Check the file and encryption settings.")?;
     for attachment in &settings.sqlite_attachments {
-        check_sqlite_file(&attachment.path).await?;
-        let mut uri = reqwest::Url::from_file_path(&attachment.path)
-            .map_err(|_| "Invalid attachment path")?;
-        uri.query_pairs_mut()
-            .append_pair("mode", if read_only { "ro" } else { "rw" });
-        // KEY '' explicitly opts a plaintext attachment out of inheritance
-        // from an encrypted main database. A wrong key never triggers a retry.
-        let key = match attachment.key {
-            AttachmentKey::Main if settings.sqlcipher => {
-                Some(key_text(settings.cipher_raw_key, secret)?)
-            }
-            AttachmentKey::Plain if settings.sqlcipher => Some(String::new()),
-            AttachmentKey::Main | AttachmentKey::Plain => None,
-            AttachmentKey::Raw | AttachmentKey::Passphrase => Some(key_text(
-                attachment.key == AttachmentKey::Raw,
-                &attachment.secret,
-            )?),
-        };
-        let statement = if key.is_some() {
-            "ATTACH DATABASE ? AS ? KEY ?"
-        } else {
-            "ATTACH DATABASE ? AS ?"
-        };
-        let mut query = sqlx::query(statement)
-            .bind(uri.as_str())
-            .bind(&attachment.schema);
-        if let Some(key) = key {
-            query = query.bind(key);
-        }
-        query.execute(&mut conn).await.map_err(|_| {
-            format!(
-                "Could not attach schema '{}'. Check its file and encryption settings.",
-                attachment.schema
-            )
-        })?;
+        attachment::attach(&mut conn, attachment, settings, secret, read_only).await?;
     }
     Ok(conn)
 }

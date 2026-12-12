@@ -2396,6 +2396,7 @@ dependencies = [
  "redis",
  "regex-syntax 0.8.11",
  "reqwest",
+ "ring",
  "rust_xlsxwriter",
  "rustls",
  "rustls-native-certs 0.7.3",

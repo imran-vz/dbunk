@@ -455,6 +455,38 @@ pub enum AttachmentKey {
     Raw,
 }
 
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct SqliteCipherSettings {
+    compatibility: Option<u8>,
+    page_size: Option<u32>,
+    pub raw_key: bool,
+    plaintext_header_size: Option<u32>,
+    salt: Option<String>,
+    use_hmac: Option<bool>,
+    kdf_iter: Option<u32>,
+    kdf_hash: Option<crate::CipherHash>,
+    hmac_hash: Option<crate::CipherHash>,
+}
+
+impl SqliteCipherSettings {
+    pub(crate) fn settings(&self, encrypted: bool) -> AdapterOptions {
+        AdapterOptions {
+            sqlcipher: encrypted,
+            cipher_compatibility: self.compatibility,
+            cipher_page_size: self.page_size,
+            cipher_raw_key: self.raw_key,
+            cipher_plaintext_header_size: self.plaintext_header_size,
+            cipher_salt: self.salt.clone(),
+            cipher_use_hmac: self.use_hmac,
+            cipher_kdf_iter: self.kdf_iter,
+            cipher_kdf_hash: self.kdf_hash,
+            cipher_hmac_hash: self.hmac_hash,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqliteAttachment {
@@ -462,6 +494,10 @@ pub struct SqliteAttachment {
     pub path: String,
     #[serde(default)]
     pub key: AttachmentKey,
+    #[serde(default, rename = "kdfIter", skip_serializing_if = "Option::is_none")]
+    pub kdf_iter: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SqliteCipherSettings>,
     #[serde(skip)]
     pub(crate) secret: String,
 }
@@ -510,6 +546,15 @@ impl FromStr for CipherHash {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SqliteExtension {
+    pub path: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<String>,
+}
+
 /// Additional driver settings. The connection's engine determines the valid
 /// subset. Secrets live exclusively in the credential store.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +571,16 @@ pub struct AdapterOptions {
     pub mysql_target: Option<String>,
     pub mysql_sql_mode: Option<String>,
     pub mysql_lock_wait_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_connect_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_statement_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_wait_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_net_read_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_net_write_timeout_secs: Option<u32>,
     pub transaction_isolation: Option<String>,
     pub sql_application_name: Option<String>,
     pub sql_language: Option<String>,
@@ -548,6 +603,8 @@ pub struct AdapterOptions {
     pub cipher_kdf_hash: Option<CipherHash>,
     pub cipher_hmac_hash: Option<CipherHash>,
     pub sqlite_attachments: Vec<SqliteAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sqlite_extensions: Vec<SqliteExtension>,
     pub mysql_charset: Option<String>,
     pub mysql_collation: Option<String>,
     pub mysql_time_zone: Option<String>,
@@ -567,6 +624,20 @@ pub struct AdapterOptions {
     pub cassandra_rack: Option<String>,
     pub cassandra_page_size: Option<u32>,
     pub cassandra_keepalive_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_pool_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_connect_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_request_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_schema_agreement_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_schema_metadata: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_read_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cassandra_routing: Option<String>,
     pub consistency: Option<String>,
     pub serial_consistency: Option<String>,
     pub compression: Option<String>,
@@ -876,6 +947,8 @@ pub(crate) struct PgDriverOptions {
     pub ssl_negotiation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gss_encryption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passfile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

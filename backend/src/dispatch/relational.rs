@@ -256,9 +256,11 @@ pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> 
             Ok(dsn)
         }
         StoredConnection::SQLite(c)
-            if c.options.sqlcipher || !c.options.sqlite_attachments.is_empty() =>
+            if c.options.sqlcipher
+                || !c.options.sqlite_attachments.is_empty()
+                || !c.options.sqlite_extensions.is_empty() =>
         {
-            Err("Use a native session for SQLCipher and attached files".into())
+            Err("Use a native session for SQLCipher, attachments or extensions".into())
         }
         StoredConnection::SQLite(c) => sqlite_dsn(&c.database),
         StoredConnection::ClickHouse(_) => Err("ClickHouse uses HTTP client".to_string()),

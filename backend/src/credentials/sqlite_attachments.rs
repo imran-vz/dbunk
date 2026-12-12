@@ -71,6 +71,7 @@ mod tests {
             path: "/data/archive.db".into(),
             key: crate::AttachmentKey::Passphrase,
             secret: "private value".into(),
+            ..Default::default()
         }];
         assert!(!format!("{files:?}").contains("private value"));
         let metadata = serde_json::to_string(&files).unwrap();

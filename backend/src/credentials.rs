@@ -683,6 +683,8 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.mysql_hosts != b.mysql_hosts
             || a.mysql_balance_hosts != b.mysql_balance_hosts
             || a.mysql_target != b.mysql_target
+            || a.local_dc != b.local_dc
+            || a.cassandra_routing != b.cassandra_routing
             || a.cassandra_peers != b.cassandra_peers
             || a.cassandra_bundle != b.cassandra_bundle
             || a.cassandra_bundle_sha256 != b.cassandra_bundle_sha256
@@ -698,6 +700,7 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.redis_sentinel_user != b.redis_sentinel_user
             || a.clickhouse_native != b.clickhouse_native
             || a.sqlcipher != b.sqlcipher
+            || a.sqlite_extensions != b.sqlite_extensions
             || a.cipher_raw_key != b.cipher_raw_key
             || a.mysql_socket != b.mysql_socket
             || a.mysql_tls != b.mysql_tls
@@ -747,6 +750,8 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
                     == b.driver_options
                         .as_ref()
                         .and_then(|o| o.kerberos_service.as_deref())
+                && a.driver_options.as_ref().is_some_and(|o| o.gss_encryption)
+                    == b.driver_options.as_ref().is_some_and(|o| o.gss_encryption)
                 && crate::postgres::tls::ResolvedTls::from_postgres(a)
                     == crate::postgres::tls::ResolvedTls::from_postgres(b)
         }
