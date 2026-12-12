@@ -1,6 +1,8 @@
 //! Sentinel discovery is an open-time operation. All lanes pin one address,
 //! verify its role independently, and retire together on connection loss.
 //! A new primary is discovered only when the user reconnects.
+pub(crate) mod cluster;
+
 use super::client::{Driver, VerifiedTls};
 use super::connection;
 use crate::RedisStoredConnection;
@@ -60,11 +62,18 @@ impl Endpoint {
 
 fn sentinels(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
     let Some(service) = &stored.options.redis_sentinel else {
+        if stored.options.redis_sentinel_user.is_some() || !stored.sentinel_password.is_empty() {
+            return Err("Sentinel credentials require a Redis Sentinel service".into());
+        }
         if stored.host.contains(',') {
             return Err("Multiple Redis hosts need a Sentinel service name".into());
         }
         return Ok(Vec::new());
     };
+    if stored.options.redis_sentinel_user.as_deref().is_some_and(|name|
+        name.trim().is_empty() || name.len() > 256 || name.contains('\0')) {
+        return Err("Enter a Sentinel username of up to 256 bytes".into());
+    }
     if stored.ssh_tunnel.enabled || stored.options.tunnel_server_name.is_some() {
         return Err(
             "Redis Sentinel needs direct access to Sentinels and the discovered primary".into(),
@@ -88,6 +97,9 @@ fn sentinels(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
 }
 
 pub(crate) fn validate_topology(stored: &RedisStoredConnection) -> Result<(), String> {
+    if stored.options.redis_cluster {
+        return cluster::seeds(stored).map(|_| ());
+    }
     sentinels(stored).map(|_| ())
 }
 
@@ -97,8 +109,8 @@ fn discovery_record(stored: &RedisStoredConnection, node: &Endpoint) -> RedisSto
     let mut probe = stored.clone();
     probe.host.clone_from(&node.host);
     probe.port = node.port;
-    probe.user.clear();
-    probe.password.clear();
+    probe.user = probe.options.redis_sentinel_user.take().unwrap_or_default();
+    probe.password = std::mem::take(&mut probe.sentinel_password);
     probe.db_number = 0;
     probe.options.redis_sentinel = None;
     probe.options.redis_resp3 = false;
@@ -112,6 +124,9 @@ async fn discover(
     service: &str,
 ) -> Result<Endpoint, String> {
     let probe = discovery_record(stored, node);
+    if !probe.user.is_empty() && probe.password.is_empty() {
+        return Err("Provide the password for the Redis Sentinel user".into());
+    }
     let tls = VerifiedTls::prepare(&probe).await?;
     let (mut conn, _driver) = connection::open_oneshot(&probe, tls.as_ref()).await?;
     let target: Option<(String, String)> = redis::cmd("SENTINEL")
@@ -151,6 +166,8 @@ async fn primary_record(
     }
     let mut primary = stored.clone();
     primary.options.redis_sentinel = None;
+    primary.options.redis_sentinel_user = None;
+    primary.sentinel_password.clear();
     primary.host = socket.ip().to_string();
     primary.port = socket.port();
     if primary.use_tls && primary.verify_tls_cert && primary.options.server_name.is_none() {
@@ -266,6 +283,18 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn sentinel_credentials_are_distinct_from_primary_authentication() {
+        let mut stored = stored();
+        stored.options.redis_sentinel_user = Some("sentinel".into());
+        stored.sentinel_password = "sentinel-secret".into();
+        let nodes = sentinels(&stored).unwrap();
+        let info = client::info(&discovery_record(&stored, &nodes[0])).unwrap();
+        assert_eq!(info.redis.username.as_deref(), Some("sentinel"));
+        assert_eq!(info.redis.password.as_deref(), Some("sentinel-secret"));
+        assert_eq!(stored.password, "primary-secret");
     }
 
     #[tokio::test]

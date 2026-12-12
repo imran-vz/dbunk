@@ -15,6 +15,9 @@ pub(super) fn host(connection: &RedisStoredConnection) -> &str {
 }
 
 pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo, String> {
+    if connection.options.redis_cluster {
+        return Err("A cluster connection requires a discovered primary".into());
+    }
     if connection.options.redis_sentinel.is_some() {
         return Err("A Sentinel service must be resolved before Redis authentication".into());
     }
@@ -183,6 +186,7 @@ mod tests {
 
     fn base() -> RedisStoredConnection {
         RedisStoredConnection {
+            sentinel_password: String::new(),
             options: Default::default(),
             organization: Default::default(),
             id: "id".into(),

@@ -1,6 +1,6 @@
 //! Plan 031 step 4: owned native Redis sessions.
 //!
-//! A session owns two dedicated connections, opened once under one deadline:
+//! A session owns two dedicated connections per primary under one deadline:
 //! a console lane that keeps the user's `SELECT`/`MULTI` state, and a browse
 //! lane for the keyspace tree and key inspector. Neither reconnects: a lost
 //! connection or an unanswered command latches the session as lost and every
@@ -11,7 +11,10 @@ use crate::redis::key_inspector::{
     self, FetchHashPayload, FetchListPayload, FetchSetPayload, FetchSortedSetPayload,
     FetchStreamPayload, FetchStringPayload, HashMode, KeyPayload, SetMode, ZsetMode,
 };
-use crate::redis::topology;
+use crate::redis::topology::{self, cluster::{self, routing}};
+#[path = "redis_session_cluster.rs"]
+mod cluster_session;
+use cluster_session::Console;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
@@ -92,8 +95,10 @@ pub struct RedisDatabase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisOverview {
-    /// SCAN, INFO keyspace and DBSIZE are scoped to this single node.
+    /// An ordinary connection to one cluster node sees only that node.
     pub cluster_node: bool,
+    /// Present when key operations and scans cover the full slot map.
+    pub cluster_primaries: Option<usize>,
     pub databases: Vec<RedisDatabase>,
     pub default_db: u8,
     pub version: Option<String>,
@@ -110,7 +115,7 @@ pub struct RedisKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisScanPage {
     pub keys: Vec<RedisKey>,
-    /// `None` when the selected node has returned cursor zero.
+    /// `None` when every selected primary has returned cursor zero.
     pub next_cursor: Option<String>,
 }
 
@@ -161,8 +166,6 @@ pub struct RedisKeyInspection {
 struct Lane {
     connection: MultiplexedConnection,
     db: u8,
-    /// Inside `MULTI` (console lane only): commands are queued, not run.
-    in_multi: bool,
     _driver: Option<crate::redis::client::Driver>,
 }
 
@@ -172,7 +175,6 @@ impl Lane {
             connection,
             _driver: driver,
             db,
-            in_multi: false,
         }
     }
 }
@@ -190,8 +192,9 @@ pub struct RedisSession {
     connection_id: String,
     policy: RedisPolicy,
     default_db: u8,
-    console: tokio::sync::Mutex<Lane>,
-    browse: tokio::sync::Mutex<Lane>,
+    routes: Option<cluster::Routes>,
+    console: tokio::sync::Mutex<Console>,
+    browse: Vec<tokio::sync::Mutex<Lane>>,
     lost: std::sync::Mutex<Option<String>>,
     /// Keeps an SSH forward alive for the session; dropped with it.
     _route: Option<crate::backend::bastions::ProbeRoute>,
@@ -231,6 +234,7 @@ impl Backend {
                     let secrets =
                         crate::credentials::read_all_cached(&state.credentials, mode).await?;
                     connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
+                    crate::credentials::hydrate_sentinel(&mut connection, &secrets);
                     crate::backend::bastions::route_probe(&state, connection, deadline)
                         .await
                         .map_err(|reason| match reason {
@@ -269,7 +273,18 @@ impl RedisSession {
         let policy = crate::safety::policy::resolve_policy(
             StoredConnection::Redis(connection.clone()).policy(),
         );
-        let [console, browse] = topology::open::<2>(&connection).await?;
+        let (routes, sockets) = if connection.options.redis_cluster {
+            let (routes, sockets) = cluster::open::<2>(&connection).await?;
+            (Some(routes), sockets)
+        } else {
+            (None, vec![topology::open::<2>(&connection).await?])
+        };
+        let mut console = Vec::with_capacity(sockets.len());
+        let mut browse = Vec::with_capacity(sockets.len());
+        for [commands, reads] in sockets {
+            console.push(Lane::new(commands, connection.db_number));
+            browse.push(tokio::sync::Mutex::new(Lane::new(reads, connection.db_number)));
+        }
         Ok(Self {
             connection_id: connection.id.clone(),
             policy: RedisPolicy {
@@ -277,8 +292,9 @@ impl RedisSession {
                 confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
             },
             default_db: connection.db_number,
-            console: tokio::sync::Mutex::new(Lane::new(console, connection.db_number)),
-            browse: tokio::sync::Mutex::new(Lane::new(browse, connection.db_number)),
+            routes,
+            console: tokio::sync::Mutex::new(Console::new(console)),
+            browse,
             lost: std::sync::Mutex::new(None),
             _route: route,
         })
@@ -317,6 +333,7 @@ impl RedisSession {
     ) -> Result<T, RedisSessionError> {
         match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, command.query_async(connection)).await {
             Err(_) => Err(self.lose(timeout_message())),
+            Ok(Err(error)) if self.topology_changed(&error) => Err(self.lose(cluster::CHANGED.into())),
             Ok(Err(error)) if is_transport(&error) => {
                 Err(self.lose(redis_connection::redis_err(error)))
             }
@@ -335,6 +352,7 @@ impl RedisSession {
     ) -> Result<T, RedisSessionError> {
         match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, pipe.query_async(connection)).await {
             Err(_) => Err(self.lose(timeout_message())),
+            Ok(Err(error)) if self.topology_changed(&error) => Err(self.lose(cluster::CHANGED.into())),
             Ok(Err(error)) if is_transport(&error) => {
                 Err(self.lose(redis_connection::redis_err(error)))
             }
@@ -346,6 +364,9 @@ impl RedisSession {
     }
 
     async fn switch_db(&self, lane: &mut Lane, db: u8) -> Result<(), RedisSessionError> {
+        if self.routes.is_some() && db != 0 {
+            return Err(RedisSessionError::Failed("Redis Cluster only supports database 0".into()));
+        }
         if lane.db != db {
             self.query::<()>(&mut lane.connection, redis::cmd("SELECT").arg(db))
                 .await?;
@@ -363,8 +384,9 @@ impl RedisSession {
         &self,
         check: &Preflight,
         db: u8,
+        node: usize,
     ) -> Result<Option<String>, RedisSessionError> {
-        let mut lane = self.browse.lock().await;
+        let mut lane = self.browse[node].lock().await;
         let mut pipe = redis::pipe();
         if check.keys.is_empty() {
             pipe.cmd(check.probe);
@@ -395,7 +417,10 @@ impl RedisSession {
     /// then covers every database that holds keys plus the default one.
     pub async fn overview(&self) -> Result<RedisOverview, RedisSessionError> {
         self.check()?;
-        let mut lane = self.browse.lock().await;
+        if let Some(routes) = &self.routes {
+            return self.cluster_overview(routes).await;
+        }
+        let mut lane = self.browse[0].lock().await;
         let keyspace: String = self
             .query(&mut lane.connection, redis::cmd("INFO").arg("keyspace"))
             .await?;
@@ -431,6 +456,7 @@ impl RedisSession {
         };
         Ok(RedisOverview {
             cluster_node,
+            cluster_primaries: None,
             databases: databases(configured, &parse_keyspace(&keyspace), self.default_db),
             default_db: self.default_db,
             version: info_field(&server, "redis_version")
@@ -452,9 +478,9 @@ impl RedisSession {
                 "Key pattern must be 1–{PATTERN_BYTES} bytes"
             )));
         }
-        let mut lane = self.browse.lock().await;
+        let (node, mut cursor) = self.parse_cursor(cursor.as_deref().unwrap_or("0"))?;
+        let mut lane = self.browse[node].lock().await;
         self.switch_db(&mut lane, db).await?;
-        let mut cursor = cursor.unwrap_or_else(|| "0".into());
         let mut names: Vec<Vec<u8>> = Vec::new();
         for _ in 0..REDIS_SCAN_CALLS {
             let (next, batch): (String, Vec<Vec<u8>>) = self
@@ -481,6 +507,11 @@ impl RedisSession {
                 break;
             }
         }
+        if let Some(routes) = &self.routes {
+            if names.iter().any(|key| routes.owner(routing::slot(key)) != node) {
+                return Err(self.lose(cluster::CHANGED.into()));
+            }
+        }
         let kinds: Vec<String> = if names.is_empty() {
             Vec::new()
         } else {
@@ -495,13 +526,15 @@ impl RedisSession {
                 "Scan incomplete. Redis omitted key types".into(),
             ));
         }
+        drop(lane);
+        let next_cursor = self.next_cursor(node, &cursor).await?;
         Ok(RedisScanPage {
             keys: names
                 .into_iter()
                 .zip(kinds)
                 .map(|(name, kind)| RedisKey { name, kind })
                 .collect(),
-            next_cursor: (cursor != "0").then_some(cursor),
+            next_cursor,
         })
     }
 
@@ -515,63 +548,9 @@ impl RedisSession {
         confirmed: bool,
     ) -> Result<RedisConsoleOutcome, RedisSessionError> {
         self.check()?;
-        let mut lane = self.console.lock().await;
-        let confirmation = match admit(&tokens, confirmed, self.policy, lane.in_multi) {
-            Some(RedisConsoleOutcome::Refused { reason }) => {
-                return Ok(RedisConsoleOutcome::Refused { reason })
-            }
-            other => other,
-        };
-        if let Some(check) = preflight(&tokens) {
-            if let Some(reason) = self.measure(&check, lane.db).await? {
-                return Ok(RedisConsoleOutcome::Refused { reason });
-            }
-        }
-        if let Some(outcome) = confirmation {
-            return Ok(outcome);
-        }
-        let mut command = redis::Cmd::new();
-        for token in &tokens {
-            command.arg(token.as_slice());
-        }
-        let started = std::time::Instant::now();
-        let reply = match self
-            .query::<redis::Value>(&mut lane.connection, &command)
-            .await
-        {
-            Ok(value) => Ok(value),
-            Err(RedisSessionError::Failed(message)) => Err(message),
-            Err(lost) => return Err(lost),
-        };
-        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        match word(&tokens[0]).as_str() {
-            // A nested MULTI is an error and leaves the transaction open.
-            "MULTI" if reply.is_ok() => lane.in_multi = true,
-            // EXEC and DISCARD end the transaction whatever they reply.
-            "EXEC" | "DISCARD" => lane.in_multi = false,
-            // Only an executed SELECT moves the prompt; `admit` refuses it
-            // inside MULTI, where it would only run at EXEC.
-            "SELECT" if matches!(reply, Ok(redis::Value::Okay)) => {
-                if let Some(db) = tokens.get(1).and_then(|db| database_index(db)) {
-                    lane.db = db;
-                }
-            }
-            _ => {}
-        }
-        let (value, truncated) = match reply {
-            Ok(value) => {
-                let mut budget = Budget::default();
-                let value = bound_reply(value, &mut budget);
-                (value, budget.truncated)
-            }
-            Err(message) => (RedisValue::Error(message), false),
-        };
-        Ok(RedisConsoleOutcome::Reply {
-            value,
-            truncated,
-            elapsed_ms,
-            db: lane.db,
-        })
+        let mut console = self.console.lock().await;
+        self.check()?;
+        console.run(self, tokens, confirmed).await
     }
 
     /// Metadata and the first elements of one key on the browse lane.
@@ -581,7 +560,8 @@ impl RedisSession {
         key: String,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         self.check()?;
-        let mut lane = self.browse.lock().await;
+        let node = self.routes.as_ref().map_or(0, |routes| routes.owner(routing::slot(key.as_bytes())));
+        let mut lane = self.browse[node].lock().await;
         self.switch_db(&mut lane, db).await?;
         let result = tokio::time::timeout(
             REDIS_COMMAND_TIMEOUT,

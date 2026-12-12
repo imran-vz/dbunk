@@ -73,6 +73,7 @@ pub struct RedisWorkspace {
     policy: Option<RedisPolicy>,
     version: Option<String>,
     cluster_node: bool,
+    cluster_primaries: Option<usize>,
     keyspace: Keyspace,
     console: Console,
     rows: Rc<[(SharedString, Tone)]>,
@@ -129,6 +130,7 @@ impl RedisWorkspace {
             policy: None,
             version: None,
             cluster_node: false,
+            cluster_primaries: None,
             keyspace: Keyspace::default(),
             console: Console::default(),
             rows: Rc::from(Vec::new()),
@@ -229,6 +231,7 @@ impl RedisWorkspace {
         self.policy = Some(policy);
         self.version = overview.version;
         self.cluster_node = overview.cluster_node;
+        self.cluster_primaries = overview.cluster_primaries;
         self.console.db = overview.default_db;
         self.keyspace = Keyspace::new(&overview.databases, overview.default_db);
         self.session = Some(session);
@@ -372,6 +375,7 @@ impl RedisWorkspace {
             |this, result, cx| {
                 if let Ok(overview) = result {
                     this.cluster_node = overview.cluster_node;
+                    this.cluster_primaries = overview.cluster_primaries;
                     for db in this.keyspace.refresh(&overview.databases) {
                         this.load_page(db, cx);
                     }
@@ -844,7 +848,7 @@ impl RedisWorkspace {
             .flex()
             .flex_col()
             .child(header)
-            .when(self.cluster_node && self.session.is_some(), |tree| {
+            .when((self.cluster_node || self.cluster_primaries.is_some()) && self.session.is_some(), |tree| {
                 tree.child(
                     div()
                         .flex_none()
@@ -852,7 +856,10 @@ impl RedisWorkspace {
                         .py(px(style::S3))
                         .text_size(px(style::FONT_SMALL))
                         .text_color(style::dim())
-                        .child("Cluster node only. Scans and counts exclude other shards."),
+                        .child(match self.cluster_primaries {
+                            Some(count) => format!("Cluster · {count} primaries. Server commands use one node."),
+                            None => "Cluster node only. Scans and counts exclude other shards.".into(),
+                        }),
                 )
             })
             .child(body)
