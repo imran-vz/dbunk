@@ -62,6 +62,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 # does not inherit `[patch]`, so the ones its closure needs are repeated here
 # at the same revisions.
 [patch.crates-io]
+libgssapi = { path = "../../backend/vendor/libgssapi" }
+scylla = { path = "../../backend/vendor/scylla" }
+tiberius = { path = "../../backend/vendor/tiberius" }
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "43623ec9bf0eaaf7113285c46e8a09018f181b18" }
 async-process = { git = "https://github.com/zed-industries/async-process.git", rev = "0b6d6713570af61806e1e5cb40e0f757cb93fd9d" }
 async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }

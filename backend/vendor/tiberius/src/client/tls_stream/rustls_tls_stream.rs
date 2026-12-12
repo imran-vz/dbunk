@@ -55,12 +55,41 @@ impl ServerCertVerifier for NoCertVerifier {
         cert: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            signature,
-            &ring::default_provider().signature_verification_algorithms,
-        )
+        let algorithms = ring::default_provider().signature_verification_algorithms;
+        verify_tls12_signature(message, cert, signature, &algorithms).or_else(|error| {
+            // SQL Server can generate a legacy v1 certificate. Only the
+            // explicit trust-server-certificate route accepts it. Check the
+            // signature using its SPKI and the same rustls algorithm mapping.
+            use x509_cert::{
+                certificate::Version,
+                der::{Decode, Encode},
+            };
+            let Ok(x509) = x509_cert::Certificate::from_der(cert.as_ref()) else {
+                return Err(error);
+            };
+            if x509.tbs_certificate.version != Version::V1 {
+                return Err(error);
+            }
+            let Ok(spki) = x509.tbs_certificate.subject_public_key_info.to_der() else {
+                return Err(error);
+            };
+            let der = tokio_rustls::rustls::pki_types::SubjectPublicKeyInfoDer::from(spki);
+            let Ok(key) = webpki::RawPublicKeyEntity::try_from(&der) else {
+                return Err(error);
+            };
+            let valid = algorithms.mapping.iter().any(|(scheme, candidates)| {
+                *scheme == signature.scheme
+                    && candidates.iter().any(|candidate| {
+                        key.verify_signature(*candidate, message, signature.signature())
+                            .is_ok()
+                    })
+            });
+            if valid {
+                Ok(HandshakeSignatureValid::assertion())
+            } else {
+                Err(error)
+            }
+        })
     }
 
     fn verify_tls13_signature(

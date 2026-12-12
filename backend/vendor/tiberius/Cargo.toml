@@ -111,6 +111,16 @@ version = "0.3"
 version = "1.6"
 optional = true
 
+[dependencies.x509-cert]
+version="0.2.5"
+default-features=false
+optional=true
+
+[dependencies.rustls-webpki]
+version="0.103.13"
+default-features=false
+optional=true
+
 [dependencies.rustls-native-certs]
 version = "0.7"
 optional = true
@@ -171,6 +181,8 @@ docs = []
 integrated-auth-gssapi = ["libgssapi"]
 native-tls = ["async-native-tls"]
 rustls = [
+    "x509-cert",
+    "rustls-webpki",
     "tokio-rustls",
     "tokio-util",
     "rustls-native-certs",

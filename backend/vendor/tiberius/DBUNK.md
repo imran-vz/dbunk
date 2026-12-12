@@ -16,3 +16,8 @@ The SQL Server adapter tests cover these changes with an in-memory TLS peer.
 
 Protocol references are [MS-TDS version negotiation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/6809de85-1665-44ad-a459-6f6621e02257)
 and [the ALPN identifier](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/9d8480d7-7c33-4592-a66f-48d8bf927662).
+
+In explicit TDS 7.x trust-server-certificate mode, the TLS 1.2 verifier
+supports SQL Server's generated v1 certificates. It verifies the handshake
+signature against the certificate's public key with rustls's configured
+algorithms. Verified modes still require a trusted certificate and hostname.
