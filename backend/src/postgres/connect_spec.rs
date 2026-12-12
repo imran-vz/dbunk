@@ -213,8 +213,14 @@ pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
         .as_ref()
         .is_some_and(|options| options.passfile.is_some())
     {
-        return Err("PostgreSQL password files require the dedicated query driver".into());
+        return Err("Use PostgreSQL connection options for password files, not a DSN".into());
     }
+    validate_pool(pg)
+}
+
+/// DSN generation cannot safely include file credentials. The typed SQLx
+/// path can bind a fresh secret for exactly one host after validation.
+pub(super) fn validate_pool(pg: &PgStoredConnection) -> Result<(), String> {
     if pg
         .driver_options
         .as_ref()
@@ -254,6 +260,18 @@ pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) async fn pool_spec(
+    pg: &PgStoredConnection,
+) -> Result<ResolvedPostgresConnectSpec, String> {
+    validate_pool(pg)?;
+    let mut spec = ResolvedPostgresConnectSpec::from_postgres(pg);
+    if let Some(path) = spec.driver_options.passfile.as_deref() {
+        let passwords = passfile::Passwords::load(&spec, path).await?;
+        passwords.bind(&mut spec)?;
+    }
+    Ok(spec)
 }
 
 /// The staged diagnosis and actual driver share the same DNS/TCP selection.

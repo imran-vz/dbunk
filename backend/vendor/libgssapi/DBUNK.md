@@ -15,3 +15,6 @@ mutual authentication. Rust requires a non-null pointer even for an empty
 slice. The local buffer accessors in [util.rs](src/util.rs) return empty
 slices directly in that case, including mutable and optional IOV access.
 The tests in that file require no Kerberos tickets.
+
+The local client context checks confidentiality on wrapped and unwrapped
+GSS records and asks the provider how much data fits a PostgreSQL packet.

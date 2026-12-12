@@ -61,12 +61,13 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
         );
     };
 
-    super::connect_spec::validate_sqlx(pg)?;
+    let spec = super::connect_spec::pool_spec(pg).await?;
+    let reusable = spec.driver_options.passfile.is_none();
     let id = pg.id.clone();
 
     // Fast path: pool already exists. Connection saves run through the socket
     // lifecycle fence and evict this entry before the next operation.
-    {
+    if reusable {
         let cache = POOL_CACHE.lock().expect("pg pool cache poisoned");
         if let Some(pool) = cache.get(&id) {
             return Ok(pool.clone());
@@ -74,7 +75,6 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
     }
 
     // Slow path: build a new pool.
-    let spec = ResolvedPostgresConnectSpec::from_postgres(pg);
     let mut options = build_connect_options(&spec);
     let mut driver_options = spec.driver_options.clone();
     let mut read_only = spec.safety_policy.read_only;
@@ -91,7 +91,7 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
     }
 
     let build = PgPoolOptions::new()
-        .max_connections(MAX_POOL_SIZE)
+        .max_connections(if reusable { MAX_POOL_SIZE } else { 1 })
         .idle_timeout(IDLE_TIMEOUT)
         .after_connect(move |conn, _meta| {
             let driver_options = driver_options.clone();
@@ -105,6 +105,11 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
 
     let pool = bounded_connect(&spec.host, spec.port, spec.connect_timeout, build).await?;
 
+    // A password can rotate independently of the profile. An uncached
+    // one-checkout pool prevents an old secret surviving a later acquisition.
+    if !reusable {
+        return Ok(pool);
+    }
     // Store in cache. If another task raced us, prefer its pool and close ours
     // so we do not leak connections.
     {
@@ -212,6 +217,29 @@ mod tests {
             }),
             ssh_tunnel: Default::default(),
         })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pool_reads_exactly_one_file_login_again_on_each_request() {
+        let StoredConnection::PostgreSQL(mut pg) = probe("pool-passfile") else {
+            unreachable!()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        pg.driver_options.as_mut().unwrap().passfile =
+            Some(file.path().to_str().unwrap().to_owned());
+        for password in ["original", "rotated"] {
+            std::fs::write(
+                file.path(),
+                format!("wrong:*:*:*:wrong\n127.0.0.1:1:postgres:postgres:{password}"),
+            )
+            .unwrap();
+            let spec = crate::postgres::connect_spec::pool_spec(&pg).await.unwrap();
+            assert_eq!(spec.password, password);
+            assert!(pg.password.is_empty());
+        }
+        file.close().unwrap();
+        assert!(crate::postgres::connect_spec::pool_spec(&pg).await.is_err());
     }
 
     #[test]
