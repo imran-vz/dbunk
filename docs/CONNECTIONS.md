@@ -4,6 +4,21 @@ Choose an engine before entering credentials. Test opens a short-lived connectio
 
 Use server-side permissions for read-only access. Review a write before applying it. If you stop a query or lose the connection during a write, check the server before retrying.
 
+## Importing a connection
+
+On a new connection, select the engine and choose **Import connection string**. PostgreSQL has its own URI and service import. Import reads clipboard text and fills the form. Review the host, credentials, TLS settings and read-only switch before testing or saving. Unknown or conflicting options stop the import. It never starts a sign-in process.
+
+| Engine | Example without credentials |
+|---|---|
+| MySQL | `mysql://db.example/orders?ssl-mode=verify-identity` |
+| SQLite | `file:/tmp/data.sqlite?mode=ro` |
+| ClickHouse | `clickhouse+https://db.example:8443/default?session=1` |
+| Redis | `rediss+cluster://cache-a.example,cache-b.example/0?protocol=3` |
+| SQL Server | `Server=tcp:db.example,1433;Initial Catalog=orders;Encrypt=True;TrustServerCertificate=False` |
+| Cassandra | `cassandras://node-a.example,node-b.example/orders?localDC=dc1&pageSize=500` |
+
+SQL Server accepts ADO.NET and JDBC syntax. MySQL also accepts MariaDB URLs. ClickHouse uses `clickhouse` and `clickhouses` for TCP, `clickhouse+http` and `clickhouse+https` for HTTP. In a URI, percent-encode delimiters inside usernames and passwords. Clear the clipboard after importing secrets.
+
 ## PostgreSQL
 
 Use **Import URI from clipboard** on a new connection, or enter a service name and choose **Import service file**. The file picker reads one named section from a local UTF-8 file up to 1 MiB. For example, a service called `reporting` can use these settings.
@@ -17,13 +32,19 @@ user=reader
 sslmode=verify-full
 sslrootcert=/absolute/path/to/ca.pem
 channel_binding=require
+target_session_attrs=read-write
+load_balance_hosts=random
 application_name=dbunk
 connect_timeout=8
 ```
 
 Service timeouts use seconds. The form uses milliseconds. Review the imported fields before connecting. The importer does not follow includes or consult password files. In the form, alternate hosts without a port inherit the primary port. Use brackets around an IPv6 address when specifying a port.
 
-A fallback host is eligible only if the TCP connection fails. No login, transaction or query is replayed. Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH, backup and restore.
+Use the absolute socket directory as Host for a local Unix socket. Choose **Disable** and remove TLS fields, SSH and alternate hosts. Port selects the socket filename.
+
+For direct TCP, the dedicated driver can try another host after a DNS or TCP failure or a successful login to a server that does not match the requested target. TLS and authentication errors stop the search. Choose `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. Random order shuffles the candidates before connecting. This selection never replays a user query. Backup and restore pin one endpoint for the job. Pooled operations that cannot enforce a setting refuse it.
+
+Channel binding accepts `disable`, `prefer` and `require`. Required binding needs TLS and compatible authentication. Choose **Verify full** to check both trust and identity. Use one endpoint for SSH.
 
 ## MySQL and MariaDB
 
@@ -49,17 +70,19 @@ An encrypted session uses the same passphrase for each attachment. Read-only ses
 
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
-Enter settings as comma-separated pairs, for example `max_block_size=8192,join_use_nulls=1,session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. Use HTTP for inserts with unsupported literal expressions or input formats. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
+Enter settings as comma-separated pairs, for example `max_block_size=8192,join_use_nulls=1,session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. TCP accepts INSERT SELECT and typed VALUES, including decimals, nested arrays, tuples and maps. Use HTTP for other expressions or input formats. To read JSON over TCP on servers that support it, set `output_format_native_write_json_as_string=1`. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
 
-For standalone access, enter the host, port, ACL user if required, password and database number. For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel port, enter the service name and use the separate Sentinel credentials. The database credentials belong to the primary. The primary must allow `ROLE`. Reconnect after a Sentinel failover.
+For standalone access, enter the host, port, ACL user if required, password and database number. For Sentinel, enter the Sentinel endpoints in Host, set Port to the Sentinel port, enter the service name and use the separate Sentinel credentials. The database credentials belong to the primary. The primary must allow `ROLE`. When the primary changes, the client refreshes its connections and withholds the pending command. Check the outcome before sending it again.
 
-For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts separated by commas. Every advertised primary must be reachable. Key scans span primaries. A topology change can invalidate a scan and require a restart. Server commands run on one node. The client can follow one verified redirect for supported commands. It never retries a write after an ambiguous network failure.
+For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts separated by commas. Every advertised primary must be reachable. Key scans span primaries. A topology change can invalidate a scan and require a restart. Server commands run on one node. Transactions and multi-key writes must stay in one hash slot. Use a shared hash tag such as `{order:42}` for related keys. Cross-slot `MGET` and `EXISTS` require confirmation and can see different points in time. The limit is 64 slots. `MGET` also needs `STRLEN` permission. The client can follow one verified redirect for supported commands. It never retries a write after an ambiguous network failure.
 
 ## Microsoft SQL Server
 
 Enter a host and TCP port, or enter `host\instance` and clear Port for discovery. SSH requires a fixed TCP port. Choose SQL credentials, a supplied Microsoft Entra token or the current macOS Kerberos ticket. Kerberos needs a fully qualified service name. Kerberos and Azure redirects both require verified TLS and a direct connection.
+
+**Azure CLI** uses the active local [Azure CLI account](https://learn.microsoft.com/en-us/cli/azure/account?view=azure-cli-latest#az-account-get-access-token) to obtain a token on each new connection. Use a direct public `*.database.windows.net` logical server on port 1433 with system trust and verified TLS. Leave the login and password empty. A pasted token must be replaced manually when it expires.
 
 Set application name, language, date order, transaction isolation and lock timeout in milliseconds as needed. A lock timeout of zero fails immediately on contention. Select the full script to run multiple batches. A line containing `GO 2` repeats the preceding batch twice. The limit is 64 batches including repetitions.
 
@@ -67,10 +90,31 @@ Set application name, language, date order, transaction isolation and lock timeo
 
 List contact points as `cql-a.example,cql-b.example:9042`. Set the keyspace, local datacenter, optional rack, consistency and serial consistency. Page size ranges from 1 to 5000 rows. TCP keepalive uses seconds. Choose LZ4, Snappy or no compression.
 
-Use **Contact points only** to restrict routing, or map private addresses to reachable endpoints. For example, `10.0.0.2=127.0.0.1:19042,10.0.0.3=127.0.0.1:29042` maps two peers. Include the seed's advertised IP if it differs from its reachable address. Verified TLS requires a shared certificate name when the IP changes. The current driver does not send DNS SNI.
+Use **Contact points only** to restrict routing, or map private addresses to reachable endpoints. For example, `10.0.0.2=127.0.0.1:19042,10.0.0.3=127.0.0.1:29042` maps two peers. Include the seed's advertised IP if it differs from its reachable address. Verified TLS requires a shared certificate name when the IP changes. In verified mode the driver checks certificate identity but does not send DNS SNI. For SSH, use one contact point, turn on **Contact points only** and clear peer mappings.
 
-## Editing SQL Server and Cassandra tables
+For supported list and set columns, enter a JSON array. For maps, enter a JSON object. The editor also accepts the displayed CQL form. It checks the original collection before replacing the whole value. This can reset individual element TTLs. Empty or nested collections, duplicate map keys and collection primary keys require a separate CQL statement.
 
-Double-click a supported cell in a base table, enter a value or choose NULL, then select **Review SQL**. Check the generated statement before applying it. The update uses the primary key and original cell value. A stale page, changed value or incomplete key requires a refresh. Cassandra refuses an edit from a missing value because a conditional update could recreate a deleted row. Use the query editor for key changes, multiple rows or unsupported types.
+## Reviewing changes
+
+On MySQL, SQLite, SQL Server and ClickHouse data pages, click a column heading to sort ascending, descending or back to the default order. Sorting returns to the first page. For Cassandra, use CQL to order rows within a partition.
+
+PostgreSQL has its own staged table editor. In a writable MySQL, SQLite, SQL Server, Cassandra or eligible ClickHouse table, double-click a cell or check rows and choose **Update** or **Delete**. For a multi-row update, enter a header and one row of replacements. Use **Review SQL** to check the statements and affected rows before applying them.
+
+**Add rows** accepts pasted or local UTF-8 CSV and TSV. Include column names and omit generated columns. An unquoted `\N` means NULL. Quote it for literal text. A review accepts up to 1,000 rows, 100,000 cells and 1 MiB of input. Individual values, generated statements and specific engines can have tighter limits.
+
+- SQLite and MySQL use a guarded transaction. Finish any open transaction first. MySQL requires InnoDB.
+- SQL Server and Cassandra apply one statement per row. Earlier confirmed writes stay committed if a later one fails. Reload after a conflict. Cassandra uses conditional writes and refuses updates that could recreate a missing row.
+- ClickHouse editing requires an eligible local MergeTree table with a stable UUID. Review and apply check for a single match. A concurrent writer can still change the match before a mutation runs. ClickHouse cannot roll these changes back.
+
+In SQL Server or Cassandra **Structure**, choose a column or index operation to open an editable statement in a query tab. SQL Server can also rename a table. Cassandra only permits renaming primary key columns. Review the draft and run it explicitly.
+
+## Comparing and moving rows
+
+1. Open **Export** on a selection or retained grid and choose **Pin these rows**. A new pin replaces the previous one. Clear it when finished. Pins stay in memory for the current app session.
+2. Open **Export** on another result and choose **Compare**. Leave the keys blank to compare column names and positions, plus data types when both grids supply them. To compare rows, both results need the same named columns. Use a unique, non-null key such as `tenant_id,id` or a JSON array such as `["tenant,id","row id"]`. The report lists added, missing and changed rows. Values compare as exact text and NULL, without database collation or numeric coercion.
+3. For a file, choose **Insert script**, set the destination engine, schema or keyspace and table, and preview the script. Check types and keys before running it. Cassandra INSERT can overwrite an existing key.
+4. For a writable destination with **Add rows**, choose **Use pinned rows**, check the headers and values, and review the generated changes.
+
+These tools use captured rows only. A page or a selection can cover part of a table. Partial results with omitted data cannot be compared or transferred. A capture is limited to 8 MiB and 100,000 cells including headings. Comparison and INSERT scripts accept up to 10,000 rows. The preview shows the first 64 KiB of a report or script. Saved output is limited to 8 MiB.
 
 [Coverage and limitations](adapter-coverage.html) · [Local driver checks](LOCAL_CHECKS.md#disposable-adapter-checks)

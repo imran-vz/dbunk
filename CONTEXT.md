@@ -54,15 +54,16 @@ kept until the native equivalents are documented.
   database credential on a Connection.
 - **Driver Options** are non-secret per-connection settings in the
   `driver_options` column. PostgreSQL uses `PgDriverOptions`, including
-  alternate hosts, channel binding, timeouts, application name, time zone,
+  alternate hosts, target session attributes, host ordering, channel binding,
+  timeouts, application name, time zone,
   search path and default role.
   Other engines use the validated subset of `AdapterOptions`. The backend
   rejects unsupported combinations before connecting. A PostgreSQL
   `defaultRole` is the target of SET ROLE, distinct from the app's role label.
 - **SSH Tunnel** forwards one database endpoint through a Bastion Server.
   SQL Server needs a fixed port over SSH. Redis Cluster and Sentinel require
-  direct access to discovered nodes. Cassandra accepts explicit peer mappings
-  for translated addresses. SQLite has no network endpoint.
+  direct access to discovered nodes. Cassandra uses one contact point for SSH
+  and accepts explicit peer mappings for direct connections. SQLite has no network endpoint.
 - **Active Connection** — the one currently selected in the sidebar; drives
   the schema explorer (relational engines) or keyspace browser (Redis), the
   overview / server tab, and any newly opened tab.
@@ -102,8 +103,13 @@ kept until the native equivalents are documented.
   the source text and session generation. Any intervening user query
   invalidates that review. An interrupted stream retires the session.
   Stopping a request cannot guarantee that the server rolled a write back.
-  A grid edit targets one cell of a base table. It checks key metadata and
-  compares the original value at write time. The server must confirm success.
+  A reviewed grid change targets one base table. It checks key metadata
+  and guards updates and deletes against the original data. If a later
+  write fails, previously confirmed rows stay committed.
+- **Pinned result** is one in-memory copy of a completed selection or
+  retained grid. Compare matches exact, non-null keys. A destination can
+  stage the pin as an editable insert, subject to its own write policy.
+  A pin never includes an open session or credentials.
 
 ## Schema model (relational class only)
 
@@ -112,7 +118,7 @@ The following entities apply only to engines whose `storage_class()` is
 identity; see the **Keyspace model** section below.
 
 - **Schema** — a namespace inside a database (PostgreSQL, MySQL); SQLite
-  collapses to a single schema, ClickHouse calls them databases. The UI
+  uses main, temp and attached databases. ClickHouse calls them databases. The UI
   treats them uniformly as schemas.
 - **Schema Explorer** — the schemas + tables + views tree shown in the
   sidebar. PostgreSQL derives its explorer-compatible relation lists from the

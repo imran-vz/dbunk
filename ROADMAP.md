@@ -4,9 +4,9 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-SQL Server and Cassandra have reviewed single-cell updates and server inspection queries. ClickHouse supports HTTP sessions and native TCP. Redis can route keys and scan primaries in Cluster mode. SQLite supports SQLCipher and saved attachments. PostgreSQL and MySQL support alternate hosts and separate TLS identities.
+The six tabular engines support reviewed changes on eligible tables. SQL Server and Cassandra can open schema changes as editable statements. Export compares two captured results by key and generates INSERT scripts. Redis can route writes by slot, check a Sentinel primary and combine confirmed, non-atomic reads across slots.
 
-The largest remaining workflow gaps are bulk changes and schema editing on SQL Server and Cassandra, cross-engine transfers, data comparison, and server administration. Authentication gaps include managed identity and token renewal, PostgreSQL GSSAPI, and deployment-specific proxies. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) cover local server behavior. They cannot establish compatibility with a managed service or company sign-in policy.
+Remaining work includes streaming comparison and transfer beyond retained results, a schema diff with migration review, richer Redis module editors and broader administration tools. Authentication gaps include PostgreSQL GSSAPI, SQL Server managed identity and Cassandra cloud bundles. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) exercise local servers. They cannot establish compatibility with a managed service or a company sign-in policy.
 
 ## Historical PostgreSQL baseline
 
