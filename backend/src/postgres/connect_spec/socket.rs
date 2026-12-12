@@ -25,6 +25,24 @@ pub(crate) enum Peer {
 }
 
 impl Socket {
+    pub(crate) fn tcp_peer(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Tcp(socket) => socket.peer_addr(),
+            #[cfg(unix)]
+            Self::Unix(..) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS requires TCP",
+            )),
+        }
+    }
+
+    /// Retry only on the address that answered the cleartext startup.
+    pub(crate) async fn redial_tcp(address: SocketAddr) -> io::Result<Self> {
+        let socket = TcpStream::connect(address).await?;
+        socket.set_nodelay(true)?;
+        Ok(Self::Tcp(socket))
+    }
+
     /// Send the SSLRequest packet and read the one-byte answer.
     pub(crate) async fn ssl_request(&mut self) -> io::Result<bool> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

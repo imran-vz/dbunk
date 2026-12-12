@@ -21,9 +21,13 @@ CASES = {
     "postgres": (
         "postgres:18-alpine",
         [5432],
-        ["postgres", "postgres-alternate", "postgres-unix"],
+        ["postgres", "postgres-alternate", "postgres-unix", "postgres-allow"],
     ),
-    "postgres-tls": ("postgres:18-alpine", [5432], ["postgres-tls"]),
+    "postgres-tls": (
+        "postgres:18-alpine",
+        [5432],
+        ["postgres-tls", "postgres-allow-tls"],
+    ),
     "mysql-tls": ("mysql:8.4", [3306], ["mysql-verified"]),
     "mysql": (
         "mysql:8.4",
@@ -485,6 +489,18 @@ client_encryption_options:
                     "ON_ERROR_STOP=1",
                     "-c",
                     "CREATE TABLE public.shape_source(id int PRIMARY KEY,label text); CREATE TABLE public.shape_target(id int PRIMARY KEY)",
+                )
+            if kind == "postgres-tls":
+                # Force denial before a password exchange, including for the
+                # native Allow probe. Only this fixture's fresh cluster is affected.
+                docker(
+                    "exec",
+                    "--user",
+                    "postgres",
+                    container,
+                    "sh",
+                    "-ec",
+                    'sed -i "1i hostnossl postgres dbunk all reject" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"',
                 )
             if kind == "cassandra-auth":
                 # Bootstrap a fresh fixture role after the default system role is created.

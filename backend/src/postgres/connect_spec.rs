@@ -99,6 +99,22 @@ pub(crate) fn socket_path(host: &str, port: u16) -> Result<std::path::PathBuf, S
 }
 
 pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String> {
+    if pg.resolved_tls_mode() == crate::PgTlsMode::Allow {
+        let tls = ResolvedTls::from_postgres(pg);
+        // SSH forwards attach the original host to the rewritten endpoint.
+        let explicit_name = !pg.ssh_tunnel.enabled
+            && pg
+                .tls_options
+                .as_ref()
+                .and_then(|t| t.server_name.as_deref())
+                .is_some_and(|name| !name.trim().is_empty());
+        if tls.root_cert_path.is_some() || tls.client_auth_configured() || explicit_name {
+            return Err(
+                "Choose a TLS-first mode to use PostgreSQL certificates or a server name override"
+                    .into(),
+            );
+        }
+    }
     if pg.host.starts_with('/') {
         socket_path(&pg.host, pg.effective_port())?;
         if pg.ssh_tunnel.enabled
@@ -131,7 +147,10 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
             return Err("PostgreSQL alternate hosts require a direct connection".into());
         }
         if options.channel_binding.as_deref() == Some("require")
-            && pg.resolved_tls_mode() == crate::PgTlsMode::Disable
+            && matches!(
+                pg.resolved_tls_mode(),
+                crate::PgTlsMode::Disable | crate::PgTlsMode::Allow
+            )
         {
             return Err("Required PostgreSQL channel binding needs TLS".into());
         }
@@ -144,6 +163,7 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
 pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
     validate_connection(pg)?;
     let tls = ResolvedTls::from_postgres(pg);
+    super::tls::validate_sqlx_mode(tls.mode)?;
     if tls.mode.verifies_hostname() && tls.server_name_differs_from(&pg.host) {
         return Err("The SQLx metadata driver cannot verify a separate PostgreSQL TLS name".into());
     }
@@ -359,6 +379,28 @@ mod tests {
         assert!(spec.tls.server_name_differs_from(&spec.host));
         let hosts = spec.tokio_config().get_hosts().to_vec();
         assert!(matches!(&hosts[..], [tokio_postgres::config::Host::Tcp(h)] if h == "db.example"));
+    }
+
+    #[test]
+    fn allow_is_explicit_tcp_only_and_never_silently_becomes_plaintext_in_a_pool() {
+        let mut pg = connection(None);
+        pg.tls_options = Some(PgTlsOptions {
+            mode: PgTlsMode::Allow,
+            ..Default::default()
+        });
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        pg.tls_options.as_mut().unwrap().server_name = Some("db.test".into());
+        assert!(validate_connection(&pg).is_err());
+        pg.tls_options.as_mut().unwrap().server_name = None;
+        pg.driver_options = Some(PgDriverOptions {
+            channel_binding: Some("require".into()),
+            ..Default::default()
+        });
+        assert!(validate_connection(&pg).is_err());
+        pg.driver_options = None;
+        pg.host = "/tmp".into();
+        assert!(validate_connection(&pg).is_err());
     }
 
     #[test]

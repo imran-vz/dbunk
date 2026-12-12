@@ -143,7 +143,10 @@ impl DevelopmentFixtures {
         }) {
             // Certificate and server-name inputs are intentionally validated by
             // the TLS driver. The TCP address remains the allowlisted host.
-            return pg.resolved_tls_mode() != crate::PgTlsMode::Disable;
+            return !matches!(
+                pg.resolved_tls_mode(),
+                crate::PgTlsMode::Disable | crate::PgTlsMode::Allow
+            );
         }
         pg.host == self.host
             && pg.effective_port() == self.port

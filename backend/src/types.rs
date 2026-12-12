@@ -701,6 +701,7 @@ impl PgStoredConnection {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum PgTlsMode {
     Disable,
+    Allow,
     #[default]
     Prefer,
     Require,
@@ -712,6 +713,7 @@ impl PgTlsMode {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Disable => "disable",
+            Self::Allow => "allow",
             Self::Prefer => "prefer",
             Self::Require => "require",
             Self::VerifyCa => "verify-ca",

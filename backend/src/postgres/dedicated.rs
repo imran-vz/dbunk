@@ -394,14 +394,66 @@ async fn authenticate(
     notices: NoticeSink,
     tracked: Option<&DriverJoins>,
 ) -> Result<DedicatedConnection, DedicatedError> {
+    let wire = WireState::new();
+    if selected.tls.mode != crate::PgTlsMode::Allow {
+        return authenticate_once(socket, selected, tls_config, notices, tracked, wire).await;
+    }
+    let address = socket
+        .tcp_peer()
+        .map_err(|_| DedicatedError::ConnectionLost)?;
+    // Never repeat a password exchange, target selection or user statement.
+    // A host-based access rule may refuse unencrypted startup with 28000.
+    match authenticate_once(
+        socket,
+        selected,
+        None,
+        notices.clone(),
+        tracked,
+        wire.clone(),
+    )
+    .await
+    {
+        Err(DedicatedError::Database {
+            code: Some(code), ..
+        }) if code == "28000" && wire.allow_tls_retry() => {}
+        result => return result,
+    }
+    let config =
+        tls_config.ok_or_else(|| selection_error("PostgreSQL TLS configuration is unavailable"))?;
+    let socket = Socket::redial_tcp(address)
+        .await
+        .map_err(|_| DedicatedError::ConnectionLost)?;
+    authenticate_once(
+        socket,
+        selected,
+        Some(config),
+        notices,
+        tracked,
+        WireState::new(),
+    )
+    .await
+}
+
+async fn authenticate_once(
+    socket: Socket,
+    selected: &ResolvedPostgresConnectSpec,
+    tls_config: TlsConfig,
+    notices: NoticeSink,
+    tracked: Option<&DriverJoins>,
+    wire: Arc<WireState>,
+) -> Result<DedicatedConnection, DedicatedError> {
     let client_cert = selected.tls.client_auth_configured();
     let reported = ReportedParameters::new();
-    let wire = WireState::new();
     let peer = socket
         .prepare(selected.keepalive)
         .map_err(|_| DedicatedError::ConnectionLost)?;
     let mut config = selected.tokio_config();
-    config.ssl_mode(tls::tokio_ssl_mode(selected.tls.mode));
+    let mode = match selected.tls.mode {
+        crate::PgTlsMode::Allow if tls_config.is_none() => crate::PgTlsMode::Disable,
+        crate::PgTlsMode::Allow => crate::PgTlsMode::Require,
+        mode => mode,
+    };
+    config.ssl_mode(tls::tokio_ssl_mode(mode));
     let socket = Observed::socket(socket, wire.clone());
     let (client, driver) = match &tls_config {
         Some(tls_config) => {
@@ -459,7 +511,7 @@ pub(super) async fn tool_target(
         Peer::Unix(_) => selected.host.clone(),
     };
     let mut tls = selected.tls.clone();
-    if tls.mode == crate::PgTlsMode::Prefer {
+    if matches!(tls.mode, crate::PgTlsMode::Prefer | crate::PgTlsMode::Allow) {
         tls.mode = if session.wire.encrypted() {
             crate::PgTlsMode::Require
         } else if tls.client_auth_configured() || tls.root_cert_path.is_some() {

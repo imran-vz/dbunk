@@ -36,6 +36,7 @@ pub(crate) enum WireTransaction {
 pub(crate) struct WireState {
     status: AtomicU8,
     encrypted: AtomicBool,
+    rejected_at_startup: AtomicBool,
     /// Process ID announced in BackendKeyData; 0 until seen.
     key_pid: AtomicI32,
 }
@@ -57,6 +58,12 @@ impl WireState {
         }
     }
 
+    /// Eligible for an Allow retry only if the first complete message was
+    /// ErrorResponse. The caller separately checks the server SQLSTATE.
+    pub(crate) fn allow_tls_retry(&self) -> bool {
+        self.rejected_at_startup.load(Ordering::SeqCst) && !self.encrypted()
+    }
+
     pub(super) fn encrypted(&self) -> bool {
         self.encrypted.load(Ordering::SeqCst)
     }
@@ -66,6 +73,7 @@ impl WireState {
     }
 
     fn lost(&self) {
+        self.rejected_at_startup.store(false, Ordering::SeqCst);
         self.status.store(UNKNOWN, Ordering::SeqCst);
     }
 }
@@ -85,6 +93,7 @@ enum Phase {
 
 /// Incremental backend-message framing across arbitrary read boundaries.
 struct Parser {
+    first: bool,
     phase: Phase,
     header: [u8; 5],
     header_len: usize,
@@ -98,6 +107,7 @@ impl Parser {
     fn new(phase: Phase) -> Self {
         Self {
             phase,
+            first: true,
             header: [0; 5],
             header_len: 0,
             remaining: 0,
@@ -157,6 +167,12 @@ impl Parser {
     fn finish_if_complete(&mut self, state: &WireState) {
         if self.remaining != 0 {
             return;
+        }
+        if self.first {
+            self.first = false;
+            state
+                .rejected_at_startup
+                .store(self.header[0] == b'E', Ordering::SeqCst);
         }
         match self.header[0] {
             b'Z' if self.captured_len >= 1 => match self.captured[0] {
@@ -353,6 +369,22 @@ mod tests {
     fn feed_in_pieces(observed: &mut Observed<()>, bytes: &[u8], piece: usize) {
         for chunk in bytes.chunks(piece) {
             observed.parser.feed(chunk, &observed.state);
+        }
+    }
+
+    #[test]
+    fn allow_never_retries_after_any_authentication_message() {
+        let denial = message(b'E', b"SFATAL\0C28000\0Mrejected\0\0");
+        for piece in 1..=denial.len() {
+            let mut plain = observed(&startup());
+            feed_in_pieces(&mut plain, &denial, piece);
+            assert!(plain.state.allow_tls_retry());
+            for auth in [0u32, 3, 5, 10] {
+                let mut challenged = observed(&startup());
+                feed_in_pieces(&mut challenged, &message(b'R', &auth.to_be_bytes()), piece);
+                feed_in_pieces(&mut challenged, &denial, piece);
+                assert!(!challenged.state.allow_tls_retry());
+            }
         }
     }
 

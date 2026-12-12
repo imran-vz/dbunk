@@ -221,7 +221,8 @@ async fn main() -> Result<(), String> {
     }
     let mut form = json!({"name":kind,"host":"127.0.0.1","port":port,"user":"dbunk","environment":"test","safeMode":"strict","readOnly":false});
     let mut extra = match kind.as_str() {
-        "postgres" | "postgres-tls" | "postgres-alternate" | "postgres-unix" => {
+        "postgres" | "postgres-tls" | "postgres-alternate" | "postgres-unix" | "postgres-allow"
+        | "postgres-allow-tls" => {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
         "mysql" | "mysql-socket" | "mysql-tls" | "mysql-verified" | "mariadb"
@@ -295,6 +296,9 @@ async fn main() -> Result<(), String> {
     if kind == "postgres-alternate" {
         extra["driverOptions"]["targetSessionAttrs"] = json!("read-write");
     }
+    if kind.starts_with("postgres-allow") {
+        extra["tls"] = json!({"mode":"allow"});
+    }
     if kind == "postgres-tls" {
         extra["driverOptions"]["channelBinding"] = json!("require");
         extra["tls"] = json!({"mode":"verify-full","serverName":"localhost","rootCertPath":env::var("DBUNK_CA").unwrap()});
@@ -320,7 +324,7 @@ async fn main() -> Result<(), String> {
         extra["options"]["clientKey"] = json!(env::var("DBUNK_CLIENT_KEY").unwrap());
     }
     if let Ok(ca) = env::var("DBUNK_CA") {
-        if kind != "postgres-tls" {
+        if !kind.starts_with("postgres") {
             extra["options"]["caPath"] = json!(ca);
             extra["options"]["serverName"] = json!("localhost");
         }
@@ -349,7 +353,7 @@ async fn main() -> Result<(), String> {
             DevelopmentConnectionTest::Failed { .. }
         ));
     }
-    if env::var("DBUNK_CA").is_ok() {
+    if env::var("DBUNK_CA").is_ok() && !kind.starts_with("postgres-allow") {
         let mut wrong = form.clone();
         let key = if kind == "postgres-tls" {
             "tls"
@@ -830,8 +834,42 @@ async fn main() -> Result<(), String> {
             }
             session.close().await;
         }
-        DevelopmentEngineConnection::PostgreSQL(_) => {
-            if kind == "postgres" || kind == "postgres-tls" {
+        DevelopmentEngineConnection::PostgreSQL(pg) => {
+            if kind.starts_with("postgres-allow") {
+                use connection_diagnosis::{
+                    NativeDiagnosisOutcome, NativeDiagnosisWarning, NativeStageDetail,
+                    NativeStageResult,
+                };
+                let (_control, request) = backend.connection_diagnosis_control()?;
+                let report = backend
+                    .diagnose_native_connection(request, Some(id_conn.clone()), pg, String::new())
+                    .await?;
+                let tls = kind.ends_with("-tls");
+                assert!(
+                    matches!(report.outcome, NativeDiagnosisOutcome::Reachable { .. }),
+                    "{report:?}"
+                );
+                let actual = report.stages.iter().find_map(|stage| match stage.result {
+                    NativeStageResult::Passed {
+                        detail:
+                            Some(NativeStageDetail::Tls {
+                                encrypted,
+                                certificate_verified,
+                                ..
+                            }),
+                        ..
+                    } => Some((encrypted, certificate_verified)),
+                    _ => None,
+                });
+                assert_eq!(actual, Some((tls, false)), "{report:?}");
+                assert_eq!(
+                    report
+                        .warnings
+                        .contains(&NativeDiagnosisWarning::NotEncrypted),
+                    !tls
+                );
+            }
+            if kind == "postgres" || kind == "postgres-tls" || kind.starts_with("postgres-allow") {
                 let doc = backend
                     .open_data_document("fixture", &id(), &id_conn)
                     .await
