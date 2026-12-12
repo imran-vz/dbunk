@@ -37,6 +37,7 @@ use sqlx::{Column, Connection, Decode, Either, Executor, Row, Sqlite, SqliteConn
 use sqlx::{TypeInfo, ValueRef};
 use tokio::sync::{mpsc, oneshot};
 
+use super::grid_changes::{Action, Change, Outcome, Review};
 use super::Backend;
 use crate::postgres::sql_class::{
     classify_script_dialect, describe_script_dialect, SqlDialect, StatementClassSummary,
@@ -46,6 +47,8 @@ use crate::safety::policy::{
 };
 use crate::schema_edit::{SchemaBaseline, SchemaDraft, SchemaEditPreview, SessionApply};
 use crate::{quote_double, StoredConnection};
+
+mod grid;
 
 /// Rows retained per result set (query tab).
 pub const SQLITE_MAX_ROWS_PER_SET: usize = 2_000;
@@ -261,6 +264,14 @@ enum Work {
         edit: Box<SchemaApplyWork>,
         reply: oneshot::Sender<Result<SessionApply, SqliteSessionError>>,
     },
+    ReviewRows {
+        change: Box<Change>,
+        reply: oneshot::Sender<Result<Review, SqliteSessionError>>,
+    },
+    ApplyRows {
+        review: Box<Review>,
+        reply: oneshot::Sender<Result<Outcome, SqliteSessionError>>,
+    },
 }
 
 struct SchemaApplyWork {
@@ -279,6 +290,8 @@ impl Work {
             Work::Structure { reply, .. } => drop(reply.send(Err(error))),
             Work::SchemaBaseline { reply, .. } => drop(reply.send(Err(error))),
             Work::SchemaApply { reply, .. } => drop(reply.send(Err(error))),
+            Work::ReviewRows { reply, .. } => drop(reply.send(Err(error))),
+            Work::ApplyRows { reply, .. } => drop(reply.send(Err(error))),
         }
     }
 }
@@ -591,6 +604,33 @@ impl SqliteSession {
         self.request(ticket, Work::Objects).await
     }
 
+    /// A review belongs to the last table page browsed on this worker.
+    pub async fn review_rows(&self, ticket: u64, change: Change) -> Result<Review, String> {
+        change.validate()?;
+        self.request(ticket, |reply| Work::ReviewRows {
+            change: Box::new(change),
+            reply,
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// Consumes a reviewed batch. Never retry if the worker closes mid-commit.
+    pub async fn apply_rows(&self, ticket: u64, review: Review) -> Result<Outcome, String> {
+        let total = review.count();
+        match self
+            .request(ticket, |reply| Work::ApplyRows {
+                review: Box::new(review),
+                reply,
+            })
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(SqliteSessionError::Closed) => Ok(grid::unknown(total)),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     pub async fn execute(
         &self,
         ticket: u64,
@@ -715,6 +755,7 @@ async fn run_worker(
     config: SqliteSessionConfig,
     version: String,
 ) {
+    let mut page = None;
     while let Some(Job {
         ticket,
         cancel,
@@ -743,6 +784,7 @@ async fn run_worker(
                 confirmed,
                 reply,
             } => {
+                page = None;
                 let result = outcome(
                     &shared,
                     &cancel,
@@ -757,11 +799,23 @@ async fn run_worker(
                 limit,
                 reply,
             } => {
+                page = grid::Page::begin(&mut connection, &schema, &name).await;
                 let result = outcome(
                     &shared,
                     &cancel,
-                    browse(&mut connection, &schema, &name, offset, limit).await,
+                    browse(
+                        &mut connection,
+                        &schema,
+                        &name,
+                        offset,
+                        limit,
+                        page.as_mut(),
+                    )
+                    .await,
                 );
+                if !matches!(&result, Ok(p) if p.set.truncated_cells == 0) || reply.is_closed() {
+                    page = None;
+                }
                 let _ = reply.send(result);
             }
             Work::Structure {
@@ -790,6 +844,7 @@ async fn run_worker(
                 let _ = reply.send(result);
             }
             Work::SchemaApply { edit, reply } => {
+                page = None;
                 let (result, sound) = schema_apply(&mut connection, &config, *edit).await;
                 let _ = reply.send(Ok(result));
                 if !sound {
@@ -797,6 +852,29 @@ async fn run_worker(
                     // transaction may be open, foreign keys may be off).
                     // Closing it rolls back; queued and later work is
                     // refused as closed rather than run on it.
+                    shared.closing.store(true, Ordering::Release);
+                    *lock(&shared.current) = None;
+                    shared.forget(ticket, &cancel);
+                    break;
+                }
+            }
+            Work::ReviewRows { change, reply } => {
+                let result = grid::review(&mut connection, &config, page.as_mut(), *change).await;
+                let _ = reply.send(outcome(&shared, &cancel, result));
+            }
+            Work::ApplyRows { review, reply } => {
+                let result = grid::apply(
+                    &mut connection,
+                    &config,
+                    &mut page,
+                    *review,
+                    &shared,
+                    &reply,
+                )
+                .await;
+                let uncertain = result.as_ref().is_ok_and(|outcome| outcome.uncertain);
+                let _ = reply.send(outcome(&shared, &cancel, result));
+                if uncertain {
                     shared.closing.store(true, Ordering::Release);
                     *lock(&shared.current) = None;
                     shared.forget(ticket, &cancel);
@@ -1131,6 +1209,7 @@ async fn browse(
     name: &str,
     offset: u64,
     limit: u32,
+    mut page: Option<&mut grid::Page>,
 ) -> Result<SqlitePage, String> {
     let limit = limit.clamp(1, SQLITE_MAX_PAGE_ROWS);
     let started = Instant::now();
@@ -1148,6 +1227,13 @@ async fn browse(
         let mut stream = sqlx::query(&sql).persistent(false).fetch(&mut *connection);
         while let Some(row) = stream.try_next().await.map_err(database_error)? {
             collector.row(&row);
+            if let (Some(page), Some(set)) = (page.as_deref_mut(), &collector.current) {
+                if set.row_count <= u64::from(limit) && set.rows.len() as u64 == set.row_count {
+                    if let Some(values) = set.rows.last() {
+                        page.remember(&row, values);
+                    }
+                }
+            }
         }
     }
     collector.finish_statement();

@@ -731,6 +731,31 @@ async fn confirmed_overrides_are_audited_even_when_a_later_statement_fails() {
         .await
         .unwrap();
     assert_eq!(audited, 1);
+    let change = grid_change(
+        &session,
+        "authors",
+        Action::Update {
+            values: vec![(1, Some("reviewed".into()))],
+        },
+    )
+    .await;
+    let review = session
+        .review_rows(session.ticket(), change.clone())
+        .await
+        .unwrap();
+    let ticket = session.ticket();
+    session.cancel(ticket);
+    assert!(session.apply_rows(ticket, review).await.is_err());
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    let outcome = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(outcome.applied, 2, "{outcome:?}");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM safety_overrides WHERE command = 'sqlite_grid_rows'",
+    )
+    .fetch_one(&audit)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
     session.close(DEADLINE).await.unwrap();
     audit.close().await;
 }
@@ -848,4 +873,232 @@ fn reals_keep_their_decimal_point() {
     assert_eq!(format_real(3.0), "3.0");
     assert_eq!(format_real(-0.5), "-0.5");
     assert_eq!(format_real(1e20), "100000000000000000000");
+}
+
+async fn grid_change(session: &SqliteSession, table: &str, action: Action) -> Change {
+    let set = session
+        .browse(session.ticket(), "main".into(), table.into(), 0, 100)
+        .await
+        .unwrap()
+        .set;
+    Change {
+        namespace: "main".into(),
+        table: table.into(),
+        columns: set.columns,
+        rows: set.rows,
+        action,
+    }
+}
+
+#[tokio::test]
+async fn grid_writes_bound_literals_and_preserves_blob_null_and_empty_cells() {
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            r#"CREATE TABLE "t;""q"(
+        part INTEGER, name TEXT, "v;""?" TEXT, photo BLOB, n REAL,
+        PRIMARY KEY(part, name)) WITHOUT ROWID;
+        INSERT INTO "t;""q" VALUES(1,'A',NULL,x'0001',0.0),(1,'B','',NULL,1.5)"#,
+        )
+        .await,
+    );
+    let table = "t;\"q";
+    let value = "a'; DELETE FROM t; -- ?1";
+    let change = grid_change(
+        &session,
+        table,
+        Action::Update {
+            values: vec![(2, Some(value.into())), (3, Some("x'FF00'".into()))],
+        },
+    )
+    .await;
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    assert_eq!(review.count(), 2);
+    assert!(review.sql().contains("a''; DELETE FROM t; -- ?1"));
+    let outcome = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(outcome.applied, 2, "{outcome:?}");
+    let mut delete = grid_change(&session, table, Action::Delete).await;
+    assert!(delete
+        .rows
+        .iter()
+        .all(|row| row[2].as_deref() == Some(value) && row[3].as_deref() == Some("x'FF00'")));
+    delete.rows.truncate(1);
+    let review = session.review_rows(session.ticket(), delete).await.unwrap();
+    assert_eq!(
+        session
+            .apply_rows(session.ticket(), review)
+            .await
+            .unwrap()
+            .applied,
+        1
+    );
+    let remaining = grid_change(&session, table, Action::Delete).await;
+    assert_eq!(remaining.rows.len(), 1);
+    assert_eq!(remaining.rows[0][1].as_deref(), Some("B"));
+}
+
+#[tokio::test]
+async fn grid_rolls_back_all_rows_on_binary_collation_or_storage_class_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(&path).await;
+    let other = open(&path).await;
+    completed(
+        run(
+            &session,
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, v TEXT COLLATE NOCASE, n);
+        INSERT INTO notes VALUES (1,'Ann',1),(2,'Bo',1)",
+        )
+        .await,
+    );
+    for drift in [
+        "UPDATE notes SET v='bo' WHERE id=2",
+        "UPDATE notes SET n='1' WHERE id=2",
+    ] {
+        let change = grid_change(&session, "notes", Action::Delete).await;
+        let review = session.review_rows(session.ticket(), change).await.unwrap();
+        completed(run(&other, drift).await);
+        let result = session.apply_rows(session.ticket(), review).await.unwrap();
+        assert_eq!(result.applied, 0);
+        assert!(!result.uncertain);
+        assert!(result.error.is_some());
+        assert_eq!(
+            grid_change(&session, "notes", Action::Delete)
+                .await
+                .rows
+                .len(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn grid_insert_omits_defaults_and_never_replaces_existing_unique_rows() {
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE ON CONFLICT REPLACE,
+        generated TEXT AS (upper(v)), note TEXT DEFAULT 'default');
+        INSERT INTO t(v) VALUES('existing')",
+        )
+        .await,
+    );
+    let mut change = grid_change(&session, "t", Action::Insert).await;
+    change.columns = vec!["v".into()];
+    change.rows = vec![vec![Some("first".into())], vec![Some("existing".into())]];
+    let review = session
+        .review_rows(session.ticket(), change.clone())
+        .await
+        .unwrap();
+    let result = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(result.applied, 0);
+    assert!(result.error.is_some() && !result.uncertain);
+    assert_eq!(
+        grid_change(&session, "t", Action::Delete).await.rows.len(),
+        1
+    );
+    change.rows = vec![vec![None], vec![Some(String::new())]];
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    let result = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(result.applied, 2);
+    let rows = grid_change(&session, "t", Action::Delete).await.rows;
+    assert_eq!(rows[1][1], None);
+    assert_eq!(rows[2][1].as_deref(), Some(""));
+    assert_eq!(rows[2][3].as_deref(), Some("default"));
+}
+
+#[tokio::test]
+async fn grid_rejects_stale_foreign_and_changed_schema_reviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(&path).await;
+    let other = open(&path).await;
+    let change = grid_change(&session, "authors", Action::Delete).await;
+    let foreign = session
+        .review_rows(session.ticket(), change.clone())
+        .await
+        .unwrap();
+    grid_change(&other, "authors", Action::Delete).await;
+    assert!(other.apply_rows(other.ticket(), foreign).await.is_err());
+    let old = session
+        .review_rows(session.ticket(), change.clone())
+        .await
+        .unwrap();
+    let current = session.review_rows(session.ticket(), change).await.unwrap();
+    assert!(session.apply_rows(session.ticket(), old).await.is_err());
+    completed(run(&other, "ALTER TABLE authors ADD COLUMN extra TEXT").await);
+    let result = session.apply_rows(session.ticket(), current).await.unwrap();
+    assert_eq!(result.applied, 0);
+    assert!(!result.uncertain && result.error.is_some());
+    assert_eq!(
+        grid_change(&session, "authors", Action::Delete)
+            .await
+            .rows
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn grid_preserves_caller_transactions_and_refuses_unsafe_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(&path).await;
+    completed(
+        run(
+            &session,
+            "BEGIN; INSERT INTO authors(name) VALUES('pending')",
+        )
+        .await,
+    );
+    let change = grid_change(&session, "authors", Action::Delete).await;
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    assert!(session.apply_rows(session.ticket(), review).await.is_err());
+    assert_eq!(
+        grid_change(&session, "authors", Action::Delete)
+            .await
+            .rows
+            .len(),
+        3
+    );
+    completed(run(&session, "ROLLBACK").await);
+    assert_eq!(
+        grid_change(&session, "authors", Action::Delete)
+            .await
+            .rows
+            .len(),
+        2
+    );
+    let readonly = SqliteSession::open(config(
+        &path,
+        policy(Environment::Development, SafeMode::Disabled, true),
+    ))
+    .await
+    .unwrap();
+    let change = grid_change(&readonly, "authors", Action::Delete).await;
+    assert!(readonly
+        .review_rows(readonly.ticket(), change)
+        .await
+        .is_err());
+    for table in ["cheap", "odd \"name"] {
+        let change = grid_change(&session, table, Action::Delete).await;
+        assert!(session.review_rows(session.ticket(), change).await.is_err());
+    }
+    let mut change = grid_change(
+        &session,
+        "authors",
+        Action::Update {
+            values: vec![(0, Some("7".into()))],
+        },
+    )
+    .await;
+    assert!(session
+        .review_rows(session.ticket(), change.clone())
+        .await
+        .is_err());
+    change.action = Action::Delete;
+    change.rows[0][1] = Some("fake".into());
+    assert!(session.review_rows(session.ticket(), change).await.is_err());
 }
