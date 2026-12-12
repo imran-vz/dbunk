@@ -42,13 +42,19 @@ impl Target {
 
     // Run before user role, search path or read-only settings can obscure
     // the server's own defaults. Never run application SQL to select a host.
-    pub(crate) async fn check(self, client: &Client) -> Result<Verdict, ()> {
-        let sql = match self {
-            Self::Any => return Ok(Verdict::Accept),
+    pub(in crate::postgres) fn probe(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Any => return None,
             Self::ReadWrite | Self::ReadOnly => "SHOW transaction_read_only",
             Self::Primary | Self::Standby | Self::PreferStandby => {
                 "SELECT pg_catalog.pg_is_in_recovery()"
             }
+        })
+    }
+
+    pub(crate) async fn check(self, client: &Client) -> Result<Verdict, ()> {
+        let Some(sql) = self.probe() else {
+            return Ok(Verdict::Accept);
         };
         let messages = client.simple_query_raw(sql).await.map_err(|_| ())?;
         tokio::pin!(messages);
@@ -64,7 +70,7 @@ impl Target {
         result.ok_or(())
     }
 
-    fn verdict(self, value: &str) -> Result<Verdict, ()> {
+    pub(in crate::postgres) fn verdict(self, value: &str) -> Result<Verdict, ()> {
         match (self, value) {
             (Self::ReadWrite, "off")
             | (Self::ReadOnly, "on")
@@ -167,6 +173,27 @@ impl<'a> Routes<'a> {
         })
     }
 
+    fn for_endpoint(&self, host: &str, port: u16) -> Cow<'a, Spec> {
+        if host == self.spec.host && port == self.spec.port {
+            Cow::Borrowed(self.spec)
+        } else {
+            let mut selected = self.spec.clone();
+            selected.host = host.to_owned();
+            selected.port = port;
+            if !self.spec.driver_options.tls_name_override {
+                selected.tls.server_name = host.to_owned();
+            }
+            Cow::Owned(selected)
+        }
+    }
+
+    /// SQLx owns DNS and TCP. Supply the logical name for TLS, passfile
+    /// matching and the actual login, in the same order as the native route.
+    pub(in crate::postgres) fn next_sqlx(&mut self) -> Option<Cow<'a, Spec>> {
+        let (host, port) = self.hosts.pop_front()?;
+        Some(self.for_endpoint(host, port))
+    }
+
     /// Load once per connection. Match the logical endpoint picked by dial,
     /// never its DNS answer or an unrelated TLS server-name override.
     pub(crate) async fn bind_passfile(
@@ -247,17 +274,7 @@ impl<'a> Routes<'a> {
                     if self.pending.is_empty() {
                         self.hosts.pop_front();
                     }
-                    let selected = if host == self.spec.host && port == self.spec.port {
-                        Cow::Borrowed(self.spec)
-                    } else {
-                        let mut selected = self.spec.clone();
-                        selected.host = host.to_owned();
-                        selected.port = port;
-                        if !self.spec.driver_options.tls_name_override {
-                            selected.tls.server_name = host.to_owned();
-                        }
-                        Cow::Owned(selected)
-                    };
+                    let selected = self.for_endpoint(host, port);
                     return Ok((Socket::Tcp(stream), selected));
                 }
                 Err(error) => {

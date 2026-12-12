@@ -205,17 +205,29 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     Ok(())
 }
 
-/// SQLx 0.8 has no hostaddr, host selection or required channel binding.
-/// Do not open a weaker or different connection for legacy pool operations.
+/// A DSN is a single static address, so it cannot perform per-login
+/// credential selection, shuffling or target checks.
 pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
+    validate_pool(pg)?;
     if pg
         .driver_options
         .as_ref()
-        .is_some_and(|options| options.passfile.is_some())
+        .is_some_and(|options| options.passfile.is_some() || selects_host(options))
     {
-        return Err("Use PostgreSQL connection options for password files, not a DSN".into());
+        return Err(
+            "Use a typed PostgreSQL connection for password files and host selection".into(),
+        );
     }
-    validate_pool(pg)
+    Ok(())
+}
+
+pub(super) fn selects_host(options: &PgDriverOptions) -> bool {
+    options.alternate_hosts.is_some()
+        || options
+            .target_session_attrs
+            .as_deref()
+            .is_some_and(|v| v != "any")
+        || options.load_balance_hosts.as_deref() == Some("random")
 }
 
 /// DSN generation cannot safely include file credentials. The typed SQLx
@@ -242,21 +254,23 @@ pub(super) fn validate_pool(pg: &PgStoredConnection) -> Result<(), String> {
         return Err("The SQLx metadata driver cannot verify a separate PostgreSQL TLS name".into());
     }
     if let Some(options) = &pg.driver_options {
-        if options
-            .target_session_attrs
-            .as_deref()
-            .is_some_and(|v| v != "any")
-            || options.load_balance_hosts.as_deref() == Some("random")
-        {
+        if options.channel_binding.as_deref() == Some("require") {
             return Err(
-                "PostgreSQL target selection and host balancing require the dedicated query driver"
-                    .into(),
+                "Required PostgreSQL channel binding needs the dedicated query driver".into(),
             );
         }
+        // An explicit TLS alias equal to the first host still applies when
+        // connecting to replicas. SQLx cannot send that SNI to another host.
         if options.alternate_hosts.is_some()
-            || options.channel_binding.as_deref() == Some("require")
+            && pg
+                .tls_options
+                .as_ref()
+                .and_then(|o| o.server_name.as_deref())
+                .is_some_and(|name| !name.trim().is_empty())
         {
-            return Err("PostgreSQL alternate hosts and required channel binding need the dedicated query driver".into());
+            return Err(
+                "A separate TLS name across PostgreSQL hosts requires the dedicated driver".into(),
+            );
         }
     }
     Ok(())

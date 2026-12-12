@@ -82,6 +82,7 @@ pub use admin::{
 pub use ddl::{execute_ddl, export_ddl, refresh_materialized_view};
 pub use mutations::{commit_cell_edits, copy_import_rows, delete_rows, import_rows, insert_row};
 pub use pool::drop_pool;
+pub(crate) use query::ping;
 pub use query::run_query;
 pub use schema::{fetch_schema_relationships, fetch_table_structure};
 pub use seed::seed_table_with;

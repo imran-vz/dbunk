@@ -1,4 +1,5 @@
 //! Connection pool cache for PostgreSQL.
+mod routed;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -125,12 +126,58 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
     Ok(pool)
 }
 
-/// Acquire a connection from the cached pool.
-pub(crate) async fn connect(
-    connection: &StoredConnection,
-) -> Result<PoolConnection<Postgres>, String> {
+/// A checked-out session. A routed connection is used once so a later
+/// request can re-evaluate the server role, host order and password file.
+pub(crate) enum Checkout {
+    Pooled(PoolConnection<Postgres>),
+    Routed(PgConnection),
+}
+
+impl std::ops::Deref for Checkout {
+    type Target = PgConnection;
+    fn deref(&self) -> &PgConnection {
+        match self {
+            Self::Pooled(c) => c,
+            Self::Routed(c) => c,
+        }
+    }
+}
+impl std::ops::DerefMut for Checkout {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        match self {
+            Self::Pooled(c) => c,
+            Self::Routed(c) => c,
+        }
+    }
+}
+
+impl Checkout {
+    pub(super) fn detach(self) -> PgConnection {
+        match self {
+            Self::Pooled(c) => c.detach(),
+            Self::Routed(c) => c,
+        }
+    }
+}
+
+pub(crate) async fn connect(connection: &StoredConnection) -> Result<Checkout, String> {
+    if let StoredConnection::PostgreSQL(pg) = connection {
+        if pg
+            .driver_options
+            .as_ref()
+            .is_some_and(super::connect_spec::selects_host)
+        {
+            super::connect_spec::validate_pool(pg)?;
+            return routed::checkout(&ResolvedPostgresConnectSpec::from_postgres(pg))
+                .await
+                .map(Checkout::Routed);
+        }
+    }
     let pool = pool_for(connection).await?;
-    pool.acquire().await.map_err(|error| error.to_string())
+    pool.acquire()
+        .await
+        .map(Checkout::Pooled)
+        .map_err(|error| error.to_string())
 }
 
 /// Await a connect future under the connection's deadline, mapping both
