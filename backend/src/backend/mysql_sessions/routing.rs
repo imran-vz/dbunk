@@ -55,8 +55,18 @@ pub(super) async fn open(
     connection: &MySqlStoredConnection,
     budget: Duration,
 ) -> Result<(Prepared, MySqlConnection), String> {
+    open_pinned(connection, budget, None).await
+}
+
+/// A seed execution may authenticate only to its reviewed address. Resolve
+/// the configured names again to ensure the peer is still a valid candidate.
+pub(in crate::backend) async fn open_pinned(
+    connection: &MySqlStoredConnection,
+    budget: Duration,
+    required: Option<std::net::SocketAddr>,
+) -> Result<(Prepared, MySqlConnection), String> {
     let target = mysql_target(&connection.options)?;
-    select(connection, budget, |prepared| async move {
+    select(connection, budget, required, |prepared| async move {
         // SQLx initializes the negotiated character encoding during login.
         // Defer the user's time zone until this peer is selected.
         let deferred_zone = prepared
@@ -95,6 +105,7 @@ fn shuffle<T>(values: &mut [T], enabled: bool, rng: &mut impl rand::Rng) {
 pub(super) async fn select<T, F, Attempt>(
     connection: &MySqlStoredConnection,
     budget: Duration,
+    required: Option<std::net::SocketAddr>,
     mut inspect: F,
 ) -> Result<T, String>
 where
@@ -117,6 +128,9 @@ where
         .or(resolved.options.tunnel_server_name.take())
         .filter(|_| !matches!(options.get_ssl_mode(), sqlx::mysql::MySqlSslMode::Disabled));
     let separate_name = name.as_deref().is_some_and(|name| name != connection.host);
+    if required.is_some() && !routing {
+        return Err("The reviewed MySQL route is no longer configured".into());
+    }
     if !routing && (!separate_name || connection.options.mysql_socket.is_some()) {
         if let Some(name) = name {
             resolved.host = name;
@@ -147,6 +161,9 @@ where
         };
         if addresses.len() > MAX_ADDRESSES {
             return Err("A MySQL host resolved to more than 32 addresses".into());
+        }
+        if let Some(peer) = required {
+            addresses.retain(|address| *address == peer);
         }
         if addresses.is_empty() {
             continue;

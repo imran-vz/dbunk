@@ -835,17 +835,7 @@ pub(super) struct Prepared {
     bridge: Option<bridge::Bridge>,
 }
 
-/// Seed inspection and application open separate connections from these
-/// options. They cannot guarantee a selected server role across both jobs.
-pub(super) async fn prepare(connection: &crate::MySqlStoredConnection) -> Result<Prepared, String> {
-    if crate::dispatch::transport::mysql_selects_peer(&connection.options)? {
-        return Err("MySQL table seeding does not support balancing or target selection".into());
-    }
-    routing::select(connection, Duration::from_secs(6), |prepared| async move {
-        Ok(Some(prepared))
-    })
-    .await
-}
+pub(super) use routing::open_pinned;
 
 pub(super) async fn probe(
     connection: &crate::MySqlStoredConnection,

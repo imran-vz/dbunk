@@ -1077,7 +1077,14 @@ async fn ssh_bridge_keeps_the_remote_identity_and_removes_the_private_socket() {
     mysql.ssh_tunnel.enabled = true;
     mysql.options.tunnel_server_name = Some("original.example".into());
     mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
-    let prepared = prepare(&mysql).await.unwrap();
+    let prepared = routing::select(
+        &mysql,
+        Duration::from_secs(6),
+        None,
+        |prepared| async move { Ok(Some(prepared)) },
+    )
+    .await
+    .unwrap();
     assert_eq!(prepared.options.get_host(), "original.example");
     assert!(matches!(
         prepared.options.get_ssl_mode(),
@@ -1131,7 +1138,14 @@ async fn tcp_failure_can_select_a_replica_without_overriding_the_tls_name() {
     mysql.options.mysql_hosts = Some(address.to_string());
     mysql.options.server_name = Some("cluster.example".into());
     mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
-    let prepared = prepare(&mysql).await.unwrap();
+    let prepared = routing::select(
+        &mysql,
+        Duration::from_secs(6),
+        None,
+        |prepared| async move { Ok(Some(prepared)) },
+    )
+    .await
+    .unwrap();
     assert_eq!(prepared.selected_peer, Some(address));
     assert_eq!(prepared.options.get_host(), "cluster.example");
     assert_eq!(prepared.options.get_port(), address.port());
@@ -1139,7 +1153,7 @@ async fn tcp_failure_can_select_a_replica_without_overriding_the_tls_name() {
 }
 
 #[tokio::test]
-async fn target_selection_never_bypasses_unsupported_routes_or_seed_jobs() {
+async fn target_selection_never_bypasses_unsupported_routes() {
     let StoredConnection::MySQL(mut mysql) =
         stored(Environment::Development, SafeMode::Inherit, false)
     else {
@@ -1152,7 +1166,6 @@ async fn target_selection_never_bypasses_unsupported_routes_or_seed_jobs() {
     ] {
         mysql.options.mysql_balance_hosts = balance;
         mysql.options.mysql_target = target.map(str::to_owned);
-        assert!(prepare(&mysql).await.is_err());
         mysql.ssh_tunnel.enabled = true;
         assert!(connect_options(&mysql).await.is_err());
         mysql.ssh_tunnel.enabled = false;
@@ -1183,13 +1196,18 @@ async fn selected_host_supplies_the_tls_identity_and_side_connections_stay_pinne
     mysql.options.mysql_hosts = Some(format!("localhost:{port}"));
     mysql.options.mysql_target = Some("read-write".into());
     mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
-    let prepared = routing::select(&mysql, Duration::from_secs(3), |candidate| async move {
-        assert!(matches!(
-            candidate.options.get_ssl_mode(),
-            MySqlSslMode::VerifyIdentity
-        ));
-        Ok((candidate.options.get_port() == port).then_some(candidate))
-    })
+    let prepared = routing::select(
+        &mysql,
+        Duration::from_secs(3),
+        None,
+        |candidate| async move {
+            assert!(matches!(
+                candidate.options.get_ssl_mode(),
+                MySqlSslMode::VerifyIdentity
+            ));
+            Ok((candidate.options.get_port() == port).then_some(candidate))
+        },
+    )
     .await
     .unwrap();
     assert_eq!(prepared.selected_peer, Some(next.local_addr().unwrap()));
@@ -1221,15 +1239,47 @@ async fn a_failed_login_or_unreadable_role_cannot_try_the_next_endpoint() {
         "TLS handshake failed",
         "incomplete role check",
     ] {
-        let result = routing::select(&mysql, Duration::from_secs(2), |candidate| async move {
-            assert_eq!(candidate.options.get_host(), "127.0.0.1");
-            Err::<Option<()>, _>(error.to_owned())
-        })
+        let result = routing::select(
+            &mysql,
+            Duration::from_secs(2),
+            None,
+            |candidate| async move {
+                assert_eq!(candidate.options.get_host(), "127.0.0.1");
+                Err::<Option<()>, _>(error.to_owned())
+            },
+        )
         .await;
         assert_eq!(result.unwrap_err(), error);
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), next.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn seed_routing_refuses_a_different_address_without_dialling_it() {
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    mysql.host = "127.0.0.1".into();
+    mysql.port = listener.local_addr().unwrap().port();
+    mysql.options.mysql_balance_hosts = true;
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let result = routing::select(
+        &mysql,
+        Duration::from_secs(1),
+        Some(other.local_addr().unwrap()),
+        |_| async { Ok(Some(())) },
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), listener.accept())
             .await
             .is_err()
     );

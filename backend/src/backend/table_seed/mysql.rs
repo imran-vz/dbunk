@@ -377,10 +377,12 @@ async fn route(
     inner: &crate::backend::Inner,
     stored: &crate::MySqlStoredConnection,
     deadline: Instant,
+    required: Option<std::net::SocketAddr>,
 ) -> Result<
     (
         crate::backend::bastions::ProbeRoute,
         crate::backend::mysql_sessions::Prepared,
+        MySqlConnection,
     ),
     Failure,
 > {
@@ -394,19 +396,27 @@ async fn route(
     let crate::StoredConnection::MySQL(resolved) = &resolved else {
         return Err(TableSeedError::UnsupportedTarget.into());
     };
-    let options =
-        tokio::time::timeout_at(deadline, crate::backend::mysql_sessions::prepare(resolved))
-            .await
-            .map_err(|_| TableSeedError::Timeout)?
-            .map_err(|_| TableSeedError::UnsupportedTarget)?;
-    Ok((route, options))
+    if resolved.options.mysql_target.as_deref() == Some("read-only") {
+        return Err(TableSeedError::UnsupportedTarget.into());
+    }
+    let budget = deadline.saturating_duration_since(Instant::now());
+    let (prepared, client) = tokio::time::timeout_at(
+        deadline,
+        crate::backend::mysql_sessions::open_pinned(resolved, budget, required),
+    )
+    .await
+    .map_err(|_| TableSeedError::Timeout)?
+    .map_err(|_| {
+        if required.is_some() {
+            TableSeedError::TargetChanged
+        } else {
+            TableSeedError::Database
+        }
+    })?;
+    Ok((route, prepared, client))
 }
 
-async fn connect(options: &MySqlConnectOptions, deadline: Instant) -> Result<Session, Failure> {
-    let mut connection = tokio::time::timeout_at(deadline, options.connect())
-        .await
-        .map_err(|_| TableSeedError::Timeout)?
-        .map_err(|e| sqlx_failure(&e))?;
+async fn configure(mut connection: MySqlConnection) -> Result<Session, Failure> {
     let setup = async {
         connection
             .execute(
@@ -464,11 +474,11 @@ pub(crate) async fn inspect(
     let resolved = tokio::select! {
         biased;
         _ = control.cancelled() => Err(TableSeedError::Cancelled.into()),
-        r = route(inner, stored, deadline) => r,
+        r = route(inner, stored, deadline, None) => r,
     };
-    let (_route, prepared) = resolved?;
+    let (_route, prepared, client) = resolved?;
     inspect_with(
-        &prepared.options,
+        client,
         prepared.selected_peer,
         intent,
         target,
@@ -479,7 +489,7 @@ pub(crate) async fn inspect(
 }
 
 async fn inspect_with(
-    options: &MySqlConnectOptions,
+    client: MySqlConnection,
     selected_peer: Option<std::net::SocketAddr>,
     intent: TableSeedIntent,
     target: TableSeedConnection,
@@ -487,7 +497,7 @@ async fn inspect_with(
     deadline: Instant,
 ) -> Result<Plan, Failure> {
     let operation = async {
-        let mut session = connect(options, deadline).await?;
+        let mut session = configure(client).await?;
         let result = async {
             session
                 .connection
@@ -627,10 +637,10 @@ pub(crate) async fn execute(
     let resolved = tokio::select! {
         biased;
         _ = control.cancelled() => Err(TableSeedError::Cancelled.into()),
-        r = route(inner, stored, deadline) => r,
+        r = route(inner, stored, deadline, target_of(&plan).ok().and_then(|c|c.selected_peer)) => r,
     };
     match resolved {
-        Ok((_route, prepared)) => {
+        Ok((_route, prepared, client)) => {
             // A multi-host review is for the peer that supplied the catalog.
             // A recovered primary or a different replica needs a fresh review.
             if !target_of(&plan)
@@ -638,7 +648,7 @@ pub(crate) async fn execute(
             {
                 return Execution::failed(false, TableSeedError::TargetChanged.into());
             }
-            execute_with(&prepared.options, plan, control, deadline).await
+            execute_with(&prepared.options, client, plan, control, deadline).await
         }
         Err(failure) => Execution::failed(false, failure),
     }
@@ -646,6 +656,7 @@ pub(crate) async fn execute(
 
 async fn execute_with(
     options: &MySqlConnectOptions,
+    client: MySqlConnection,
     plan: Arc<Plan>,
     control: &Control,
     deadline: Instant,
@@ -654,7 +665,7 @@ async fn execute_with(
     let mut began = false;
     let operation = async {
         let catalog = target_of(&plan)?;
-        session = Some(connect(options, deadline).await?);
+        session = Some(configure(client).await?);
         let connection = &mut session.as_mut().unwrap().connection;
         connection
             .execute("START TRANSACTION")
@@ -902,7 +913,7 @@ mod tests {
         let deadline = Instant::now() + engine::INSPECTION_DEADLINE;
 
         let refused = inspect_with(
-            &options,
+            options.connect().await.unwrap(),
             None,
             intent("native_seed_log", 5),
             target.clone(),
@@ -919,7 +930,7 @@ mod tests {
         );
 
         let plan = inspect_with(
-            &options,
+            options.connect().await.unwrap(),
             None,
             intent("native_seed_orders", 500),
             target.clone(),
@@ -929,7 +940,14 @@ mod tests {
         .await
         .unwrap_or_else(|f| panic!("{:?}", f.error));
         assert_eq!(plan.issue, None);
-        let execution = execute_with(&options, Arc::new(plan), &control, engine::deadline()).await;
+        let execution = execute_with(
+            &options,
+            options.connect().await.unwrap(),
+            Arc::new(plan),
+            &control,
+            engine::deadline(),
+        )
+        .await;
         assert_eq!(execution.outcome, TableSeedOutcome::Completed { rows: 500 });
         let row = admin
             .fetch_one(
@@ -945,7 +963,7 @@ mod tests {
 
         // A change between review and run is refused and writes nothing.
         let plan = inspect_with(
-            &options,
+            options.connect().await.unwrap(),
             None,
             intent("native_seed_orders", 10),
             target,
@@ -958,7 +976,14 @@ mod tests {
             .execute("ALTER TABLE native_seed_orders ADD COLUMN note TEXT")
             .await
             .unwrap();
-        let execution = execute_with(&options, Arc::new(plan), &control, engine::deadline()).await;
+        let execution = execute_with(
+            &options,
+            options.connect().await.unwrap(),
+            Arc::new(plan),
+            &control,
+            engine::deadline(),
+        )
+        .await;
         assert_eq!(execution.outcome, TableSeedOutcome::RolledBack);
         assert_eq!(
             execution.failure.unwrap().error,
