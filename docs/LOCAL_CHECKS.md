@@ -39,9 +39,13 @@ The grid probes execute reviewed inserts, updates and deletes. Large-file tests 
 
 Table probes compare a source and destination, then check the proposed column addition against the disposable catalog. PostgreSQL tests preview numeric widening. SQL Server applies a decimal widening and reads back its type. SQLite and SQLCipher export 10,001 rows, compare a changed gzip export against the original CSV and convert it into a script for a new in-memory database. The grid probe also reviews and applies five selected records from that gzip file. The Redis Stack fixture checks reviewed JSON changes, expiry preservation, a stale document conflict, the latest time-series sample, Bloom filter inserts and count-min sketch totals. Azure VM metadata uses a simulated endpoint in tests. No Azure or Kerberos account is required.
 
+ClickHouse TCP reads nested collections, JSON and microsecond timestamps from shared Dynamic storage. Redis Stack checks weighted Top-K increments and time-series backfill under retention and IGNORE rules, including a stale write. SQLCipher tests copy a version 3 database into a file with a different page size, hash, salt and plaintext header.
+
 Schema probes check index and constraint previews against disposable catalogs. PostgreSQL also checks a selected foreign key across two temporary schemas. The JDBC test uses a local Java keystore to answer the actual vault-provider callbacks. It never contacts Key Vault or HGS.
 
 ### Transport and authentication fixtures
+
+MySQL verified TLS fixtures enable the optional clear-password plugin on a normal MySQL account. The server uses its normal authentication method. This checks TLS policy and connection setup. An authentication switch from an IAM or external identity provider still needs deployment testing.
 
 The `postgres-mtls`, `mysql-mtls`, `clickhouse-mtls`, `cassandra-mtls` and `redis-tls` cases require client certificates. Each probe first connects without the identity and expects rejection. It then tests the configured certificate and key. PostgreSQL also checks a plaintext-first connection with a client certificate on the TLS fallback. The PostgreSQL TLS fixtures test direct negotiation with SCRAM channel binding. A local TLS peer that omits PostgreSQL ALPN must receive no login data. ClickHouse checks HTTP and TCP separately.
 

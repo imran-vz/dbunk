@@ -13,7 +13,7 @@ Connection options include PostgreSQL password files, direct TLS and macOS Kerbe
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
 - PostgreSQL SQLx pooling still has driver limits. GSS transport encryption and a PL/pgSQL debugger are unavailable. MySQL requires UTF-8 and supported driver authentication.
 - Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. Large imports commit by batch. SQL Server and Cassandra commit by row.
-- SQLCipher copy sources require default settings. ClickHouse has limits for dynamically typed overflow values. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
+- Custom SQLCipher settings apply to the main file and copy source. SQLite attachments still use default cipher settings. ClickHouse leaves opaque types and aggregate states to explicit casts or HTTP. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
 
 ## Historical PostgreSQL baseline
 
