@@ -455,7 +455,7 @@ impl RedisSession {
             return Err(error);
         }
         let result = tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
+            self.timeouts.command,
             command.query_async::<Value>(&mut lane.connection),
         )
         .await;

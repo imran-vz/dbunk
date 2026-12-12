@@ -708,6 +708,7 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
     }))
     .unwrap();
     let active = Connections {
+        timeouts: Timeouts::for_connection(&seed),
         connection_id: "test".into(),
         policy: OPEN,
         default_db: 0,
@@ -723,6 +724,7 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         lost: Mutex::new(None),
     };
     let session = RedisSession {
+        timeouts: active.timeouts,
         connection_id: "test".into(),
         policy: OPEN,
         default_db: 0,

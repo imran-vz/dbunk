@@ -84,6 +84,7 @@ async fn fixture(script: Vec<Exchange>) -> (RedisSession, tokio::task::JoinHandl
     );
     (
         RedisSession {
+            timeouts: active.timeouts,
             connection_id: "test".into(),
             policy,
             default_db: 0,

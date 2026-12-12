@@ -216,7 +216,35 @@ pub struct RedisPolicy {
     pub confirm_writes: bool,
 }
 
+/// Defaults preserve the shorter Sentinel ROLE guard. A configured command
+/// deadline applies there too, including when a replacement takes over.
+#[derive(Clone, Copy)]
+struct Timeouts {
+    open: Duration,
+    command: Duration,
+    role: Duration,
+}
+
+impl Timeouts {
+    fn for_connection(connection: &RedisStoredConnection) -> Self {
+        let command = redis_connection::command_timeout(connection);
+        Self {
+            open: redis_connection::open_timeout(connection).unwrap_or(REDIS_OPEN_TIMEOUT),
+            command: command.unwrap_or(REDIS_COMMAND_TIMEOUT),
+            role: command.unwrap_or(Duration::from_secs(3)),
+        }
+    }
+
+    fn message(self) -> String {
+        format!(
+            "Redis did not answer within {} ms. The session was closed",
+            self.command.as_millis()
+        )
+    }
+}
+
 pub struct RedisSession {
+    timeouts: Timeouts,
     connection_id: String,
     policy: RedisPolicy,
     default_db: u8,
@@ -229,6 +257,7 @@ pub struct RedisSession {
 }
 
 struct Connections {
+    timeouts: Timeouts,
     connection_id: String,
     policy: RedisPolicy,
     default_db: u8,
@@ -244,11 +273,11 @@ struct Connections {
 impl Backend {
     /// Opens one owned Redis session for a saved connection. Credentials and
     /// the SSH route are resolved under the development gate; the sockets
-    /// open after it is released, all within [`REDIS_OPEN_TIMEOUT`]. Sentinel
+    /// open after it is released, within the configured deadline. Sentinel
     /// discovery may try multiple endpoints before any user command runs.
     pub async fn open_redis_session(&self, id: String) -> Result<RedisSession, String> {
         let authority = self.development()?;
-        let deadline = tokio::time::Instant::now() + REDIS_OPEN_TIMEOUT;
+        let started = tokio::time::Instant::now();
         let (route, connection) = self
             .development_call(move |state| async move {
                 Ok(async {
@@ -265,9 +294,10 @@ impl Backend {
                         .map(|(connection, _)| connection)
                         .collect::<Vec<_>>();
                     let mut connection = supported(&all, &id, &authority)?.clone();
-                    if !matches!(connection, StoredConnection::Redis(_)) {
+                    let StoredConnection::Redis(redis) = &connection else {
                         return Err("Not a Redis connection".into());
-                    }
+                    };
+                    let deadline = started + Timeouts::for_connection(redis).open;
                     if !credentials::onboarding_completed(&state.pool).await? {
                         return Err("Configure credential storage before connecting".into());
                     }
@@ -295,12 +325,13 @@ impl Backend {
         let StoredConnection::Redis(redis) = connection else {
             return Err("Not a Redis connection".into());
         };
-        tokio::time::timeout_at(deadline, RedisSession::connect(redis, Some(route)))
+        let open = Timeouts::for_connection(&redis).open;
+        tokio::time::timeout_at(started + open, RedisSession::connect(redis, Some(route)))
             .await
             .map_err(|_| {
                 format!(
-                    "Timed out after {} s connecting to Redis",
-                    REDIS_OPEN_TIMEOUT.as_secs()
+                    "Timed out after {} ms connecting to Redis",
+                    open.as_millis()
                 )
             })?
     }
@@ -328,6 +359,7 @@ impl RedisSession {
         let mut active = Connections::new(&connection, policy, routes, sockets);
         active.sentinel = sentinel;
         Ok(Self {
+            timeouts: active.timeouts,
             connection_id: connection.id.clone(),
             policy,
             default_db: connection.db_number,
@@ -353,7 +385,7 @@ impl RedisSession {
         let active = if self.sentinel {
             self.checked_sentinel(true).await?
         } else {
-            tokio::time::timeout(REDIS_COMMAND_TIMEOUT, self.active.write())
+            tokio::time::timeout(self.timeouts.command, self.active.write())
                 .await
                 .map_err(|_| failed("Redis is busy. No changes were sent"))?
         };
@@ -397,6 +429,7 @@ impl Connections {
             )));
         }
         Self {
+            timeouts: Timeouts::for_connection(connection),
             connection_id: connection.id.clone(),
             policy,
             default_db: connection.db_number,
@@ -429,11 +462,11 @@ impl Connections {
         connection: &mut (impl redis::aio::ConnectionLike + Send),
         command: &redis::Cmd,
     ) -> Result<T, RedisSessionError> {
-        match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, command.query_async(connection)).await {
+        match tokio::time::timeout(self.timeouts.command, command.query_async(connection)).await {
             Err(_) if self.sentinel.is_some() => Err(self.lose(
                 "The Redis primary did not answer. The command outcome is unknown. Reconnect through Sentinel before continuing".into(),
             )),
-            Err(_) => Err(self.lose(timeout_message())),
+            Err(_) => Err(self.lose(self.timeouts.message())),
             Ok(Err(error)) if self.topology_changed(&error) => {
                 Err(self.lose(cluster::CHANGED.into()))
             }
@@ -462,8 +495,8 @@ impl Connections {
         connection: &mut MultiplexedConnection,
         pipe: &redis::Pipeline,
     ) -> Result<T, RedisSessionError> {
-        match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, pipe.query_async(connection)).await {
-            Err(_) => Err(self.lose(timeout_message())),
+        match tokio::time::timeout(self.timeouts.command, pipe.query_async(connection)).await {
+            Err(_) => Err(self.lose(self.timeouts.message())),
             Ok(Err(error)) if self.topology_changed(&error) => {
                 Err(self.lose(cluster::CHANGED.into()))
             }
@@ -528,12 +561,12 @@ impl Connections {
         let measured = match self.switch_db(&mut lane, db).await {
             Ok(()) if attempt.slot.is_some() => {
                 match tokio::time::timeout(
-                    REDIS_COMMAND_TIMEOUT,
+                    self.timeouts.command,
                     pipe.query_async::<Vec<i64>>(&mut lane.connection),
                 )
                 .await
                 {
-                    Err(_) => return Err(self.lose(timeout_message())),
+                    Err(_) => return Err(self.lose(self.timeouts.message())),
                     Ok(Err(error)) if attempt.capture(&error) => return Err(attempt.interrupted()),
                     Ok(Err(error)) if self.topology_changed(&error) || is_transport(&error) => {
                         return Err(self.lose(redis_connection::redis_err(error)))
@@ -675,12 +708,12 @@ impl Connections {
                 pipe.cmd("TYPE").arg(name);
             }
             match tokio::time::timeout(
-                REDIS_COMMAND_TIMEOUT,
+                self.timeouts.command,
                 pipe.query_async(&mut lane.connection),
             )
             .await
             {
-                Err(_) => return Err(self.lose(timeout_message())),
+                Err(_) => return Err(self.lose(self.timeouts.message())),
                 Ok(Err(error)) if self.topology_changed(&error) => {
                     return Err(self.invalidate_scan())
                 }
@@ -744,7 +777,7 @@ impl Connections {
         let mut lane = self.browse[node].lock().await;
         self.switch_db(&mut lane, db).await?;
         let result = tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
+            self.timeouts.command,
             inspect_on(
                 &mut attempt.wire(&mut lane.connection),
                 &self.connection_id,
@@ -758,7 +791,7 @@ impl Connections {
             return Err(attempt.interrupted());
         }
         match result {
-            Err(_) => Err(self.lose(timeout_message())),
+            Err(_) => Err(self.lose(self.timeouts.message())),
             Ok(Ok(inspection)) => Ok(inspection),
             Ok(Err(message)) => {
                 // The inspector reports text only; a PING tells a server
@@ -769,13 +802,6 @@ impl Connections {
             }
         }
     }
-}
-
-fn timeout_message() -> String {
-    format!(
-        "Redis did not answer within {} s; the session was closed",
-        REDIS_COMMAND_TIMEOUT.as_secs()
-    )
 }
 
 fn is_transport(error: &redis::RedisError) -> bool {

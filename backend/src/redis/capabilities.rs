@@ -18,6 +18,22 @@ use std::time::Instant;
 use crate::redis::connection;
 use crate::{RedisCapabilities, RedisModuleInfo, RedisStoredConnection};
 
+async fn open_probe(
+    connection: &RedisStoredConnection,
+) -> Result<[super::topology::Socket; 1], String> {
+    if connection.options.redis_cluster {
+        // Test every primary before reporting a healthy cluster. The server
+        // metadata below describes one primary, never a cluster key total.
+        let (_, nodes) = super::topology::cluster::open::<1>(connection).await?;
+        nodes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Redis Cluster has no primaries".to_owned())
+    } else {
+        super::topology::open::<1>(connection).await
+    }
+}
+
 /// Connect once via a fresh multiplexed connection and run the
 /// capabilities probe. Latency is measured around the initial PING
 /// (the rest of the pipeline runs against the same already-open
@@ -25,17 +41,16 @@ use crate::{RedisCapabilities, RedisModuleInfo, RedisStoredConnection};
 pub async fn probe(connection: &RedisStoredConnection) -> Result<(u64, RedisCapabilities), String> {
     log::info!("probe: starting for connection_id={}", connection.id);
     let start = Instant::now();
-    let [(mut conn, _driver)] = if connection.options.redis_cluster {
-        // Test every primary before reporting a healthy cluster. The server
-        // metadata below describes one primary, never a cluster key total.
-        let (_, nodes) = super::topology::cluster::open::<1>(connection).await?;
-        nodes
-            .into_iter()
-            .next()
-            .ok_or("Redis Cluster has no primaries")?
-    } else {
-        super::topology::open::<1>(connection).await?
+    let sockets = open_probe(connection);
+    let [(mut conn, _driver)] = match connection::open_timeout(connection) {
+        None => sockets.await?,
+        Some(limit) => tokio::time::timeout(limit, sockets)
+            .await
+            .map_err(|_| "Timed out opening the Redis probe")??,
     };
+    if let Some(limit) = connection::command_timeout(connection) {
+        conn.set_response_timeout(limit);
+    }
 
     // PING first — the latency we report is the round-trip to PING,
     // not the whole capabilities pipeline.

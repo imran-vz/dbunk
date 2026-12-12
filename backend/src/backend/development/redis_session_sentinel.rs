@@ -13,13 +13,13 @@ impl RedisSession {
         &self,
         browse: bool,
     ) -> Result<tokio::sync::RwLockWriteGuard<'_, Connections>, RedisSessionError> {
-        let mut active = tokio::time::timeout(REDIS_COMMAND_TIMEOUT, self.active.write())
+        let mut active = tokio::time::timeout(self.timeouts.command, self.active.write())
             .await
             .map_err(|_| {
                 RedisSessionError::Failed("Redis is busy. This request was not sent".into())
             })?;
         active.check()?;
-        match tokio::time::timeout(REDIS_OPEN_TIMEOUT, active.refresh_sentinel()).await {
+        match tokio::time::timeout(self.timeouts.open, active.refresh_sentinel()).await {
             Err(_) => {
                 return Err(active.lose(
                     "Redis Sentinel verification timed out. Reconnect before continuing".into(),
@@ -61,7 +61,7 @@ impl Connections {
     pub(super) async fn verify_primary(&self, lane: &mut Lane) -> Result<(), RedisSessionError> {
         let role = redis::cmd("ROLE");
         let reply = tokio::time::timeout(
-            Duration::from_secs(3),
+            self.timeouts.role,
             role.query_async::<redis::Value>(&mut lane.connection),
         )
         .await;

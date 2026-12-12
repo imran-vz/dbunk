@@ -196,9 +196,13 @@ fn direct(stored: &RedisStoredConnection, endpoint: &Endpoint) -> RedisStoredCon
 
 async fn discover(stored: &RedisStoredConnection) -> Result<Routes, String> {
     let mut error = "Redis Cluster seed discovery timed out".to_string();
-    for seed in seeds(stored)? {
+    let candidates = seeds(stored)?;
+    let limit = super::connection::open_timeout(stored)
+        .map(|limit| limit / (candidates.len() as u32))
+        .unwrap_or(Duration::from_secs(2));
+    for seed in candidates {
         let record = direct(stored, &seed);
-        let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let result = tokio::time::timeout(limit, async {
             let [(mut conn, _driver)] = connect::<1>(&record, false).await?;
             let slots = redis::cmd("CLUSTER")
                 .arg("SLOTS")
@@ -233,6 +237,7 @@ async fn verified_sockets<const N: usize>(
         if !identity.eq_ignore_ascii_case(&id) || !super::is_primary(&role) {
             return Err(CHANGED.into());
         }
+        super::name_socket(&stored, conn).await?;
     }
     Ok(sockets)
 }

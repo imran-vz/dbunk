@@ -64,6 +64,13 @@ impl Node {
             }
             self.log.lock().unwrap().push(args.join(" "));
             let response = match args[0].as_str() {
+                "CLIENT" if args[1] == "SETNAME" && args[2] == "denied" => {
+                    "-NOPERM SETNAME blocked\r\n".into()
+                }
+                "PING" if args.get(1).is_some_and(|word| word == "slow") => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    "+PONG\r\n".into()
+                }
                 "SENTINEL" => {
                     let port = self.target.load(Ordering::SeqCst).to_string();
                     format!("*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n", port.len())
@@ -138,7 +145,12 @@ async fn verified_replacement_preserves_select_but_never_dispatches_the_pending_
     let old = Node::start().await;
     let new = Node::start().await;
     sentinel.point_to(&old);
-    let session = sentinel.session().await;
+    let profile = serde_json::from_value(serde_json::json!({
+        "id":"test","name":"test","role":"","host":"127.0.0.1","port":sentinel.port,
+        "user":"","password":"","options":{"redisSentinel":"orders","redisClientName":"dbunk-test","redisConnectTimeoutMs":9000}
+    })).unwrap();
+    let session = RedisSession::connect(profile, None).await.unwrap();
+    assert_eq!(old.count("CLIENT SETNAME dbunk-test"), 2);
     let cursor = session
         .active
         .read()
@@ -155,6 +167,8 @@ async fn verified_replacement_preserves_select_but_never_dispatches_the_pending_
     assert_eq!(old.count("SET"), 0);
     assert_eq!(new.count("SET"), 0);
     assert_eq!(new.count("SELECT 3"), 2);
+    assert_eq!(new.count("CLIENT SETNAME dbunk-test"), 2);
+    assert_eq!(sentinel.count("CLIENT SETNAME"), 0);
     assert_eq!(session.default_db(), 0);
     assert!(session.active.read().await.parse_cursor(&cursor).is_err());
     assert!(matches!(
@@ -215,4 +229,32 @@ async fn ambiguous_and_readonly_replies_latch_loss_even_if_a_new_primary_is_avai
         assert_eq!(old.count(write), 1);
         assert_eq!(new.count(write), 0);
     }
+}
+
+#[tokio::test]
+async fn denied_client_name_refuses_session_and_a_command_deadline_latches_loss() {
+    let node = Node::start().await;
+    let mut profile: RedisStoredConnection = serde_json::from_value(serde_json::json!({
+        "id":"test","name":"test","role":"","host":"127.0.0.1","port":node.port,
+        "user":"","password":"","options":{"redisClientName":"denied","redisCommandTimeoutMs":100}
+    }))
+    .unwrap();
+    assert!(
+        matches!(RedisSession::connect(profile.clone(),None).await,Err(reason) if reason.contains("CLIENT SETNAME"))
+    );
+    profile.options.redis_client_name = Some("accepted".into());
+    let session = RedisSession::connect(profile, None).await.unwrap();
+    assert_eq!(node.count("CLIENT SETNAME accepted"), 2);
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.run(command("PING slow"), true),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(response,Err(RedisSessionError::Lost(reason)) if reason.contains("100 ms")));
+    assert!(matches!(
+        session.run(command("PING"), true).await,
+        Err(RedisSessionError::Lost(_))
+    ));
+    assert_eq!(node.count("PING"), 1);
 }

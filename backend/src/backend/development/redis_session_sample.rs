@@ -204,7 +204,7 @@ impl RedisSession {
         // No redirection, replay or assumption of rollback. Only the fixed
         // script's pre-write guard results represent definite refusals.
         let reply = tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
+            self.timeouts.command,
             command.query_async::<Value>(&mut lane.connection),
         )
         .await;

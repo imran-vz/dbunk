@@ -37,6 +37,20 @@ use crate::RedisStoredConnection;
 
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) fn open_timeout(connection: &RedisStoredConnection) -> Option<Duration> {
+    connection
+        .options
+        .redis_connect_timeout_ms
+        .map(|ms| Duration::from_millis(ms.into()))
+}
+
+pub(crate) fn command_timeout(connection: &RedisStoredConnection) -> Option<Duration> {
+    connection
+        .options
+        .redis_command_timeout_ms
+        .map(|ms| Duration::from_millis(ms.into()))
+}
+
 /// Multiplexed connection (auto-reconnect) cached by connection ID.
 ///
 /// Standard library `Mutex` works here because the critical section
@@ -146,7 +160,14 @@ async fn open_manager(connection: &RedisStoredConnection) -> Result<ConnectionMa
     log_connect_attempt("open_manager", connection);
     let client = client::open(connection).await?;
     preflight_tcp(connection).await?;
-    match ConnectionManager::new(client).await {
+    let mut config = redis::aio::ConnectionManagerConfig::default();
+    if let Some(limit) = open_timeout(connection) {
+        config = config.set_connection_timeout(limit);
+    }
+    if let Some(limit) = command_timeout(connection) {
+        config = config.set_response_timeout(limit);
+    }
+    match ConnectionManager::new_with_config(client, config).await {
         Ok(manager) => {
             log::info!("open_manager: success for connection_id={}", connection.id);
             Ok(manager)
@@ -200,12 +221,8 @@ async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String>
     log::debug!("preflight_tcp: connecting to {}", target);
     let started = std::time::Instant::now();
 
-    match tokio::time::timeout(
-        TCP_PROBE_TIMEOUT,
-        tokio::net::TcpStream::connect((host, port)),
-    )
-    .await
-    {
+    let limit = open_timeout(connection).unwrap_or(TCP_PROBE_TIMEOUT);
+    match tokio::time::timeout(limit, tokio::net::TcpStream::connect((host, port))).await {
         Ok(Ok(_stream)) => {
             log::debug!(
                 "preflight_tcp: TCP reachable in {}ms",
@@ -220,8 +237,8 @@ async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String>
         }
         Err(_) => {
             let msg = format!(
-                "Timed out after {}s connecting to {}:{}. The host may be unreachable, blocked by a firewall, or the port is wrong.",
-                TCP_PROBE_TIMEOUT.as_secs(),
+                "Timed out after {} ms connecting to {}:{}. The host may be unreachable, blocked by a firewall, or the port is wrong.",
+                limit.as_millis(),
                 host,
                 port
             );

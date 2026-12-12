@@ -154,11 +154,11 @@ impl Connections {
         }
         let count = keys.len() * if asking { 2 } else { 1 };
         let replies = tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
+            self.timeouts.command,
             connection.send_packed_commands(&pipeline, 0, count),
         )
         .await
-        .map_err(|_| self.lose(timeout_message()))?
+        .map_err(|_| self.lose(self.timeouts.message()))?
         .map_err(|err| self.lose(redis_connection::redis_err(err)))?;
         if replies.len() != count {
             return Err(self.lose(INVALID.into()));

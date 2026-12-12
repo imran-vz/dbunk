@@ -52,9 +52,9 @@ impl Connections {
     }
 
     async fn bounded_size(&self, routes: &cluster::Routes) -> Result<u64, RedisSessionError> {
-        tokio::time::timeout(REDIS_COMMAND_TIMEOUT, self.cluster_size(routes))
+        tokio::time::timeout(self.timeouts.command, self.cluster_size(routes))
             .await
-            .map_err(|_| self.lose(timeout_message()))?
+            .map_err(|_| self.lose(self.timeouts.message()))?
     }
 
     pub(super) async fn cluster_overview(
@@ -330,7 +330,7 @@ impl Console {
                 }
                 let mut guard = InFlight(Some(session));
                 let result = tokio::time::timeout(
-                    REDIS_COMMAND_TIMEOUT,
+                    session.timeouts.command,
                     plan.execute(session, routes, attempt),
                 )
                 .await;
@@ -339,7 +339,7 @@ impl Console {
                     Ok(Ok(value)) => Ok(self.reply(value, started)),
                     Ok(Err(RedisSessionError::Failed(reason))) => Ok(self.reject(reason)),
                     Ok(Err(lost)) => Err(lost),
-                    Err(_) => Err(session.lose(timeout_message())),
+                    Err(_) => Err(session.lose(session.timeouts.message())),
                 };
             }
             // Scripts and modules can manufacture MOVED-like errors after
@@ -675,7 +675,7 @@ impl Connections {
         // the original user-provided seeds, verifying role and identity of
         // every new socket before atomically replacing the old set.
         let (verified, sockets) =
-            tokio::time::timeout(REDIS_OPEN_TIMEOUT, cluster::open::<2>(seed))
+            tokio::time::timeout(self.timeouts.open, cluster::open::<2>(seed))
                 .await
                 .map_err(|_| self.lose(cluster::CHANGED.into()))?
                 .map_err(|_| self.lose(cluster::CHANGED.into()))?;

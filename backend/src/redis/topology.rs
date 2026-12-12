@@ -177,6 +177,7 @@ fn discovery_record(stored: &RedisStoredConnection, node: &Endpoint) -> RedisSto
     probe.db_number = 0;
     probe.options.redis_sentinel = None;
     probe.options.redis_resp3 = false;
+    probe.options.redis_client_name = None;
     probe.options.server_name = None;
     probe
 }
@@ -262,6 +263,26 @@ pub(crate) fn verified_primary(reply: &Value) -> bool {
 
 pub(crate) type Socket = (MultiplexedConnection, Option<Driver>);
 
+/// Name only authenticated data lanes. Do this after any necessary role
+/// and node checks, every time a session installs replacement sockets.
+async fn name_socket(
+    stored: &RedisStoredConnection,
+    conn: &mut MultiplexedConnection,
+) -> Result<(), String> {
+    let Some(name) = &stored.options.redis_client_name else {
+        return Ok(());
+    };
+    let reply = redis::cmd("CLIENT")
+        .arg("SETNAME")
+        .arg(name)
+        .query_async::<Value>(conn)
+        .await;
+    match reply {
+        Ok(Value::Okay) => Ok(()),
+        _ => Err("Redis did not accept the client name. Check CLIENT SETNAME permission".into()),
+    }
+}
+
 async fn connect<const N: usize>(
     stored: &RedisStoredConnection,
     check_role: bool,
@@ -280,6 +301,7 @@ async fn connect<const N: usize>(
             if !verified_primary(&role) {
                 return Err("Redis Sentinel returned a node that is not the primary".to_string());
             }
+            name_socket(stored, &mut socket.0).await?;
         }
         sockets.push(socket);
     }
@@ -324,10 +346,15 @@ impl Sentinel {
             .ok_or("Missing Sentinel service")?;
         // Poll the configured Sentinels in parallel under one deadline. Avoid
         // selecting a stale master based on response order during failover.
+        // Reserve time for DNS and both primary sockets if one Sentinel
+        // stalls while a peer is returning a valid answer.
+        let discovery_timeout = connection::open_timeout(seed)
+            .map(|limit| limit / 3)
+            .unwrap_or(SENTINEL_TIMEOUT);
         let replies =
             futures_util::future::join_all(self.nodes.iter().zip(&mut self.monitors).map(
                 |(node, cached)| {
-                    tokio::time::timeout(SENTINEL_TIMEOUT, discover(seed, node, service, cached))
+                    tokio::time::timeout(discovery_timeout, discover(seed, node, service, cached))
                 },
             ))
             .await;
@@ -346,9 +373,12 @@ impl Sentinel {
             }
         }
         let target = target.ok_or(last_error)?;
-        tokio::time::timeout(PRIMARY_TIMEOUT, primary_record(seed, &target, &self.nodes))
-            .await
-            .map_err(|_| "Redis primary address resolution timed out")?
+        tokio::time::timeout(
+            connection::open_timeout(seed).unwrap_or(PRIMARY_TIMEOUT),
+            primary_record(seed, &target, &self.nodes),
+        )
+        .await
+        .map_err(|_| "Redis primary address resolution timed out")?
     }
 
     pub(crate) async fn replacement(&mut self) -> Result<Option<RedisStoredConnection>, String> {
@@ -362,9 +392,12 @@ impl Sentinel {
         &mut self,
         primary: &RedisStoredConnection,
     ) -> Result<[Socket; N], String> {
-        let sockets = tokio::time::timeout(PRIMARY_TIMEOUT, connect(primary, true))
-            .await
-            .map_err(|_| "Redis primary connection timed out")??;
+        let sockets = tokio::time::timeout(
+            connection::open_timeout(primary).unwrap_or(PRIMARY_TIMEOUT),
+            connect(primary, true),
+        )
+        .await
+        .map_err(|_| "Redis primary connection timed out")??;
         self.current = Some(Primary::from(primary));
         Ok(sockets)
     }
@@ -375,7 +408,11 @@ pub(crate) async fn open_session<const N: usize>(
 ) -> Result<([Socket; N], Option<Sentinel>), String> {
     let nodes = sentinels(stored)?;
     if nodes.is_empty() {
-        return Ok((connect(stored, false).await?, None));
+        let mut sockets = connect(stored, false).await?;
+        for (conn, _) in &mut sockets {
+            name_socket(stored, conn).await?;
+        }
+        return Ok((sockets, None));
     }
     let mut sentinel = Sentinel {
         seed: stored.clone(),

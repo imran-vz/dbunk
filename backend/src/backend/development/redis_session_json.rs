@@ -178,7 +178,7 @@ impl RedisSession {
         });
         let mut lane = active.browse[node].lock().await;
         let mut guard = cluster_session::InFlight(Some(&active));
-        let result = tokio::time::timeout(REDIS_COMMAND_TIMEOUT, async {
+        let result = tokio::time::timeout(self.timeouts.command, async {
             active.switch_db(&mut lane, document.db).await?;
             active.replace_json(&mut lane.connection, &review).await
         })
