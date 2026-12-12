@@ -1,6 +1,7 @@
 use super::*;
 use tiberius::{numeric::Numeric, time};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 #[test]
 fn values_keep_null_sign_scale_and_offset() {

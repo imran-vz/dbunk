@@ -1,6 +1,7 @@
 //! SQL Server over TDS. A connection is reusable only after a complete response.
 //! Cancellation or a partial stream must never leave unread tokens on a
 //! socket that might later run another statement.
+mod auth;
 pub(super) mod batches;
 mod browser;
 mod values;
@@ -11,7 +12,7 @@ use futures_util::{FutureExt, TryStreamExt};
 use rustls_pki_types::{pem::PemObject, CertificateDer};
 use tiberius::{error::Error, AuthMethod, ColumnData, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
-use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+use tokio_util::compat::Compat;
 
 use super::{Endpoint, Limits, Rows};
 
@@ -58,6 +59,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
     let target = browser::target(&endpoint.host, endpoint.port)?;
+    auth::validate(endpoint, target.0, target.1)?;
     let server = endpoint.server_name.as_deref().unwrap_or(target.0);
     if server.trim().is_empty() || server == "." {
         return Err("A SQL Server hostname is required".into());
@@ -66,6 +68,9 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     // separate extension, so the SQL password field limit does not apply.
     if server.encode_utf16().count() > 128 || endpoint.database.encode_utf16().count() > 128 {
         return Err("SQL Server host and database names must each fit in 128 UTF-16 units".into());
+    }
+    if endpoint.sql_kerberos {
+        return Ok(target);
     }
     if endpoint.aad_token {
         if !endpoint.tls || !endpoint.verify {
@@ -100,7 +105,12 @@ fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
         // EncryptionLevel::Off still negotiates TLS for the login packet.
         config.encryption(EncryptionLevel::NotSupported);
     }
-    if endpoint.aad_token {
+    if endpoint.sql_kerberos {
+        #[cfg(target_os = "macos")]
+        config.authentication(AuthMethod::Integrated);
+        #[cfg(not(target_os = "macos"))]
+        return Err("SQL Server Kerberos requires macOS".into());
+    } else if endpoint.aad_token {
         if endpoint.password.trim().is_empty() {
             return Err("Microsoft Entra access token is required".into());
         }
@@ -141,13 +151,7 @@ impl Client {
         .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
         tcp.set_nodelay(true).map_err(|error| error.to_string())?;
 
-        // The driver's native trust-store loader can panic on an empty store.
-        // Fail closed, without retrying or including credentials in errors.
-        let client = AssertUnwindSafe(tiberius::Client::connect(config, tcp.compat_write()))
-            .catch_unwind()
-            .await
-            .map_err(|_| "SQL Server driver failed during connection setup")?
-            .map_err(connection_error)?;
+        let client = auth::connect(endpoint, host, config, tcp).await?;
         Ok(Self(Some(Box::new(client))))
     }
 
@@ -185,6 +189,11 @@ impl Client {
 
 fn connection_error(error: Error) -> String {
     match error {
+        #[cfg(target_os = "macos")]
+        Error::Gssapi(_) => {
+            "Kerberos authentication failed. Check your ticket and the server's service principal"
+                .into()
+        }
         Error::Server(e) if e.code() == 18456 => {
             "SQL Server authentication failed (error 18456)".into()
         }
