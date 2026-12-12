@@ -9,6 +9,7 @@ use gpui::{
 };
 
 pub enum ParametersEvent {
+    ApplyDebug,
     Changed,
     Close,
 }
@@ -23,6 +24,7 @@ struct Field {
 }
 
 pub struct QueryParameters {
+    debug_label: Option<&'static str>,
     enabled: bool,
     editable: bool,
     fields: Vec<Field>,
@@ -54,6 +56,7 @@ impl QueryParameters {
         });
         Self {
             enabled: false,
+            debug_label: None,
             editable: true,
             fields: Vec::new(),
             limit,
@@ -62,6 +65,13 @@ impl QueryParameters {
             close_focus: cx.focus_handle(),
             _limit_subscription: subscription,
         }
+    }
+
+    pub fn debug(label: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut fields = Self::new(window, cx);
+        fields.enabled = true;
+        fields.debug_label = Some(label);
+        fields
     }
 
     pub fn set_editable(&mut self, editable: bool, cx: &mut Context<Self>) {
@@ -80,7 +90,13 @@ impl QueryParameters {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.toggle_focus, cx);
+        if self.debug_label.is_some()
+            && let Some(first) = self.fields.first()
+        {
+            window.focus(&first.editor.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.toggle_focus, cx);
+        }
     }
 
     /// A changed name list prepares fields but refuses this click, so a newly
@@ -158,6 +174,10 @@ impl QueryParameters {
             return;
         }
         match action {
+            ActionKind::Enable if self.debug_label.is_some() => {
+                cx.emit(ParametersEvent::ApplyDebug);
+                return;
+            }
             ActionKind::Enable => self.enabled = !self.enabled,
             ActionKind::Null(index) => {
                 let field = &mut self.fields[index];
@@ -182,12 +202,12 @@ impl QueryParameters {
     ) -> impl IntoElement + use<> {
         let weak = cx.weak_entity();
         let enabled = self.editable || matches!(action, ActionKind::Close);
-        let toggle = !matches!(action, ActionKind::Close);
+        let toggle = !matches!(action, ActionKind::Close) && self.debug_label.is_none();
         crate::ui::pressed(
             crate::ui::tool_button(
                 SharedString::from(label.clone()),
                 label,
-                (!toggle).then_some("icons/close.svg"),
+                matches!(action, ActionKind::Close).then_some("icons/close.svg"),
                 enabled,
                 false,
             ),
@@ -219,13 +239,18 @@ impl QueryParameters {
         }
         let mut focus = Vec::new();
         if self.editable {
-            focus.extend([self.toggle_focus.clone(), self.limit.focus_handle(cx)]);
+            focus.push(self.toggle_focus.clone());
+            if self.debug_label.is_none() {
+                focus.push(self.limit.focus_handle(cx));
+            }
             if self.enabled {
                 for field in &self.fields {
                     if !field.null {
                         focus.push(field.editor.focus_handle(cx));
                     }
-                    focus.push(field.null_focus.clone());
+                    if self.debug_label.is_none() {
+                        focus.push(field.null_focus.clone());
+                    }
                 }
             }
         }
@@ -302,19 +327,19 @@ impl Render for QueryParameters {
                     .gap(px(crate::style::S2))
                     .flex_wrap()
                     .child(self.button(
-                        "Named parameters".into(),
+                        self.debug_label.unwrap_or("Named parameters").into(),
                         ActionKind::Enable,
                         self.toggle_focus.clone(),
                         self.enabled,
                         cx,
                     ))
-                    .child(crate::ui::separator())
+                    .when(self.debug_label.is_none(), |row|row.child(crate::ui::separator())
                     .child(div().text_color(crate::style::dim()).child("Row limit"))
                     .child(
                         crate::ui::field()
                             .w(px(120.))
                             .child(self.accessible_limit.clone()),
-                    )
+                    ))
                     .child(crate::ui::grow())
                     .child(self.button(
                         "Close bindings".into(),
@@ -324,7 +349,7 @@ impl Render for QueryParameters {
                         cx,
                     )),
             )
-            .child(div().text_size(px(crate::style::FONT_SMALL)).text_color(crate::style::dim()).child(if self.enabled {
+            .child(div().text_size(px(crate::style::FONT_SMALL)).text_color(crate::style::dim()).child(if self.debug_label.is_some() {"PL/pgSQL debugger · Uses this query session"}else if self.enabled {
                 "Text bindings. Run discovers :names in the selected SQL. Values are not saved."
             } else {
                 "Named parameters off. Blank row limit keeps the normal result cap."
@@ -349,13 +374,13 @@ impl Render for QueryParameters {
                                 .font_family(crate::style::MONO)
                                 .child(field.accessible.clone()),
                         )
-                        .child(self.button(
+                        .when(self.debug_label.is_none(),|row|row.child(self.button(
                             format!("NULL :{}", field.name),
                             ActionKind::Null(index),
                             field.null_focus.clone(),
                             field.null,
                             cx,
-                        ))
+                        )))
                 }))
             })
     }

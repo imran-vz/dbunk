@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 mod query_parameters;
 use query_parameters::{ParametersEvent, QueryParameters};
 mod completion;
+pub(crate) mod debugger;
 mod formatting;
 mod query_changes;
 
@@ -273,6 +274,7 @@ pub struct Workbench {
     review: Option<QueryReview>,
     parameters: Entity<QueryParameters>,
     show_parameters: bool,
+    debug_input: Option<debugger::Input>,
     parameters_return_focus: bool,
     _parameters_events: Subscription,
     editor_revision: u64,
@@ -351,6 +353,7 @@ impl Workbench {
         let parameters = cx.new(|cx| QueryParameters::new(window, cx));
         let parameters_events = cx.subscribe(&parameters, |this, _, event, cx| {
             match event {
+                ParametersEvent::ApplyDebug => return,
                 ParametersEvent::Changed => this.invalidate_review(cx),
                 ParametersEvent::Close => {
                     this.show_parameters = false;
@@ -406,6 +409,7 @@ impl Workbench {
             review: None,
             parameters,
             show_parameters: false,
+            debug_input: None,
             parameters_return_focus: false,
             _parameters_events: parameters_events,
             editor_revision: 0,
@@ -665,6 +669,7 @@ impl Workbench {
         self.disconnect_query_changes(cx);
         self.invalidate_review(cx);
         self.review = None;
+        self.debug_input = None;
         self.transaction = None;
         self.transaction_pending = false;
         self.transaction_error = None;
@@ -793,6 +798,7 @@ impl Workbench {
         self.disconnect_query_changes(cx);
         self.invalidate_review(cx);
         self.review = None;
+        self.debug_input = None;
         self.transaction = None;
         self.transaction_pending = false;
         self.transaction_error = None;
@@ -1736,18 +1742,35 @@ impl Workbench {
             (None, None)
         };
         let source = ExecutedSql::new(text, range);
+        self.debug_input = None;
+        self.submit_statement(sql, source, parameters, row_limit, window, cx);
+    }
+
+    fn submit_statement(
+        &mut self,
+        sql: String,
+        source: Option<ExecutedSql>,
+        parameters: Option<Vec<backend::ParameterValue>>,
+        row_limit: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = uuid::Uuid::new_v4().to_string();
-        let mutation_source = self.retained_budget.clone().and_then(|budget| {
-            let connection = self.document.as_ref()?.connection_id.as_deref()?;
-            Some(crate::query_result::ExecutedSource::prepare(
-                &sql,
-                parameters.is_some(),
-                connection,
-                &self.session,
-                &id,
-                budget,
-            ))
-        });
+        let mutation_source = self
+            .retained_budget
+            .clone()
+            .filter(|_| source.is_some())
+            .and_then(|budget| {
+                let connection = self.document.as_ref()?.connection_id.as_deref()?;
+                Some(crate::query_result::ExecutedSource::prepare(
+                    &sql,
+                    parameters.is_some(),
+                    connection,
+                    &self.session,
+                    &id,
+                    budget,
+                ))
+            });
         let (mutation_source, mutation_refusal) = match mutation_source {
             Some(Ok(source)) => (Some(source), None),
             Some(Err(error)) => (None, Some(error)),
@@ -2053,6 +2076,7 @@ impl Workbench {
                 cx.notify();
             }
             Control::Bindings => {
+                self.debug_input = None;
                 self.show_parameters = !self.show_parameters;
                 if self.show_parameters {
                     self.parameters
@@ -2568,6 +2592,7 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunScript, window, cx| this.run(true, window, cx)))
+            .on_action(cx.listener(Self::debug_action))
             .on_action(cx.listener(|this, _: &InsertTopRows, window, cx| this.insert_snippet(sql::Snippet::TopRows, window, cx)))
             .on_action(cx.listener(|this, _: &InsertGroupedCount, window, cx| this.insert_snippet(sql::Snippet::GroupedCount, window, cx)))
             .on_action(cx.listener(|this, _: &InsertRecentRows, window, cx| this.insert_snippet(sql::Snippet::RecentRows, window, cx)))
@@ -2707,7 +2732,8 @@ impl Render for Workbench {
                             .child(crate::ui::crumbs("", "dbunk_demo · 127.0.0.1:15432"))
                     }),
             )
-            .when(self.document.is_some() && self.show_parameters, |pane| pane.child(self.parameters.clone()))
+            .when_some(self.debug_input.as_ref(), |pane, input| pane.child(input.panel.clone()))
+            .when(self.debug_input.is_none() && self.document.is_some() && self.show_parameters, |pane| pane.child(self.parameters.clone()))
             .when_some(self.review.as_ref(), |pane, review| {
                 let reviewed_sql = review.sql.clone();
                 pane.child(

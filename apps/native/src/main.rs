@@ -454,6 +454,7 @@ fn init_workspace_commands(cx: &mut App) {
             MenuItem::action("Move query right", MoveTabRight),
             MenuItem::action("Run statement", RunStatement),
             MenuItem::action("Run script", RunScript),
+            workbench::debugger::menu(),
             MenuItem::action("Format SQL", FormatSql),
             MenuItem::action("Find in SQL…", FindInSql),
             MenuItem::action("Find next", FindNext),
