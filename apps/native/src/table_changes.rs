@@ -293,6 +293,7 @@ pub struct TableChanges {
     page: Option<Rc<BrowseTableResult>>,
     controls: Option<TableControls>,
     sequence: u64,
+    matching: Option<dbunk_lib::backend::result_files::Cancellation>,
     analyzing: Option<u64>,
     reviewing: Option<(u64, ReviewPlan)>,
     review: Option<(ReviewPlan, MutationReview)>,
@@ -356,6 +357,7 @@ impl TableChanges {
             page: None,
             controls: None,
             sequence: 0,
+            matching: None,
             analyzing: None,
             reviewing: None,
             review: None,
@@ -409,7 +411,8 @@ impl TableChanges {
         self.dialog.as_ref().is_some_and(Dialog::modal)
     }
     pub fn pending(&self) -> bool {
-        self.applying.is_some()
+        self.matching.is_some()
+            || self.applying.is_some()
             || self.reviewing.is_some()
             || self.analyzing.is_some()
             || self.key.pending.is_some()
@@ -425,6 +428,9 @@ impl TableChanges {
         controls: Option<TableControls>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(token) = self.matching.take() {
+            token.cancel();
+        }
         // Captured bulk pages must drop before their source lease.
         self.drop_edit();
         self.finish_work();
@@ -1012,6 +1018,9 @@ impl TableChanges {
     /// Why a new edit, insert, delete or duplicate is refused right now. The
     /// first applicable reason wins, so read-only always explains itself.
     pub fn can_edit_now(&self) -> Result<(), SharedString> {
+        if self.matching.is_some() {
+            return Err("Matching pinned rows".into());
+        }
         if let Some(reason) = self.policy.read_only_reason() {
             return Err(reason.into());
         }
@@ -2045,6 +2054,9 @@ impl TableChanges {
 mod view;
 impl Drop for TableChanges {
     fn drop(&mut self) {
+        if let Some(token) = self.matching.take() {
+            token.cancel();
+        }
         self.reset_key();
         self.reserve(true, 0);
         self.reserve(false, 0);

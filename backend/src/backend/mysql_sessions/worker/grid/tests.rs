@@ -98,11 +98,18 @@ fn per_row_updates_guard_matching_columns_and_check_each_new_value() {
     assert!(batch.statements[0].contains("AND `price` = -0.5"));
     assert!(batch.statements[1].contains("SET `price` = 7.5 WHERE `tenant` = 7 AND `id` = 5"));
     assert!(batch.statements[1].contains("O''Brien "));
-    assert!(batch.checks[0].as_ref().unwrap().contains("`s``tr` IS NULL"));
+    assert!(batch.checks[0]
+        .as_ref()
+        .unwrap()
+        .contains("`s``tr` IS NULL"));
     assert!(batch.checks[1].as_ref().unwrap().contains("`price` = 7.5"));
     let mut layout = shape();
     layout.columns.get_mut("price").unwrap().generated = true;
     assert!(plan::build(&edit, &layout).is_err());
+    if let Action::UpdateEach { rows } = &mut edit.action {
+        rows[1] = vec![(3, Some("-0.50".into()))];
+    }
+    assert!(plan::build(&edit, &shape()).is_err());
 }
 
 #[test]

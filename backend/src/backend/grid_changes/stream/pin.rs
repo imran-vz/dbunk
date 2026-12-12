@@ -8,6 +8,7 @@ pub struct TablePin {
     columns: Vec<String>,
     rows: u64,
     spool: Mutex<Spool>,
+    pub(in crate::backend) baseline: Option<dataset::Baseline>,
 }
 
 impl TablePin {
@@ -57,6 +58,7 @@ impl TablePin {
             columns,
             rows,
             spool: Mutex::new(spool),
+            baseline: None,
         })
     }
 

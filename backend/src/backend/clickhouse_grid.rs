@@ -927,7 +927,13 @@ mod tests {
         });
         edit.columns.push("qty".into());
         edit.rows = (1..=6)
-            .map(|i| vec![Some(i.to_string()), Some("a".repeat(65536)), Some("1".into())])
+            .map(|i| {
+                vec![
+                    Some(i.to_string()),
+                    Some("a".repeat(65536)),
+                    Some("1".into()),
+                ]
+            })
             .collect();
         edit.validate().unwrap();
         assert_eq!(

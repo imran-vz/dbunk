@@ -372,7 +372,14 @@ impl MutationDraft {
             return Err(ModelError::Unavailable);
         }
         let mut changes = self.changes.clone();
-        self.update_changes(&mut changes, table_index, row, hidden_identity, edits)?;
+        self.update_changes(
+            &mut changes,
+            table_index,
+            row,
+            hidden_identity,
+            edits,
+            false,
+        )?;
         self.publish(changes)
     }
     /// Shared merge for one candidate draft. The caller publishes atomically.
@@ -383,6 +390,7 @@ impl MutationDraft {
         row: &[Option<String>],
         hidden_identity: Option<&[String]>,
         edits: Vec<MutationValue>,
+        guard_all: bool,
     ) -> Result<bool, ModelError> {
         let table = self.table(table_index)?;
         if !table.updatable.allowed {
@@ -419,10 +427,17 @@ impl MutationDraft {
             }
             return Ok(existing.is_some());
         }
-        let guards = if matches!(
-            captured.kind,
-            MutationIdentityKind::VirtualKey | MutationIdentityKind::CtidFallback
-        ) {
+        // Keep a comparison's full-row check if a later inline edit
+        // changes the same draft before review.
+        let keep_guards = existing.is_some_and(|index| matches!(
+            &changes[index].operation, MutationOp::Update{guards,..} if guards == &captured.originals
+        ));
+        let guards = if guard_all
+            || keep_guards
+            || matches!(
+                captured.kind,
+                MutationIdentityKind::VirtualKey | MutationIdentityKind::CtidFallback
+            ) {
             captured.originals.clone()
         } else {
             set.iter()

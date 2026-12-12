@@ -20,8 +20,10 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
     if change.rows.is_empty() || change.rows.len() > max_rows {
         return Err(format!("Review between 1 and {max_rows} rows at a time"));
     }
-    if matches!(change.action, RowsAction::Insert | RowsAction::UpdateEach { .. })
-        && change.rows.len().saturating_mul(change.columns.len()) > IMPORT_CELLS
+    if matches!(
+        change.action,
+        RowsAction::Insert | RowsAction::UpdateEach { .. }
+    ) && change.rows.len().saturating_mul(change.columns.len()) > IMPORT_CELLS
     {
         return Err("Review up to 100,000 cells at once".into());
     }
@@ -34,7 +36,8 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
     {
         return Err("Each row must match the named columns".into());
     }
-    if matches!(&change.action, RowsAction::UpdateEach { rows } if rows.len() != change.rows.len()) {
+    if matches!(&change.action, RowsAction::UpdateEach { rows } if rows.len() != change.rows.len())
+    {
         return Err("Match one set of replacements to each selected row".into());
     }
     for values in change.action.updates() {
@@ -46,7 +49,10 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
             if *i >= change.columns.len() || !targets.insert(*i) {
                 return Err("Update each column at most once".into());
             }
-            if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE || v.contains('\0')) {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_VALUE || v.contains('\0'))
+            {
                 return Err("A grid value exceeds 64 KiB or contains NUL".into());
             }
         }
@@ -381,6 +387,11 @@ pub(super) fn render(
             RowsAction::Delete => table.delete(row, &keys).map(Some),
         };
         let Some(statement) = statement.map_err(at_row)? else {
+            if matches!(change.action, RowsAction::UpdateEach { .. }) {
+                return Err(at_row(
+                    "The replacement matches the stored value after conversion".into(),
+                ));
+            }
             continue;
         };
         if !identity.is_empty() && !seen.insert(identity) {

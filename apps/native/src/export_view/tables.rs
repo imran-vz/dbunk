@@ -224,3 +224,41 @@ impl ExportView {
         .detach();
     }
 }
+
+impl PinnedTable {
+    pub(crate) fn changed_rows(host: &Host) -> Option<Arc<Self>> {
+        host.pinned_table
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|pin| pin.snapshot.comparison_keys().is_some())
+    }
+
+    pub(crate) async fn match_rows(
+        self: &Arc<Self>,
+        host: &Host,
+        columns: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+        token: files::Cancellation,
+    ) -> Result<Vec<dbunk_lib::backend::grid_changes::Replacements>, String> {
+        let snapshot = self.snapshot.clone();
+        let job = host
+            .files
+            .start(&host.runtime, token.clone(), move |cancel| {
+                snapshot
+                    .matched_updates(&columns, &rows, cancel)
+                    .map(|rows| Mutex::new(Some(rows)))
+            })?;
+        let result = job.finish().await?;
+        if token.is_cancelled()
+            || !Self::changed_rows(host).is_some_and(|pin| Arc::ptr_eq(self, &pin))
+        {
+            return Err("Pinned changes are no longer available. Review the current pin.".into());
+        }
+        result
+            .lock()
+            .map_err(|_| "Comparison interrupted")?
+            .take()
+            .ok_or_else(|| "Comparison interrupted".into())
+    }
+}

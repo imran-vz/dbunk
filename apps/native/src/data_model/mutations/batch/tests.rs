@@ -384,3 +384,44 @@ fn generated_stale_applying_and_unknown_drafts_refuse() {
         Err(ModelError::Stale)
     );
 }
+
+#[test]
+fn comparison_updates_stage_together_or_leave_the_draft_untouched() {
+    let mut draft = MutationDraft::new(analysis(MutationIdentityKind::PrimaryKey)).unwrap();
+    let (a, b) = (row("1"), row("2"));
+    let rows = [(a.as_slice(), None), (b.as_slice(), None)];
+    for locked in [0, 3] {
+        assert!(
+            draft
+                .stage_comparison(
+                    &rows,
+                    vec![
+                        vec![(1, Some("first".into()))],
+                        vec![(locked, Some("second".into()))]
+                    ]
+                )
+                .is_err()
+        );
+        assert!(draft.is_empty());
+    }
+    draft
+        .stage_comparison(
+            &rows,
+            vec![vec![(1, Some("first".into()))], vec![(2, None)]],
+        )
+        .unwrap();
+    assert_eq!(draft.len(), 2);
+    for (change, expected) in draft
+        .changes
+        .iter()
+        .zip([value("name", Some("first")), value("note", None)])
+    {
+        let MutationOp::Update { set, guards, .. } = &change.operation else {
+            panic!()
+        };
+        assert_eq!(guards.len(), 4);
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].column, expected.column);
+        assert_eq!(set[0].value, expected.value);
+    }
+}

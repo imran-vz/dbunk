@@ -1,4 +1,4 @@
-use super::{Action as RowsAction, Change, Outcome, Review};
+use super::{Change, Outcome, Review};
 use crate::backend::{
     mysql_sessions::MySqlSession,
     remote::{self, RemoteSession},
@@ -75,23 +75,17 @@ impl Driver {
                 .await
                 .map(Approved::Local),
             Self::SQLite(s) => s.review_rows(s.ticket(), change).await.map(Approved::Local),
-            Self::Remote(s, epoch) => {
-                let action = match change.action {
-                    RowsAction::Update { values } => remote::RowsAction::Update { values },
-                    RowsAction::Insert => remote::RowsAction::Insert,
-                    RowsAction::Delete => remote::RowsAction::Delete,
-                };
-                s.review_rows(remote::RowsChange {
+            Self::Remote(s, epoch) => s
+                .review_rows(remote::RowsChange {
                     epoch: *epoch,
                     database: change.namespace,
                     table: change.table,
                     columns: change.columns,
                     rows: change.rows,
-                    action,
+                    action: change.action,
                 })
                 .await
-                .map(Approved::Remote)
-            }
+                .map(Approved::Remote),
         }
     }
     pub async fn apply(&self, review: Approved) -> Result<Outcome, String> {

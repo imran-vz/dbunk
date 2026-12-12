@@ -675,6 +675,40 @@ fn missing_keys_keep_source_values_and_skip_changed_existing_rows() {
             .unwrap();
         assert_eq!(seen, expected.len());
     }
+    let updates = choose(ChangedSource);
+    let mut selected = vec![
+        vec![Some("changed".into()), Some("c".into())],
+        vec![Some("changed".into()), Some("a".into())],
+    ];
+    assert_eq!(
+        updates
+            .matched_updates(target.columns(), &selected, &token)
+            .unwrap(),
+        vec![vec![(0, Some("3".into()))], vec![(0, Some("1".into()))]]
+    );
+    selected[1][0] = None;
+    assert!(updates
+        .matched_updates(target.columns(), &selected, &token)
+        .is_err());
+    selected[1] = selected[0].clone();
+    assert!(updates
+        .matched_updates(target.columns(), &selected, &token)
+        .is_err());
+    selected[1][1] = Some("x".into());
+    assert!(updates
+        .matched_updates(target.columns(), &selected, &token)
+        .is_err());
+    let reverse = choose(ChangedCurrent);
+    assert_eq!(
+        reverse
+            .matched_updates(
+                source.columns(),
+                &[vec![Some("a".into()), Some("1".into())]],
+                &token
+            )
+            .unwrap(),
+        vec![vec![(1, Some("changed".into()))]]
+    );
     assert_eq!(choose(NewOrChanged).rows(), 4);
     assert_eq!(choose(Unchanged).rows(), 0);
     assert_eq!(

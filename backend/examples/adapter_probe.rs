@@ -379,6 +379,49 @@ async fn main() -> Result<(), String> {
         assert_eq!(synced.len(), 6);
         assert!(synced.contains(&expected));
         session
+            .execute(
+                session.ticket(),
+                "UPDATE shape_target SET label = 'changed ' || id WHERE id <> 980001".into(),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut changed = target.browse("main", "shape_target").await?;
+        changed.retain(|row| row != &expected);
+        changed.reverse();
+        let columns = vec!["id".into(), "label".into()];
+        let replacements = tokio::task::block_in_place(|| {
+            let runtime = tokio::runtime::Handle::current();
+            let token = result_files::Cancellation::default();
+            let destination = grid_changes::TablePin::capture(&runtime, &token, |sink| async {
+                session
+                    .export_table(session.ticket(), "main".into(), "shape_target".into(), sink)
+                    .await
+                    .map_err(|e| e.to_string())
+            })?;
+            let updates = dataset::select_rows(
+                &runtime,
+                &pin,
+                &destination,
+                &["id".into()],
+                dataset::TableSubset::ChangedSource,
+                &token,
+            )?;
+            assert_eq!(updates.rows(), 5);
+            assert!(updates.matched_updates(&columns, &copied, &token).is_err());
+            updates.matched_updates(&columns, &changed, &token)
+        })?;
+        target
+            .apply(grid_changes::Change {
+                namespace: "main".into(),
+                table: "shape_target".into(),
+                columns,
+                rows: changed,
+                action: grid_changes::Action::UpdateEach { rows: replacements },
+            })
+            .await?;
+        assert_eq!(target.browse("main", "shape_target").await?, synced);
+        session
             .execute(session.ticket(), "DELETE FROM shape_target".into(), true)
             .await
             .map_err(|e| e.to_string())?;
@@ -3097,9 +3140,15 @@ async fn exercise_rows(
     let update = || RowsAction::Update {
         values: vec![(1, Some("done".into()))],
     };
+    let mut changed = values("雪");
+    changed[1][1] = Some("it's three".into());
+    let distinct = RowsAction::UpdateEach {
+        rows: changed.iter().map(|r| vec![(1, r[1].clone())]).collect(),
+    };
     for (action, rows) in [
         (RowsAction::Insert, values("new")),
-        (update(), values("new")),
+        (distinct, values("new")),
+        (update(), changed),
     ] {
         let reviewed = session.review_rows(change(action, rows)).await?;
         let outcome = session.apply_rows(reviewed, &id()).await?;
@@ -3370,6 +3419,18 @@ async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(
     assert!(updated
         .iter()
         .all(|row| row[1].as_deref() == Some("O'Brien")));
+    let distinct = Action::UpdateEach {
+        rows: updated
+            .iter()
+            .map(|row| vec![(1, Some(format!("雪'{}", row[0].as_deref().unwrap())))])
+            .collect(),
+    };
+    grid.apply(change(distinct, updated)).await?;
+    let updated = grid.browse(namespace, table).await?;
+    assert_eq!(updated.len(), 2);
+    for row in &updated {
+        assert_eq!(row[1], Some(format!("雪'{}", row[0].as_deref().unwrap())));
+    }
     grid.apply(change(Action::Delete, updated)).await?;
     assert!(grid.browse(namespace, table).await?.is_empty());
     let batch = (1..=1001)

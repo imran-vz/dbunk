@@ -5,7 +5,7 @@ use dbunk_lib::backend::grid_changes::{Approved, FileImport, ImportPage};
 use std::sync::Mutex;
 
 pub(super) enum Approval {
-    Rows(Approved),
+    Rows(Box<Approved>),
     File {
         review: Arc<FileImport>,
         index: usize,
@@ -199,6 +199,80 @@ impl GridChanges {
                 edit.loading = None;
                 match page {
                     Ok(page) => this.show_import(review, index, &page, cx),
+                    Err(e) => this.edit_error(e, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+impl GridChanges {
+    pub(super) fn review_matches(
+        &mut self,
+        pin: Arc<PinnedTable>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.edit.as_mut() else {
+            return;
+        };
+        if self.run.is_some()
+            || edit.loading.is_some()
+            || edit.review.is_some()
+            || edit.kind != Edit::Update
+            || edit.input.update(cx, |f, cx| f.composing(window, cx))
+        {
+            return;
+        }
+        if !edit
+            .input
+            .read(cx)
+            .value(cx)
+            .is_ok_and(|text| text.is_empty())
+        {
+            return self.edit_error(
+                "Clear the replacement text before using pinned changes".into(),
+                cx,
+            );
+        }
+        let columns = self.columns.clone();
+        if edit.selected.len() > 1000 || edit.selected.len().saturating_mul(columns.len()) > 100_000
+        {
+            return self.edit_error("Select up to 1,000 rows and 100,000 cells".into(), cx);
+        }
+        let Some(rows) = edit
+            .selected
+            .iter()
+            .map(|&i| self.grid.read(cx).row(i).map(<[_]>::to_vec))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return self.edit_error("Selection changed. Reload the page".into(), cx);
+        };
+        let token = Cancellation::default();
+        edit.loading = Some(token.clone());
+        let input = edit.input.clone();
+        input.update(cx, |f, cx| f.set_readonly(true, cx));
+        let host = self.host.clone();
+        self.status = "Matching checked rows with pinned changes…".into();
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = pin.match_rows(&host, columns, rows, token).await;
+            this.update(cx, |this, cx| {
+                let Some(edit) = this.edit.as_mut().filter(|e| e.input == input) else {
+                    return;
+                };
+                edit.loading = None;
+                input.update(cx, |f, cx| f.set_readonly(false, cx));
+                match result {
+                    Ok(rows) => this.review_action(
+                        RowsAction::UpdateEach { rows },
+                        None,
+                        Some(pin.label.clone()),
+                        cx,
+                    ),
                     Err(e) => this.edit_error(e, cx),
                 }
             })

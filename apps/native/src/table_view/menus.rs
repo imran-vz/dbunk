@@ -162,9 +162,10 @@ pub(super) enum CellItem {
     Duplicate,
     Delete,
     BulkEdit,
+    PinnedChanges,
 }
 
-pub(super) const CELL_ITEMS: [CellItem; 10] = [
+pub(super) const CELL_ITEMS: [CellItem; 11] = [
     CellItem::Edit,
     CellItem::SetNull,
     CellItem::RevertCell,
@@ -175,6 +176,7 @@ pub(super) const CELL_ITEMS: [CellItem; 10] = [
     CellItem::Duplicate,
     CellItem::Delete,
     CellItem::BulkEdit,
+    CellItem::PinnedChanges,
 ];
 
 impl CellItem {
@@ -186,7 +188,12 @@ impl CellItem {
             Self::Duplicate => &[LegacyAction::DuplicateRow],
             Self::Delete => &[LegacyAction::DeleteRow],
             Self::BulkEdit => &[LegacyAction::BulkEdit],
-            Self::SetNull | Self::RevertCell | Self::RevertRow | Self::Copy | Self::Inspect => &[],
+            Self::PinnedChanges
+            | Self::SetNull
+            | Self::RevertCell
+            | Self::RevertRow
+            | Self::Copy
+            | Self::Inspect => &[],
         }
     }
     fn divider_before(self) -> bool {
@@ -666,6 +673,15 @@ impl TableView {
                         CellItem::BulkEdit => {
                             ("Bulk edit column…", None, None, page && stage && spans_rows)
                         }
+                        CellItem::PinnedChanges => (
+                            "Stage pinned changes",
+                            None,
+                            None,
+                            page && stage
+                                && changes.staged_len() == 0
+                                && crate::export_view::PinnedTable::changed_rows(&self.host)
+                                    .is_some(),
+                        ),
                     };
                 Entry {
                     item,
@@ -751,6 +767,20 @@ impl TableView {
                 }),
                 CellRef::Insert(_) => Err("Use Remove new row for an unsaved row".into()),
             },
+            CellItem::PinnedChanges => self.can_stage(cx).and_then(|()| {
+                let CellRef::Page(row) = cell else {
+                    return Err("Select loaded rows".into());
+                };
+                let checked = self.grid.read(cx).checked_rows();
+                let rows = if checked.contains(&row) {
+                    checked
+                } else {
+                    vec![row]
+                };
+                self.changes.update(cx, |changes, cx| {
+                    changes.stage_pin(self.host.clone(), rows, cx)
+                })
+            }),
             CellItem::BulkEdit => {
                 self.activate(Action::Bulk, window, cx);
                 Ok(())

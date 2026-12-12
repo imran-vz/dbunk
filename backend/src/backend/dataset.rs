@@ -2,6 +2,7 @@
 //! connection handle and never executes the generated statements.
 mod compare;
 mod files;
+pub(in crate::backend) use files::Baseline;
 pub(super) use files::{review_rows, structured_file, visit_import};
 mod insert;
 

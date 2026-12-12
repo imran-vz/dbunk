@@ -4,6 +4,7 @@ use crate::{
     bounded_field::Field,
     controller::Host,
     data_model::{CellRef, DraftOverlay, EditSeed, OverlayValue, RowMark},
+    export_view::PinnedTable,
     grid::{GridEvent, InlineEditorSlot, ResultGrid, TableEditing},
     style, ui,
 };
@@ -423,7 +424,7 @@ impl GridChanges {
         if self.run.is_some() {
             return;
         }
-        let (Some(session), Some(edit)) = (self.session.clone(), &self.edit) else {
+        let Some(edit) = &self.edit else {
             return;
         };
         if edit.loading.is_some()
@@ -437,11 +438,24 @@ impl GridChanges {
             Ok(text) => text,
             Err(error) => return self.edit_error(error.into(), cx),
         };
-        let mut columns = self.columns.clone();
-        let (action, insert) = match edit.action(text, &columns) {
+        let (action, insert) = match edit.action(text, &self.columns) {
             Ok(plan) => plan,
             Err(error) => return self.edit_error(error, cx),
         };
+        self.review_action(action, insert, None, cx);
+    }
+
+    fn review_action(
+        &mut self,
+        action: RowsAction,
+        insert: Option<dbunk_lib::backend::dataset::Dataset>,
+        source: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(session), Some(edit)) = (self.session.clone(), &self.edit) else {
+            return;
+        };
+        let mut columns = self.columns.clone();
         let selected = edit.selected.clone();
         if let RowsAction::Update { values } = &action {
             let row_bytes = values.iter().fold(0usize, |n, (_, v)| {
@@ -468,9 +482,12 @@ impl GridChanges {
             rows
         };
         let mut overlay = DraftOverlay::empty(self.grid.read(cx).row_count());
-        for &row in &selected {
+        for (index, &row) in selected.iter().enumerate() {
             overlay.rows[row] = match &action {
-                RowsAction::Update { values } => {
+                RowsAction::Update { .. } | RowsAction::UpdateEach { .. } => {
+                    let Some(values) = action.values_for(index) else {
+                        return self.edit_error("The selected rows changed".into(), cx);
+                    };
                     let cells = values
                         .iter()
                         .filter(|(i, v)| {
@@ -540,8 +557,11 @@ impl GridChanges {
                                 review.count()
                             )
                         };
+                        if let Some(source) = source {
+                            this.status = format!("{} · From {source}", this.status);
+                        }
                         let sql = gpui::SharedString::from(review.sql().to_owned());
-                        edit.review = Some((Approval::Rows(review), sql));
+                        edit.review = Some((Approval::Rows(Box::new(review)), sql));
                         this.grid.update(cx, |grid, cx| {
                             grid.set_inline_editor(None, cx);
                             grid.set_overlay(Rc::new(overlay), cx);
@@ -578,7 +598,7 @@ impl GridChanges {
                 self.status = format!("Applying {} changes…", rows.count());
                 self.host
                     .runtime
-                    .spawn(async move { session.apply(rows).await })
+                    .spawn(async move { session.apply(*rows).await })
             }
             Approval::File { review, .. } => {
                 let cancel = Cancellation::default();
@@ -853,6 +873,12 @@ impl GridChanges {
                         cx.listener(|this, _, window, cx| this.load_rows(false, window, cx)),
                     ),
                 )
+                .when(edit.kind == Edit::Update, |bar| {
+                    bar.when_some(PinnedTable::changed_rows(&self.host),|bar,pin| {
+                        bar.child(ui::tool_button("review-matches", "Review pinned changes", None, idle, false)
+                            .on_click(cx.listener(move|this,_,window,cx|this.review_matches(pin.clone(),window,cx))))
+                    })
+                })
                 .when(edit.kind == Edit::Insert, |bar| {
                     bar.child(
                         ui::tool_button("use-pinned", "Use pinned rows", None, idle, false)

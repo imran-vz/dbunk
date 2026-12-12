@@ -245,10 +245,14 @@ pub(super) fn build(change: &Change, shape: &Shape) -> Result<Plan, String> {
             Action::Update { .. } | Action::UpdateEach { .. } => {
                 let values = change.action.values_for(i).ok_or(STALE)?;
                 let guard_row = matches!(change.action, Action::UpdateEach { .. });
-                let Some((sql, check)) = table
-                    .update(&key, row, values, guard_row)
-                    .map_err(error)?
+                let Some((sql, check)) =
+                    table.update(&key, row, values, guard_row).map_err(error)?
                 else {
+                    if guard_row {
+                        return Err(error(
+                            "The replacement matches the stored value after conversion",
+                        ));
+                    }
                     continue;
                 };
                 (sql, Some(check))

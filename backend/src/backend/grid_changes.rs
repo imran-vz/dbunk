@@ -17,13 +17,38 @@ const LARGE: &str =
     "Review up to 10,000 inserts or 1,000 edits, 100,000 cells and 64 KiB per value";
 const SHAPE: &str = "Select a named table and complete rows with unique column names";
 
+pub type Replacements = Vec<(usize, Option<String>)>;
+
 #[derive(Clone)]
 pub enum Action {
     Update {
-        values: Vec<(usize, Option<String>)>,
+        values: Replacements,
+    },
+    /// One nonempty assignment list per original row, in grid selection order.
+    UpdateEach {
+        rows: Vec<Replacements>,
     },
     Insert,
     Delete,
+}
+
+impl Action {
+    pub fn updates(&self) -> impl Iterator<Item = &[(usize, Option<String>)]> {
+        let lists: &[Replacements] = match self {
+            Self::Update { values } => std::slice::from_ref(values),
+            Self::UpdateEach { rows } => rows,
+            Self::Insert | Self::Delete => &[],
+        };
+        lists.iter().map(Vec::as_slice)
+    }
+
+    pub fn values_for(&self, index: usize) -> Option<&[(usize, Option<String>)]> {
+        match self {
+            Self::Update { values } => Some(values),
+            Self::UpdateEach { rows } => rows.get(index).map(Vec::as_slice),
+            Self::Insert | Self::Delete => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -83,7 +108,15 @@ impl Change {
         for cell in self.rows.iter().flatten() {
             check(cell, 1)?
         }
-        if let Action::Update { values } = &self.action {
+        if matches!(&self.action, Action::UpdateEach { rows } if rows.len() != self.rows.len()) {
+            return Err("Each selected row needs its own replacement values".into());
+        }
+        let repeats = if matches!(self.action, Action::Update { .. }) {
+            self.rows.len()
+        } else {
+            1
+        };
+        for values in self.action.updates() {
             let mut seen = HashSet::new();
             if values.is_empty() {
                 return Err("Choose columns to change".into());
@@ -92,7 +125,7 @@ impl Change {
                 if *index >= width || !seen.insert(*index) {
                     return Err("Use each replacement column once".into());
                 }
-                check(value, self.rows.len())?;
+                check(value, repeats)?;
             }
         }
         Ok(())
@@ -146,7 +179,10 @@ impl Review {
         &self.sql
     }
     pub fn count(&self) -> usize {
-        if matches!(self.change.action, Action::Insert) {
+        if matches!(
+            self.change.action,
+            Action::Insert | Action::UpdateEach { .. }
+        ) {
             self.change.rows.len()
         } else {
             self.statements.len()

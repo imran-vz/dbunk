@@ -212,6 +212,9 @@ impl Table {
                     .as_slice()
             };
             let Some(statement) = Statement::new(self, row, kinds, &change.action, index)? else {
+                if matches!(change.action, Action::UpdateEach { .. }) {
+                    return Err("Each selected row must have a change".into());
+                }
                 continue;
             };
             bytes += statement.preview.len() + 1;

@@ -6,7 +6,9 @@ mod archive;
 mod script;
 mod sort;
 mod structured;
+mod updates;
 pub use script::{file_insert_script, ScriptTarget};
+pub(in crate::backend) use updates::Baseline;
 
 use super::compare::positions;
 use crate::backend::result_files::{publish_temporary, Cancellation};
@@ -709,7 +711,10 @@ pub fn select_rows(
     } else {
         (source.columns(), order)
     };
-    TablePin::capture(runtime, cancel, |sink| async move {
+    let mut baseline = matches!(selection, ChangedSource | ChangedCurrent)
+        .then(updates::Recording::new)
+        .transpose()?;
+    let mut pin = TablePin::capture(runtime, cancel, |sink| async {
         let mut writer = sink.start(columns.to_owned())?;
         let mut a = left.next()?;
         let mut b = right.next()?;
@@ -728,6 +733,10 @@ pub fn select_rows(
                 }
             };
             if selected {
+                if let Some(baseline) = &mut baseline {
+                    let opposite = if current { &a } else { &b }.as_ref().ok_or(OUTPUT)?;
+                    baseline.push(opposite, &order)?;
+                }
                 let record = if current { &b } else { &a }.as_ref().ok_or(OUTPUT)?;
                 let cells = record
                     .cells(&order)?
@@ -744,7 +753,11 @@ pub fn select_rows(
             }
         }
         writer.finish().await
-    })
+    })?;
+    pin.baseline = baseline
+        .map(|recording| recording.finish(keys))
+        .transpose()?;
+    Ok(pin)
 }
 
 #[allow(clippy::too_many_arguments)]

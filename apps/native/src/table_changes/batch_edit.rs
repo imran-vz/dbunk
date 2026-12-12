@@ -188,6 +188,113 @@ impl TableChanges {
         Ok(id.expect("staged insert id"))
     }
 
+    pub fn stage_pin(
+        &mut self,
+        host: std::sync::Arc<crate::controller::Host>,
+        rows: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SharedString> {
+        self.can_edit_now()?;
+        if self.edit.is_some() || self.staged_len() != 0 {
+            return Err("Finish existing edits before staging pinned changes".into());
+        }
+        let pin = crate::export_view::PinnedTable::changed_rows(&host)
+            .ok_or("Pin changed source or current rows in Export first")?;
+        let page = self.page.as_ref().ok_or("Reload the page")?;
+        if rows.is_empty()
+            || rows.len() > 128
+            || page.truncated_cells != 0
+            || page.omitted_rows != 0
+            || rows.iter().any(|i| *i >= page.rows.len())
+        {
+            return Err("Select up to 128 complete rows".into());
+        }
+        let analysis = self.analysis.as_ref().ok_or("Reload the table")?;
+        let relation = self.source.relation().ok_or("Open a table first")?;
+        let columns = analysis
+            .columns
+            .iter()
+            .map(|field| match &field.origin {
+                ColumnOrigin::Table {
+                    schema,
+                    table,
+                    column,
+                    ..
+                } if schema == &relation.schema && table == &relation.table => Ok(column.clone()),
+                _ => Err("Load all columns of the compared table"),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let original = Rc::downgrade(page);
+        let analysis_id = analysis.analysis_id;
+        if !self.admit_work() {
+            return Err(self.message.clone().into());
+        }
+        let selected = rows
+            .iter()
+            .map(|&i| self.page.as_ref().unwrap().rows[i].clone())
+            .collect();
+        let token = dbunk_lib::backend::result_files::Cancellation::default();
+        self.matching = Some(token.clone());
+        self.message = "Matching selected rows with pinned changes…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = pin
+                .match_rows(&host, columns, selected, token.clone())
+                .await;
+            this.update(cx, |this, cx| {
+                if token.is_cancelled() {
+                    return;
+                }
+                this.matching = None;
+                let apply = || -> Result<(), SharedString> {
+                    let updates = result.map_err(SharedString::from)?;
+                    this.can_edit_now()?;
+                    let page = original.upgrade().ok_or("The table page changed")?;
+                    if this.edit.is_some()
+                        || !this.page.as_ref().is_some_and(|p| Rc::ptr_eq(p, &page))
+                        || !this
+                            .analysis
+                            .as_ref()
+                            .is_some_and(|a| a.analysis_id == analysis_id)
+                    {
+                        return Err("The selected table changed. Review again.".into());
+                    }
+                    let input = rows
+                        .iter()
+                        .map(|&i| {
+                            (
+                                page.rows[i].as_slice(),
+                                page.row_identity
+                                    .as_ref()
+                                    .and_then(|hidden| hidden.get(i))
+                                    .map(Vec::as_slice),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let result = this
+                        .draft
+                        .as_mut()
+                        .ok_or(ModelError::Unavailable)
+                        .and_then(|draft| draft.stage_comparison(&input, updates));
+                    this.finish_change("Pinned changes", result, cx)?;
+                    this.message = format!(
+                        "Staged {} rows from {}. Review before applying.",
+                        rows.len(),
+                        pin.label
+                    );
+                    Ok(())
+                };
+                if let Err(error) = apply() {
+                    this.message = error.to_string();
+                    this.finish_work();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        Ok(())
+    }
     pub fn bulk_edit(
         &mut self,
         mut rows: Vec<usize>,

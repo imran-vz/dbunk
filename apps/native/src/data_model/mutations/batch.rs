@@ -103,6 +103,7 @@ impl MutationDraft {
                 row,
                 *hidden,
                 vec![edit.clone()],
+                false,
             )?);
             if changes.len() > CHANGE_LIMIT || crate::results::encoded_size(&changes) > DRAFT_BYTES
             {
@@ -116,6 +117,55 @@ impl MutationDraft {
             selected: rows.len(),
             changed,
         })
+    }
+}
+
+impl MutationDraft {
+    /// Build a single candidate so a late generated column, stale identity
+    /// or budget failure cannot publish any of the earlier assignments.
+    pub fn stage_comparison(
+        &mut self,
+        rows: &[BulkRow<'_>],
+        replacements: Vec<dbunk_lib::backend::grid_changes::Replacements>,
+    ) -> Result<(), ModelError> {
+        self.editable()?;
+        if !self.is_empty() || rows.is_empty() || rows.len() != replacements.len() {
+            return Err(ModelError::InvalidInput);
+        }
+        if rows.len() > CHANGE_LIMIT {
+            return Err(ModelError::Budget);
+        }
+        let analysis = self.analysis.as_ref().ok_or(ModelError::Stale)?;
+        let table = self.table(0)?;
+        let mut candidate = Vec::new();
+        for ((row, hidden), updates) in rows.iter().zip(replacements) {
+            let mut edits = Vec::with_capacity(updates.len());
+            for (index, value) in updates {
+                let column = analysis
+                    .columns
+                    .get(index)
+                    .ok_or(ModelError::InvalidInput)?;
+                let ColumnOrigin::Table { column, .. } = &column.origin else {
+                    return Err(ModelError::Unavailable);
+                };
+                if table.identity.columns.contains(column) {
+                    return Err(ModelError::Unavailable);
+                }
+                edits.push(MutationValue {
+                    column: column.clone(),
+                    value,
+                });
+            }
+            let previous = candidate.len();
+            self.update_changes(&mut candidate, 0, row, *hidden, edits, true)?;
+            if candidate.len() != previous + 1 {
+                return Err(ModelError::InvalidInput);
+            }
+            if crate::results::encoded_size(&candidate) > DRAFT_BYTES {
+                return Err(ModelError::Budget);
+            }
+        }
+        self.publish(candidate)
     }
 }
 
