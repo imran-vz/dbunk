@@ -868,7 +868,7 @@ impl GridChanges {
                         ),
                     )
                 })
-                .child("Header required · unquoted \\N means NULL");
+                .child("CSV/TSV with header (\\N is NULL), JSON, JSONL, XML or Parquet");
         }
         bar = bar.child(ui::grow()).child(
             ui::button(

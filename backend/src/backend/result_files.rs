@@ -159,6 +159,30 @@ impl From<io::Error> for Error {
     }
 }
 
+pub fn prepare_table(
+    format: super::table_stream::Format,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    compression: Compression,
+    source: Source,
+    cancel: &Cancellation,
+) -> Result<PreparedFile, Error> {
+    cancel.check()?;
+    source.validate()?;
+    if rows.len() != source.row_count {
+        return Err(Error::InvalidRowCount);
+    }
+    if matches!(format, super::table_stream::Format::Parquet) && compression == Compression::Gzip {
+        return Err(Error::Io(io::Error::other(
+            "Parquet uses internal Snappy compression",
+        )));
+    }
+    let mut output = BoundedBuffer::new(cancel);
+    let result = super::table_stream::encode(&mut output, format, columns, rows, cancel);
+    output.check_result(result.map_err(Error::Io))?;
+    prepare_bytes(output.bytes.into_inner(), compression, source, cancel)
+}
+
 /// Owns existing formatted bytes without copying. Gzip covers the exact bytes,
 /// including any UTF-16 BOM. Both encoded input and compressed output are capped.
 pub fn prepare_bytes(

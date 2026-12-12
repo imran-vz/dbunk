@@ -1,9 +1,10 @@
-//! Offline, bounded conversion and comparison of complete CSV/TSV files. Each side is
+//! Offline, bounded conversion and comparison of complete tabular files. Each side is
 //! externally sorted by exact key, then merged directly into a private new
 //! report. A malformed final record, duplicate key or cancellation publishes
 //! nothing. No database connection or async runtime is needed.
 mod script;
 mod sort;
+mod structured;
 pub use script::{file_insert_script, ScriptTarget};
 
 use super::compare::positions;
@@ -24,7 +25,7 @@ const CHUNK: usize = 64 * 1024;
 const MAX_ROWS: u64 = 50_000_000;
 const MAX_FILE: u64 = 8 * 1024 * 1024 * 1024;
 const LARGE: &str = "Each input file must fit 8 GiB before and after decompression";
-const FILE: &str = "Choose a readable regular CSV or TSV file, without symlinks";
+const FILE: &str = "Choose a readable regular file, without symlinks";
 const CHANGED: &str = "An input file changed while being read. Choose completed exports";
 const HEADER: &str =
     "Each file needs a header with unique, nonempty column names up to 1,024 bytes";
@@ -63,6 +64,25 @@ fn selected_path(path: &Path) -> Result<PathBuf, String> {
         .canonicalize()
         .map_err(|_| "Cannot access the chosen directory")?
         .join(name))
+}
+
+fn extension(path: &Path) -> String {
+    let ext = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ext.strip_suffix(".gz")
+        .unwrap_or(&ext)
+        .rsplit_once('.')
+        .map_or("", |(_, suffix)| suffix)
+        .to_owned()
+}
+pub(in crate::backend) fn structured_file(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "xml" | "json" | "jsonl" | "ndjson" | "parquet"
+    )
 }
 
 struct Source {
@@ -155,15 +175,30 @@ impl Source {
         } else {
             Box::new(reader)
         };
+        let ext = extension(&self.path);
+        let records = if structured_file(&self.path) {
+            Records::Structured(structured::open(
+                &ext,
+                &self.file,
+                stream,
+                signature == [0x1f, 0x8b],
+            )?)
+        } else {
+            Records::Delimited(Box::new(Delimited {
+                stream,
+                parser: Parser::new(options).map_err(|e| e.to_string())?,
+                chunk: vec![0; CHUNK],
+                offset: 0,
+                end: 0,
+                finished: false,
+            }))
+        };
         Ok(Input {
-            stream,
+            records,
             cancel,
-            parser: Parser::new(options).map_err(|e| e.to_string())?,
-            chunk: vec![0; CHUNK],
-            offset: 0,
-            end: 0,
             expanded: 0,
-            finished: false,
+            number: 0,
+            null: options.null_token.clone(),
         })
     }
 }
@@ -187,24 +222,38 @@ impl Read for Checked<'_> {
 }
 
 struct Input<'a> {
-    stream: Box<dyn Read + 'a>,
+    records: Records<'a>,
     cancel: &'a Cancellation,
+    expanded: u64,
+    number: u64,
+    null: String,
+}
+
+enum Records<'a> {
+    Delimited(Box<Delimited<'a>>),
+    Structured(Box<dyn structured::Rows + 'a>),
+}
+
+struct Delimited<'a> {
+    stream: Box<dyn Read + 'a>,
     parser: Parser,
     chunk: Vec<u8>,
     offset: usize,
     end: usize,
-    expanded: u64,
     finished: bool,
 }
 
-impl Input<'_> {
-    fn record(&mut self) -> Result<Option<Vec<CsvCell>>, String> {
-        check(self.cancel)?;
+impl Delimited<'_> {
+    fn record(
+        &mut self,
+        cancel: &Cancellation,
+        expanded: &mut u64,
+    ) -> Result<Option<Vec<CsvCell>>, String> {
         while !self.finished {
             if self.offset == self.end {
-                check(self.cancel)?;
+                check(cancel)?;
                 self.end = self.stream.read(&mut self.chunk).map_err(|_| {
-                    if self.cancel.is_cancelled() {
+                    if cancel.is_cancelled() {
                         CANCELLED
                     } else {
                         "Could not read the complete input. Check for damaged or truncated gzip data"
@@ -215,8 +264,8 @@ impl Input<'_> {
                     self.finished = true;
                     return self.parser.finish().map_err(|e| e.to_string());
                 }
-                self.expanded += self.end as u64;
-                if self.expanded > MAX_FILE {
+                *expanded += self.end as u64;
+                if *expanded > MAX_FILE {
                     return Err(LARGE.into());
                 }
             }
@@ -229,6 +278,37 @@ impl Input<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+impl Input<'_> {
+    fn record(&mut self) -> Result<Option<Vec<CsvCell>>, String> {
+        check(self.cancel)?;
+        self.number += 1;
+        match &mut self.records {
+            Records::Delimited(csv) => csv.record(self.cancel, &mut self.expanded),
+            Records::Structured(rows) => {
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                let bytes = row.iter().flatten().map(String::len).sum::<usize>();
+                if bytes > 16 * 1024 * 1024 {
+                    return Err("A record exceeds 16 MiB".into());
+                }
+                self.expanded += bytes as u64;
+                if self.expanded > MAX_FILE {
+                    return Err(LARGE.into());
+                }
+                Ok(Some(
+                    row.into_iter()
+                        .map(|v| CsvCell {
+                            quoted: v.is_some(),
+                            value: v.unwrap_or_else(|| self.null.clone()),
+                        })
+                        .collect(),
+                ))
+            }
+        }
     }
 
     fn header(&mut self) -> Result<Vec<String>, String> {
@@ -250,12 +330,8 @@ impl Input<'_> {
     fn sorted(mut self, order: &[usize], keys: usize, options: &CsvOptions) -> Result<Run, String> {
         let mut sorter = Sorter::default();
         while let Some(row) = self.record()? {
-            let record = Record::new(row, order, keys, options).map_err(|message| {
-                format!(
-                    "Record {}. {message}",
-                    self.parser.next_record_number().saturating_sub(1)
-                )
-            })?;
+            let record = Record::new(row, order, keys, options)
+                .map_err(|message| format!("Record {}. {message}", self.number))?;
             sorter.push(record, self.cancel)?;
         }
         sorter.finish(self.cancel)

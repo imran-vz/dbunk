@@ -2,13 +2,15 @@
 //! Opening Export, changing formats and cancelling the picker never run SQL.
 use super::*;
 use crate::{grid_changes_view::Driver, style, ui};
-use dbunk_lib::backend::table_stream::{self, Format as StreamFormat};
+use dbunk_lib::backend::table_stream;
 use gpui::px;
 
-const FORMATS: [(StreamFormat, &str); 3] = [
+const FORMATS: [(StreamFormat, &str); 5] = [
     (StreamFormat::Csv, "csv"),
     (StreamFormat::Tsv, "tsv"),
     (StreamFormat::JsonLines, "jsonl"),
+    (StreamFormat::Xml, "xml"),
+    (StreamFormat::Parquet, "parquet"),
 ];
 
 #[derive(Clone)]
@@ -20,6 +22,9 @@ pub(super) struct Whole {
 }
 
 impl Whole {
+    pub(super) fn parquet(&self) -> bool {
+        matches!(FORMATS[self.format].0, StreamFormat::Parquet)
+    }
     async fn read(self, sink: table_stream::Sink) -> Result<(), String> {
         let Self {
             session,
@@ -59,8 +64,12 @@ impl ExportView {
             return div();
         };
         let (_, ext) = FORMATS[whole.format];
-        let compression = if self.gzip { "gzip" } else { "none" };
-        let notes = if ext == "jsonl" {
+        let compression = self.compression_name();
+        let notes = if ext == "parquet" {
+            "Parquet · Nullable UTF-8 text columns with Snappy compression."
+        } else if ext == "xml" {
+            "UTF-8 XML · Each row contains text cells and explicit nulls."
+        } else if ext == "jsonl" {
             "UTF-8 JSON Lines · Values are strings or null."
         } else {
             r#"UTF-8 with headers · Unquoted \N means NULL. Text is quoted."#
@@ -110,7 +119,7 @@ impl ExportView {
             return;
         };
         let (format, ext) = FORMATS[whole.format];
-        let gzip = self.gzip;
+        let gzip = self.gzip && !whole.parquet();
         let name = format!("table.{ext}{}", if gzip { ".gz" } else { "" });
         let picker = cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some(&name));
         let token = files::Cancellation::default();

@@ -285,3 +285,144 @@ fn script_rejects_mismatched_headers_bad_late_values_and_cancellation_without_pa
     assert!(convert().is_err());
     assert!(!destination.exists());
 }
+
+#[test]
+fn structured_exports_round_trip_across_batches_and_compare_by_name() {
+    use crate::backend::table_stream::{self, Format};
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let columns = vec!["id".to_string(), "A < B & C".to_string()];
+    let values = [
+        None,
+        Some(""),
+        Some("\\N"),
+        Some(" 雪\r\n<&'\" "),
+        Some("a\0b"),
+        Some("000123456789012345678901234567890"),
+    ];
+    let row = |i: usize| {
+        vec![
+            Some(i.to_string()),
+            values[i % values.len()].map(str::to_owned),
+        ]
+    };
+    for (format, name) in [
+        (Format::Xml, "test.xml.gz"),
+        (Format::JsonLines, "test.jsonl.gz"),
+        (Format::Parquet, "test.parquet"),
+    ] {
+        let path = dir.path().join(name);
+        let result = table_stream::export(
+            rt.handle(),
+            &path,
+            format,
+            name.ends_with(".gz"),
+            &Cancellation::default(),
+            |sink| async {
+                let mut stream = sink.start(columns.clone())?;
+                for i in 0..4100 {
+                    stream.push(row(i)).await?;
+                }
+                stream.finish().await
+            },
+        )
+        .unwrap();
+        assert_eq!(result.rows, 4100);
+        let total = visit_import(
+            &path,
+            false,
+            None,
+            &Cancellation::default(),
+            |names, n, record| {
+                assert_eq!(names, columns);
+                assert_eq!(record, row(n as usize - 1));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(total, 4100);
+    }
+    let summary = compare_files(
+        &dir.path().join("test.xml.gz"),
+        &dir.path().join("test.parquet"),
+        &["id".into()],
+        false,
+        &dir.path().join("comparison.json"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        summary,
+        FileComparison {
+            unchanged: 4100,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn json_lines_preserves_number_spelling_and_reorders_keys_for_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.ndjson");
+    fs::write(
+        &path,
+        r#"{"id":1234567890123456789,"name":null}
+{"name":"O'Brien","id":2}"#,
+    )
+    .unwrap();
+    let grid = crate::backend::dataset::Dataset {
+        columns: vec!["id".into(), "name".into()],
+        types: vec!["bigint".into(), "text".into()],
+        ..Default::default()
+    };
+    let dest = dir.path().join("test.cql");
+    let target = ScriptTarget {
+        engine: "Cassandra",
+        namespace: "ks",
+        table: "people",
+    };
+    assert_eq!(
+        file_insert_script(&path, false, &grid, target, &dest, &Cancellation::default()).unwrap(),
+        2
+    );
+    let sql = fs::read_to_string(dest).unwrap();
+    assert!(sql.contains("VALUES (1234567890123456789, NULL)"));
+    assert!(sql.contains("VALUES (2, 'O''Brien')"));
+}
+
+#[test]
+fn structured_ranges_reject_invalid_tails_and_untrusted_markup() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name,content) in [
+        ("in.xml","<!DOCTYPE table><table><columns><column>id</column></columns><row><cell>1</cell></row></table>"),
+        ("in.xml","<table><columns><column>id</column></columns><row><cell>1</cell></row></table><row/>"),
+        ("in.xml","<table><columns><column>id</column></columns><row><cell>1</cell></row>"),
+        ("in.jsonl","{\"id\":1}\n{\"id\":2,\"id\":3}"),
+        ("in.jsonl","{\"id\":1}\n{\"id\":{}}"),
+        ("in.parquet","PAR1xxxxxxxxPAR1")
+    ] {
+        let path=dir.path().join(name);
+        fs::write(&path,content).unwrap();
+        assert!(review_rows(&path,false,Some(1..=1),&Cancellation::default()).is_err());
+    }
+}
+
+#[test]
+fn json_array_finds_quoted_boundaries_and_checks_every_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.json.gz");
+    let data = br#"[{"id": 18446744073709551615, "s":"},]"},
+                  {"s":null,"id":0.00100}]"#;
+    fs::write(&path, gzip(data)).unwrap();
+    let read = || review_rows(&path, false, None, &Cancellation::default());
+    let (data, _) = read().unwrap();
+    assert_eq!(
+        data.rows[0],
+        [Some("18446744073709551615".into()), Some("},]".into())]
+    );
+    assert_eq!(data.rows[1], [Some("0.00100".into()), None]);
+    for bad in [r#"[{"id":1},]"#, r#"[{"id":1}] {}"#, r#"[{"id":1}"#] {
+        fs::write(&path, gzip(bad.as_bytes())).unwrap();
+        assert!(read().is_err());
+    }
+}

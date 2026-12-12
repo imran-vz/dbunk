@@ -466,12 +466,7 @@ impl ExportView {
         }
         if x.mode == Mode::Compare && x.artifact.is_none() && !self.busy {
             bar = bar
-                .child(self.button(
-                    15,
-                    "Compare CSV files…".into(),
-                    Action::CompareFiles(false),
-                    cx,
-                ))
+                .child(self.button(15, "Compare files…".into(), Action::CompareFiles(false), cx))
                 .child(self.button(
                     16,
                     "Compare TSV files…".into(),
@@ -481,8 +476,13 @@ impl ExportView {
         }
         if x.mode == Mode::Insert && x.artifact.is_none() && !self.busy {
             bar = bar
-                .child(self.button(22, "CSV to script…".into(), Action::ScriptFile(false), cx))
+                .child(self.button(22, "File to script…".into(), Action::ScriptFile(false), cx))
                 .child(self.button(23, "TSV to script…".into(), Action::ScriptFile(true), cx));
+        }
+        if matches!(x.mode, Mode::Compare | Mode::Insert) && x.artifact.is_none() {
+            body = body.child(div().child(
+                "CSV, TSV, JSON, JSON Lines, XML or Parquet. Use the TSV action for tab-separated text.",
+            ));
         }
         body.child(bar)
     }

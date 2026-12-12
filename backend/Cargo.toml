@@ -40,7 +40,7 @@ required-features = ["isolated-profile"]
 default = []
 # Honors DBUNK_DEV_CONFIG_DIR in optimized builds, for measurement runs
 # against a disposable profile, and exposes the native host facade.
-isolated-profile = ["dep:scylla", "dep:tiberius", "dep:tokio-util"]
+isolated-profile = ["dep:parquet", "dep:scylla", "dep:tiberius", "dep:tokio-util"]
 
 [dependencies]
 crc = "3"
@@ -86,6 +86,7 @@ sha2 = "0.10"
 calamine = "0.26"
 # Existing locked parser dependencies, with the same already-enabled features.
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+parquet = { version = "=60.2.0", optional = true, default-features = false, features = ["snap", "zstd", "flate2-zlib-rs", "lz4"] }
 quick-xml = { version = "=0.31.0", default-features = false, features = ["encoding"] }
 rust_xlsxwriter = "0.84"
 flate2 = "1.1"

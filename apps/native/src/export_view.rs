@@ -12,7 +12,7 @@ use crate::{
     results::encoded_size,
 };
 use dbunk_lib::backend::dataset::Dataset;
-use dbunk_lib::backend::result_files as files;
+use dbunk_lib::backend::{result_files as files, table_stream::Format as StreamFormat};
 use editor::{Editor, EditorEvent, EditorMode};
 pub(crate) use exchange::Pinned;
 use exchange::{Exchange, Mode};
@@ -178,17 +178,25 @@ impl Capture {
         })
     }
 }
-const FORMATS: [Option<Format>; 8] = [
-    Some(Format::Csv),
-    Some(Format::Json),
-    Some(Format::Sql),
-    Some(Format::Html),
-    Some(Format::Markdown),
-    Some(Format::Txt),
-    Some(Format::Tsv),
-    None,
+#[derive(Clone, Copy)]
+enum GridFormat {
+    Text(Format),
+    Xlsx,
+    Stream(StreamFormat),
+}
+const FORMATS: [(GridFormat, &str); 11] = [
+    (GridFormat::Text(Format::Csv), "csv"),
+    (GridFormat::Text(Format::Json), "json"),
+    (GridFormat::Text(Format::Sql), "sql"),
+    (GridFormat::Text(Format::Html), "html"),
+    (GridFormat::Text(Format::Markdown), "md"),
+    (GridFormat::Text(Format::Txt), "txt"),
+    (GridFormat::Text(Format::Tsv), "tsv"),
+    (GridFormat::Xlsx, "xlsx"),
+    (GridFormat::Stream(StreamFormat::Xml), "xml"),
+    (GridFormat::Stream(StreamFormat::Parquet), "parquet"),
+    (GridFormat::Stream(StreamFormat::JsonLines), "jsonl"),
 ];
-const EXTENSIONS: [&str; 8] = ["csv", "json", "sql", "html", "md", "txt", "tsv", "xlsx"];
 #[derive(Clone, Copy)]
 enum Action {
     Panel(Mode),
@@ -416,6 +424,25 @@ impl ExportView {
     pub fn contains_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.root.contains_focused(window, cx)
     }
+    fn parquet(&self) -> bool {
+        if self.exchange.mode == Mode::Whole {
+            self.whole.as_ref().is_some_and(Whole::parquet)
+        } else {
+            matches!(
+                FORMATS[self.format].0,
+                GridFormat::Stream(StreamFormat::Parquet)
+            )
+        }
+    }
+    fn compression_name(&self) -> &'static str {
+        if self.parquet() {
+            "Snappy"
+        } else if self.gzip {
+            "gzip"
+        } else {
+            "none"
+        }
+    }
     fn enabled(&self, action: Action) -> bool {
         match action {
             Action::Close => true,
@@ -434,7 +461,8 @@ impl ExportView {
             }
             Action::ClearPin => !self.busy && self.host.pinned_result.lock().unwrap().is_some(),
             Action::Engine => !self.busy && self.exchange.artifact.is_none(),
-            Action::Encoding => !self.busy && FORMATS[self.format].is_some(),
+            Action::Encoding => !self.busy && matches!(FORMATS[self.format].0, GridFormat::Text(_)),
+            Action::Compression => !self.busy && !self.parquet(),
             _ => !self.busy,
         }
     }
@@ -498,15 +526,16 @@ impl ExportView {
         let target = self.target.read(cx).text(cx);
         let format = self.format;
         let encoding = self.encoding;
-        let compression = if self.gzip {
+        let gzip = self.gzip && !self.parquet();
+        let compression = if gzip {
             files::Compression::Gzip
         } else {
             files::Compression::None
         };
         let name = format!(
             "result.{}{}",
-            EXTENSIONS[format],
-            if self.gzip { ".gz" } else { "" }
+            FORMATS[format].1,
+            if gzip { ".gz" } else { "" }
         );
         let (name, compression) = match artifact.as_ref() {
             Some(a) => (a.file.to_owned(), files::Compression::None),
@@ -545,7 +574,16 @@ impl ExportView {
                                 source,
                                 cancel,
                             )
-                        } else if let Some(format) = FORMATS[format] {
+                        } else if let GridFormat::Stream(format) = FORMATS[format].0 {
+                            files::prepare_table(
+                                format,
+                                &data.columns,
+                                &data.rows,
+                                compression,
+                                source,
+                                cancel,
+                            )
+                        } else if let GridFormat::Text(format) = FORMATS[format].0 {
                             let table = ExportTable {
                                 columns: &headings,
                                 rows: &rows,
@@ -798,7 +836,7 @@ impl Render for ExportView {
                     crate::ui::toolbar()
                         .child(self.button(
                             0,
-                            format!("Format: {}", EXTENSIONS[self.format]),
+                            format!("Format: {}", FORMATS[self.format].1),
                             Action::Format,
                             cx,
                         ))
@@ -806,7 +844,13 @@ impl Render for ExportView {
                             1,
                             format!(
                                 "Encoding: {}",
-                                if self.encoding == Encoding::Utf8 {
+                                if self.parquet()
+                                    || matches!(FORMATS[self.format].0, GridFormat::Xlsx)
+                                {
+                                    "binary"
+                                } else if self.encoding == Encoding::Utf8
+                                    || matches!(FORMATS[self.format].0, GridFormat::Stream(_))
+                                {
                                     "UTF-8"
                                 } else {
                                     "UTF-16LE"
@@ -817,7 +861,7 @@ impl Render for ExportView {
                         ))
                         .child(self.button(
                             2,
-                            format!("Compression: {}", if self.gzip { "gzip" } else { "none" }),
+                            format!("Compression: {}", self.compression_name()),
                             Action::Compression,
                             cx,
                         ))

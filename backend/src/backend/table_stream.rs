@@ -1,7 +1,9 @@
 //! Complete relation exports. A producer losing its channel is not proof
 //! that the query finished. Only a successful driver result AND a drained
 //! file writer can publish the temporary file.
+mod encoder;
 use super::result_files::{self, Cancellation};
+use encoder::Encoder;
 use std::{
     collections::HashSet,
     future::Future,
@@ -138,6 +140,8 @@ pub enum Format {
     Csv,
     Tsv,
     JsonLines,
+    Xml,
+    Parquet,
 }
 
 pub struct Published {
@@ -203,35 +207,43 @@ async fn drain(
     format: Format,
     cancel: &Cancellation,
 ) -> Result<Option<u64>, String> {
-    let mut header = None;
+    // The driver may drop its sink just before returning an error.
+    let Some(first) = input.recv().await else {
+        return Ok(None);
+    };
+    let columns = first.columns;
+    let mut writer = Encoder::new(output, format, &columns).map_err(|e| e.to_string())?;
     let mut count = 0;
-    while let Some(batch) = input.recv().await {
-        if let Some(columns) = &header {
-            if columns != &batch.columns {
-                return Err(BAD_WIDTH.into());
-            }
-        } else {
-            if !matches!(format, Format::JsonLines) {
-                delimited(
-                    output,
-                    matches!(format, Format::Tsv),
-                    batch.columns.iter().map(|v| Some(v.as_str())),
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            header = Some(batch.columns.clone());
-        }
-        for row in batch.rows {
-            if cancel.is_cancelled() {
-                return Err(CANCELLED.into());
-            }
-            write_row(output, format, &batch.columns, &row).map_err(|e| e.to_string())?;
+    let mut rows = first.rows;
+    loop {
+        for row in &rows {
+            writer.push(row, cancel).map_err(|e| e.to_string())?;
             count += 1;
         }
+        let Some(next) = input.recv().await else {
+            break;
+        };
+        if next.columns != columns {
+            return Err(BAD_WIDTH.into());
+        }
+        rows = next.rows;
     }
-    // The worker may drop Sink just before it sends an error. Preserve that
-    // error by deciding whether metadata was missing only after both settle.
-    Ok(header.map(|_| count))
+    writer.finish(cancel).map_err(|e| e.to_string())?;
+    Ok(Some(count))
+}
+
+pub(super) fn encode(
+    out: &mut (dyn Write + Send),
+    format: Format,
+    columns: &[String],
+    rows: &[Row],
+    cancel: &Cancellation,
+) -> std::io::Result<()> {
+    let mut encoder = Encoder::new(out, format, columns)?;
+    for row in rows {
+        encoder.push(row, cancel)?;
+    }
+    encoder.finish(cancel)
 }
 
 /// Call from a blocking file worker. Keep disk backpressure off runtime
@@ -246,6 +258,9 @@ pub fn export<F: Future<Output = Result<(), String>>>(
 ) -> Result<Published, String> {
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
+    }
+    if gzip && matches!(format, Format::Parquet) {
+        return Err("Parquet uses internal Snappy compression".into());
     }
     let parent = path
         .parent()
