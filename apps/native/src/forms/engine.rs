@@ -332,7 +332,9 @@ impl Toggles {
         }
         match key {
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
-            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" => self.always_encrypted,
+            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" => {
+                self.always_encrypted
+            }
             "pg-kerberos" => self.pg_ticket,
             "pg-negotiation" | "channel-binding" | "root-cert"
                 if engine == Engine::Postgres && self.pg_gss_encryption =>
@@ -491,8 +493,8 @@ impl Engine {
             }
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
-            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" | "sql-app" | "sql-language"
-            | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
+            | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" | "sql-app"
+            | "sql-language" | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
             "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),

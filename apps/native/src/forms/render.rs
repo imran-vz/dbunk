@@ -809,7 +809,8 @@ impl Form {
                         self.toggles.mysql_balance,
                         cx,
                     ))
-                    .child(hint("Target selects a server. Read-only controls writes."));
+                    .child(hint("Target selects a server. Read-only controls writes."))
+                    .child(hint("Legacy character sets apply to SQL expressions. Client and results stay UTF-8. Use strict SQL mode."));
                 if self.toggles.mysql_mode() == MySqlTlsMode::VerifyIdentity {
                     driver = driver
                         .child(self.button(

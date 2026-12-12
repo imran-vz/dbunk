@@ -22,16 +22,17 @@ async fn open(pg: &crate::PgStoredConnection) -> Result<DedicatedConnection, Str
     let duration = spec
         .connect_timeout
         .unwrap_or(connect_spec::DEFAULT_CONNECT_TIMEOUT);
-    timeout(duration, dedicated::connect(&spec, NoticeSink::Ignore))
-        .await
-        .map_err(|_| "PostgreSQL connection timed out")?
-        .map_err(|error| match error {
-            DedicatedError::Database { message, .. } | DedicatedError::Tls { message, .. } => {
-                message
-            }
-            DedicatedError::Timeout { .. } => "PostgreSQL connection timed out".into(),
-            DedicatedError::ConnectionLost => "PostgreSQL connection lost".into(),
-        })
+    timeout(
+        duration,
+        dedicated::connect_tracked(&spec, NoticeSink::Ignore, None),
+    )
+    .await
+    .map_err(|_| "PostgreSQL connection timed out")?
+    .map_err(|error| match error {
+        DedicatedError::Database { message, .. } | DedicatedError::Tls { message, .. } => message,
+        DedicatedError::Timeout { .. } => "PostgreSQL connection timed out".into(),
+        DedicatedError::ConnectionLost => "PostgreSQL connection lost".into(),
+    })
 }
 
 /// Ping must authenticate again. Otherwise a warm pool can mask a changed

@@ -223,7 +223,9 @@ pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> 
             {
                 return Err("Use the native MySQL session for server identity and routing".into());
             }
-            let super::transport::MySqlEncoding::Utf8(charset, collation) = super::transport::mysql_encoding(&c.options)? else {
+            let super::transport::MySqlEncoding::Utf8(charset, collation) =
+                super::transport::mysql_encoding(&c.options)?
+            else {
                 return Err("Use the native MySQL session for legacy expression collations".into());
             };
             let host = if let Ok(ip) = c.host.parse::<std::net::Ipv6Addr>() {

@@ -348,7 +348,7 @@ impl Form {
                     .unwrap_or_else(|| "postgres".into()),
             ),
             ("cql-bundle", "Secure connect bundle (.zip)", String::new()),
-            ("peers", "Peer mapping (IP=IP:port)", String::new()),
+            ("peers", "Peer mapping (IP=IP:port@TLS name)", String::new()),
             ("rack", "Local rack", String::new()),
             ("cql-page-size", "Page size (1 to 5000)", String::new()),
             ("cql-keepalive", "Keepalive (seconds)", String::new()),
@@ -413,7 +413,11 @@ impl Form {
                 String::new(),
             ),
             ("sql-vault-tenant", "Azure tenant ID", String::new()),
-            ("sql-vault-identity", "Vault VM identity (system or client ID)", String::new()),
+            (
+                "sql-vault-identity",
+                "Vault VM identity (system or client ID)",
+                String::new(),
+            ),
             (
                 "sql-enclave-hgs",
                 "Enclave attestation URL (HGS)",
