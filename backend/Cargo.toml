@@ -55,7 +55,7 @@ tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "gzip"] }
 sqlx = { version = "0.8", features = ["any", "mysql", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "sqlite", "chrono", "uuid"] }
 chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
@@ -90,6 +90,9 @@ parquet = { version = "=60.2.0", optional = true, default-features = false, feat
 quick-xml = { version = "=0.31.0", default-features = false, features = ["encoding"] }
 rust_xlsxwriter = "0.84"
 flate2 = "1.1"
+cityhash-rs = "=1.0.1"
+lz4_flex = "=0.14.2"
+zstd = "=0.14.5"
 # Table Seeding phone numbers (ADR-0014): libphonenumber metadata, validation
 # and formatting. Pinned because its metadata decides which numbers a seed
 # produces; bump SEED_GENERATOR_VERSION together with it.

@@ -191,6 +191,7 @@ impl Bundle {
 
     async fn discover(&self) -> Result<Contact, String> {
         let client = reqwest::Client::builder()
+            .no_gzip()
             .use_preconfigured_tls(self.config.clone())
             .https_only(true)
             .http1_only()

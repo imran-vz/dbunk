@@ -586,6 +586,29 @@ pub struct AdapterOptions {
     pub sql_language: Option<String>,
     pub sql_date_format: Option<String>,
     pub sql_lock_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis_connect_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis_command_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redis_client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clickhouse_connect_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clickhouse_query_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clickhouse_browse_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clickhouse_compression: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_connect_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_query_timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_packet_size: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_workstation_id: Option<String>,
+
     pub redis_cluster: bool,
     pub redis_sentinel_user: Option<String>,
     pub clickhouse_native: bool,
@@ -913,7 +936,7 @@ impl ConnectionPooling {
 /// store or the credential blob. Every path is optional; `None` means
 /// "use the platform trust store" (roots) or "no client auth".
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PgTlsOptions {
     #[serde(default)]
     pub mode: PgTlsMode,
@@ -938,7 +961,7 @@ pub(crate) struct PgTlsOptions {
 /// Every field is optional — `None` means "use the server default".
 /// Empty `default_search_path` is treated the same as `None`.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PgDriverOptions {
     #[serde(skip)]
     pub(crate) tls_name_override: bool,
@@ -948,6 +971,10 @@ pub(crate) struct PgDriverOptions {
     pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_negotiation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_min_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_max_protocol_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

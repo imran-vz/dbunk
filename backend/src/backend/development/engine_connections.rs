@@ -520,6 +520,9 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     }
     if (engine != E::Redis
         && (o.redis_sentinel.is_some()
+            || o.redis_connect_timeout_ms.is_some()
+            || o.redis_command_timeout_ms.is_some()
+            || o.redis_client_name.is_some()
             || o.redis_cluster
             || o.redis_sentinel_user.is_some()
             || o.redis_resp3))
@@ -543,6 +546,10 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.sqlite_mmap_bytes.is_some()))
         || (engine != E::ClickHouse
             && (o.clickhouse_native
+                || o.clickhouse_connect_timeout_ms.is_some()
+                || o.clickhouse_query_timeout_ms.is_some()
+                || o.clickhouse_browse_timeout_ms.is_some()
+                || o.clickhouse_compression.is_some()
                 || o.clickhouse_session
                 || o.clickhouse_settings.is_some()
                 || o.max_threads.is_some()
@@ -587,6 +594,10 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.compression.is_some()))
         || (engine != E::SqlServer
             && (o.aad_token
+                || o.sql_connect_timeout_ms.is_some()
+                || o.sql_query_timeout_ms.is_some()
+                || o.sql_packet_size.is_some()
+                || o.sql_workstation_id.is_some()
                 || o.sql_azure_cli
                 || o.sql_managed_identity
                 || o.sql_strict
@@ -608,6 +619,49 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         || o.tunnel_server_name.is_some()
     {
         return Err("A driver option does not apply to this engine".into());
+    }
+    for ms in [o.redis_connect_timeout_ms, o.clickhouse_connect_timeout_ms]
+        .into_iter()
+        .flatten()
+    {
+        if !(100..=120_000).contains(&ms) {
+            return Err("Connect timeout must be 100 to 120000 ms".into());
+        }
+    }
+    for ms in [
+        o.redis_command_timeout_ms,
+        o.clickhouse_query_timeout_ms,
+        o.clickhouse_browse_timeout_ms,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !(100..=3_600_000).contains(&ms) {
+            return Err("Command, query and browse timeouts must be 100 to 3600000 ms".into());
+        }
+    }
+    if o.redis_client_name.as_deref().is_some_and(|name| {
+        name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_graphic())
+    }) {
+        return Err(
+            "Use 1 to 128 printable ASCII characters without spaces for the Redis client name"
+                .into(),
+        );
+    }
+    if let Some(codec) = &o.clickhouse_compression {
+        let allowed = if o.clickhouse_native {
+            &["none", "lz4", "zstd"][..]
+        } else {
+            &["none", "gzip"][..]
+        };
+        if !allowed.iter().any(|v| codec.eq_ignore_ascii_case(v)) {
+            return Err(
+                "Choose gzip for ClickHouse HTTP, lz4 or zstd for native TCP, or none".into(),
+            );
+        }
+    }
+    if let StoredConnection::SqlServer(server) = connection {
+        crate::backend::remote::validate_sql_transport(o, server.use_tls)?;
     }
     if let Some(name) = &o.server_name {
         if name.trim().is_empty()

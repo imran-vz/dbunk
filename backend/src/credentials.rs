@@ -741,6 +741,18 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
                         .unwrap_or("postgres")
                 && a.driver_options
                     .as_ref()
+                    .and_then(|o| o.ssl_min_protocol_version.as_deref())
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.ssl_min_protocol_version.as_deref())
+                && a.driver_options
+                    .as_ref()
+                    .and_then(|o| o.ssl_max_protocol_version.as_deref())
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.ssl_max_protocol_version.as_deref())
+                && a.driver_options
+                    .as_ref()
                     .and_then(|o| o.passfile.as_deref())
                     == b.driver_options
                         .as_ref()

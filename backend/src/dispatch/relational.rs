@@ -752,9 +752,10 @@ pub(crate) fn columns_only(names: Vec<String>) -> TableStructure {
 pub async fn ping_connection(connection: &StoredConnection) -> Result<ConnectResult, String> {
     match connection.engine() {
         DatabaseEngine::ClickHouse => {
-            let result = clickhouse::run_query(connection, "SELECT 1").await?;
+            let start = Instant::now();
+            clickhouse::ping(connection).await?;
             Ok(ConnectResult {
-                latency_ms: result.runtime_ms,
+                latency_ms: start.elapsed().as_millis() as u64,
                 redis_capabilities: None,
             })
         }

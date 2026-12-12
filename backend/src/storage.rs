@@ -1092,54 +1092,20 @@ pub(crate) async fn read_native_connection_by_id(
 
 #[cfg(feature = "isolated-profile")]
 fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
-    fn valid<T: serde::de::DeserializeOwned>(raw: Option<String>, keys: &[&str]) -> bool {
-        let Some(raw) = raw else {
-            return true;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return false;
-        };
-        value
-            .as_object()
-            .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
-            && serde_json::from_value::<T>(value).is_ok()
+    // Keep the supported keys on the typed options. A second list here
+    // used to reject newly saved GSS and protocol-version settings.
+    fn valid<T: serde::de::DeserializeOwned>(raw: Option<String>) -> bool {
+        raw.is_none_or(|text| {
+            text.trim_start().starts_with('{') && serde_json::from_str::<T>(&text).is_ok()
+        })
     }
-    if row.get::<String, _>("engine") != "PostgreSQL" {
-        return row.get::<Option<String>, _>("tls_options").is_none()
-            && row
-                .get::<Option<String>, _>("driver_options")
-                .is_none_or(|raw| serde_json::from_str::<crate::AdapterOptions>(&raw).is_ok());
+    if row.get::<String, _>("engine") == "PostgreSQL" {
+        valid::<crate::PgTlsOptions>(row.get("tls_options"))
+            && valid::<crate::PgDriverOptions>(row.get("driver_options"))
+    } else {
+        row.get::<Option<String>, _>("tls_options").is_none()
+            && valid::<crate::AdapterOptions>(row.get("driver_options"))
     }
-    valid::<crate::PgTlsOptions>(
-        row.get("tls_options"),
-        &[
-            "mode",
-            "rootCertPath",
-            "clientCertPath",
-            "clientKeyPath",
-            "serverName",
-        ],
-    ) && valid::<crate::PgDriverOptions>(
-        row.get("driver_options"),
-        &[
-            "alternateHosts",
-            "channelBinding",
-            "sslNegotiation",
-            "kerberosService",
-            "passfile",
-            "targetSessionAttrs",
-            "loadBalanceHosts",
-            "applicationName",
-            "timeZone",
-            "lockTimeoutMs",
-            "statementTimeoutMs",
-            "idleInTransactionTimeoutMs",
-            "connectTimeoutMs",
-            "keepaliveSeconds",
-            "defaultSearchPath",
-            "defaultRole",
-        ],
-    )
 }
 
 /// Fetch a single connection by ID. Returns `None` when the ID doesn't
@@ -2680,6 +2646,61 @@ mod tests {
             };
             assert_eq!(pg.tls_options, None);
             assert_eq!(pg.resolved_tls_mode(), expected);
+        }
+    }
+
+    #[cfg(feature = "isolated-profile")]
+    #[tokio::test]
+    async fn native_driver_fields_round_trip_but_unknown_or_duplicated_controls_are_fenced() {
+        let pool = test_pool().await;
+        let StoredConnection::PostgreSQL(mut pg) = connection("bounds") else {
+            unreachable!()
+        };
+        for options in [
+            crate::PgDriverOptions {
+                ssl_min_protocol_version: Some("TLSv1.3".into()),
+                ssl_max_protocol_version: Some("TLSv1.3".into()),
+                ..Default::default()
+            },
+            crate::PgDriverOptions {
+                kerberos_service: Some("postgres".into()),
+                gss_encryption: true,
+                ..Default::default()
+            },
+        ] {
+            pg.driver_options = Some(options.clone());
+            upsert_connection(&pool, &StoredConnection::PostgreSQL(pg.clone()))
+                .await
+                .unwrap();
+            let (StoredConnection::PostgreSQL(saved), true) =
+                read_native_connection_by_id(&pool, "bounds")
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("newly saved settings were rejected")
+            };
+            assert_eq!(
+                serde_json::to_value(saved.driver_options).unwrap(),
+                serde_json::to_value(options).unwrap()
+            );
+        }
+        for raw in [
+            r#"{"unknownTransport":true}"#,
+            r#"{"gssEncryption":true,"gssEncryption":false}"#,
+            r#"{"tlsNameOverride":true}"#,
+            "[]",
+        ] {
+            sqlx::query("UPDATE connections SET driver_options=? WHERE id='bounds'")
+                .bind(raw)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let (_, supported) = read_native_connection_by_id(&pool, "bounds")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!supported);
         }
     }
 

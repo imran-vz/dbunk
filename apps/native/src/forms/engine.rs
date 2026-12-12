@@ -335,7 +335,8 @@ impl Toggles {
                 self.always_encrypted
             }
             "pg-kerberos" => self.pg_ticket,
-            "pg-negotiation" | "channel-binding" | "root-cert"
+            "pg-negotiation" | "pg-min-protocol" | "pg-max-protocol" | "channel-binding"
+            | "root-cert"
                 if engine == Engine::Postgres && self.pg_gss_encryption =>
             {
                 false
@@ -403,12 +404,14 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 16] = [
+pub(super) const POSTGRES_ONLY: [&str; 18] = [
     "pg-kerberos",
     "pg-passfile",
     "pg-hosts",
     "channel-binding",
     "pg-negotiation",
+    "pg-min-protocol",
+    "pg-max-protocol",
     "pg-target",
     "pg-balance",
     "application-name",
@@ -493,8 +496,11 @@ impl Engine {
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
             | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" | "sql-app"
-            | "sql-language" | "sql-date-format" | "sql-lock-timeout" => self == Self::SqlServer,
-            "ch-settings" => self == Self::ClickHouse,
+            | "sql-language" | "sql-date-format" | "sql-connect" | "sql-query" | "sql-packet"
+            | "sql-workstation" | "sql-lock-timeout" => self == Self::SqlServer,
+            "ch-connect" | "ch-query" | "ch-browse" | "ch-compression" | "ch-settings" => {
+                self == Self::ClickHouse
+            }
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
             "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" | "sqlite-pragmas" => {
@@ -520,7 +526,9 @@ impl Engine {
                     | Self::ClickHouse
             ),
             "url-path" => self == Self::ClickHouse,
-            "db-number" | "redis-sentinel" => self == Self::Redis,
+            "redis-connect" | "redis-command" | "redis-client" | "db-number" | "redis-sentinel" => {
+                self == Self::Redis
+            }
             _ => true,
         }
     }
@@ -650,6 +658,14 @@ pub(super) fn initial_values(
     };
     for (key, n) in [
         ("mysql-lock-wait", options.mysql_lock_wait_secs),
+        ("redis-connect", options.redis_connect_timeout_ms),
+        ("redis-command", options.redis_command_timeout_ms),
+        ("ch-connect", options.clickhouse_connect_timeout_ms),
+        ("ch-query", options.clickhouse_query_timeout_ms),
+        ("ch-browse", options.clickhouse_browse_timeout_ms),
+        ("sql-connect", options.sql_connect_timeout_ms),
+        ("sql-query", options.sql_query_timeout_ms),
+        ("sql-packet", options.sql_packet_size),
         ("mysql-connect", options.mysql_connect_timeout_ms),
         ("mysql-statement", options.mysql_statement_timeout_ms),
         ("mysql-idle", options.mysql_wait_timeout_secs),
@@ -706,6 +722,9 @@ pub(super) fn initial_values(
         ("mysql-hosts", &options.mysql_hosts),
         ("mysql-target", &options.mysql_target),
         ("sentinel-user", &options.redis_sentinel_user),
+        ("redis-client", &options.redis_client_name),
+        ("ch-compression", &options.clickhouse_compression),
+        ("sql-workstation", &options.sql_workstation_id),
         ("ch-settings", &options.clickhouse_settings),
         ("mysql-socket", &options.mysql_socket),
         ("mysql-charset", &options.mysql_charset),
@@ -854,6 +873,17 @@ pub(super) fn input(
     let options = AdapterOptions {
         mysql_sql_mode: optional("mysql-mode"),
         mysql_lock_wait_secs: number("mysql-lock-wait")?,
+        redis_connect_timeout_ms: number("redis-connect")?,
+        redis_command_timeout_ms: number("redis-command")?,
+        redis_client_name: optional("redis-client"),
+        clickhouse_connect_timeout_ms: number("ch-connect")?,
+        clickhouse_query_timeout_ms: number("ch-query")?,
+        clickhouse_browse_timeout_ms: number("ch-browse")?,
+        clickhouse_compression: optional("ch-compression"),
+        sql_connect_timeout_ms: number("sql-connect")?,
+        sql_query_timeout_ms: number("sql-query")?,
+        sql_packet_size: number("sql-packet")?,
+        sql_workstation_id: optional("sql-workstation"),
         mysql_connect_timeout_ms: number("mysql-connect")?,
         mysql_statement_timeout_ms: number("mysql-statement")?,
         mysql_wait_timeout_secs: number("mysql-idle")?,
@@ -1267,6 +1297,17 @@ mod tests {
             ("mysql-time-zone", "+00:00"),
             ("mysql-collation", "utf8mb4_bin"),
             ("redis-sentinel", "orders"),
+            ("redis-connect", "20000"),
+            ("redis-command", "12345"),
+            ("redis-client", "studio"),
+            ("sql-connect", "22000"),
+            ("sql-query", "23456"),
+            ("sql-packet", "8192"),
+            ("sql-workstation", "dbunk"),
+            ("ch-connect", "24000"),
+            ("ch-query", "34567"),
+            ("ch-browse", "45678"),
+            ("ch-compression", "gzip"),
         ];
         for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::Postgres) {
             let mut fields = pairs.to_vec();
@@ -1320,6 +1361,48 @@ mod tests {
             );
             assert_eq!(options.sqlite_pragmas.is_some(), engine == Engine::Sqlite);
             assert_eq!(options.redis_sentinel.is_some(), engine == Engine::Redis);
+            for (selected, connect, query) in [
+                (
+                    Engine::Redis,
+                    options.redis_connect_timeout_ms,
+                    options.redis_command_timeout_ms,
+                ),
+                (
+                    Engine::SqlServer,
+                    options.sql_connect_timeout_ms,
+                    options.sql_query_timeout_ms,
+                ),
+                (
+                    Engine::ClickHouse,
+                    options.clickhouse_connect_timeout_ms,
+                    options.clickhouse_query_timeout_ms,
+                ),
+            ] {
+                assert_eq!(
+                    (connect.is_some(), query.is_some()),
+                    (selected == engine, selected == engine)
+                );
+            }
+            assert_eq!(
+                options.redis_client_name.as_deref(),
+                (engine == Engine::Redis).then_some("studio")
+            );
+            assert_eq!(
+                options.sql_workstation_id.as_deref(),
+                (engine == Engine::SqlServer).then_some("dbunk")
+            );
+            assert_eq!(
+                options.sql_packet_size,
+                (engine == Engine::SqlServer).then_some(8192)
+            );
+            assert_eq!(
+                options.clickhouse_compression.as_deref(),
+                (engine == Engine::ClickHouse).then_some("gzip")
+            );
+            assert_eq!(
+                options.clickhouse_browse_timeout_ms,
+                (engine == Engine::ClickHouse).then_some(45678)
+            );
             assert_eq!(
                 options.client_key.is_some(),
                 !matches!(engine, Engine::SqlServer | Engine::Sqlite)
@@ -1371,6 +1454,8 @@ mod tests {
             "password",
             "root-cert",
             "pg-negotiation",
+            "pg-min-protocol",
+            "pg-max-protocol",
             "channel-binding",
             "pg-passfile",
         ] {

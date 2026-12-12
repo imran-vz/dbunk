@@ -89,6 +89,23 @@ fn tls_limits_match_saved_and_loaded_metadata_without_file_access() {
     }
 }
 
+#[test]
+fn profile_deadlines_apply_to_login_and_health_checks() {
+    use std::time::Duration;
+    for (ms, login, health) in [
+        (None, 10_000, 5_000),
+        (Some(350), 350, 350),
+        (Some(25_000), 25_000, 5_000),
+        (Some(180_000), 120_000, 5_000),
+    ] {
+        let mut input = form();
+        input.driver_options.connect_timeout_ms = ms;
+        let profile = input.into_stored("owned".into(), None).unwrap();
+        assert_eq!(probe_limit(&profile, false), Duration::from_millis(login));
+        assert_eq!(probe_limit(&profile, true), Duration::from_millis(health));
+    }
+}
+
 #[tokio::test]
 async fn probe_cleanup_expires_at_original_deadline_and_joins_hung_driver() {
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -53,7 +53,7 @@ CASES = {
     "clickhouse": (
         "clickhouse/clickhouse-server:25.8",
         [8123, 9000],
-        ["clickhouse", "clickhouse-tcp"],
+        ["clickhouse", "clickhouse-tcp", "clickhouse-tcp-timeout"],
     ),
     "clickhouse-tls": (
         "clickhouse/clickhouse-server:25.8",
@@ -82,7 +82,7 @@ CASES = {
     "sqlserver": (
         "mcr.microsoft.com/mssql/server:2022-latest",
         [1433],
-        ["sqlserver", "sqlserver-tls"],
+        ["sqlserver", "sqlserver-tls", "sqlserver-timeout"],
     ),
 }
 # A separate fresh server for each policy keeps the ordinary TLS checks and
@@ -299,7 +299,7 @@ def run(kind, binary):
             flags += ["--entrypoint", "sh"]
             cmd = [
                 "-ec",
-                "chown postgres /tmp/tls.key; chmod 600 /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c ssl_ca_file=/tmp/ca.crt",
+                "chown postgres /tmp/tls.key; chmod 600 /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c ssl_ca_file=/tmp/ca.crt",
             ]
     elif kind in ("mysql", "mysql-tls", "mariadb"):
         variables = {

@@ -459,11 +459,15 @@ async fn main() -> Result<(), String> {
         "redis" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster" | "sentinel" => {
             json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":true,"redisCluster":kind=="redis-cluster"}})
         }
-        "clickhouse" | "clickhouse-tcp" | "clickhouse-tls" | "clickhouse-tcp-tls" => {
+        "clickhouse"
+        | "clickhouse-tcp"
+        | "clickhouse-tls"
+        | "clickhouse-tcp-tls"
+        | "clickhouse-tcp-timeout" => {
             json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192,join_algorithm='direct,hash',date_time_input_format=best_effort,optimize_functions_to_subcolumns=true,prefer_column_name_to_alias=true,max_bytes_before_remerge_sort=65536"}})
         }
         "sqlserver" | "sqlserver-tls" | "sqlserver-verified" | "sqlserver-strict"
-        | "sqlserver-ae" => {
+        | "sqlserver-ae" | "sqlserver-timeout" => {
             json!({"engine":"SQL Server","database":"tempdb","user":"sa","useTls":kind=="sqlserver-tls","verifyTlsCert":false})
         }
         "cassandra" | "cassandra-tls" | "cassandra-auth" | "cassandra-bundle" => {
@@ -545,11 +549,13 @@ async fn main() -> Result<(), String> {
         if kind == "postgres-direct" {
             extra["driverOptions"]["sslNegotiation"] = json!("direct");
         }
+        extra["driverOptions"]["sslMinProtocolVersion"] = json!("TLSv1.3");
+        extra["driverOptions"]["sslMaxProtocolVersion"] = json!("TLSv1.3");
         extra["driverOptions"]["channelBinding"] = json!("require");
         extra["tls"] = json!({"mode":"verify-full","serverName":"localhost","rootCertPath":env::var("DBUNK_CA").unwrap()});
     }
     if kind.starts_with("sqlserver") {
-        extra["options"] = json!({"sqlApplicationName":"dbunk-test","sqlLanguage":"us_english","sqlDateFormat":"ymd","sqlLockTimeoutMs":1500,"transactionIsolation":"READ COMMITTED"});
+        extra["options"] = json!({"sqlConnectTimeoutMs":30000,"sqlQueryTimeoutMs":100000,"sqlPacketSize":4096,"sqlWorkstationId":"dbunk-fixture","sqlApplicationName":"dbunk-test","sqlLanguage":"us_english","sqlDateFormat":"ymd","sqlLockTimeoutMs":1500,"transactionIsolation":"READ COMMITTED"});
     }
     let legacy = match kind.as_str() {
         "mysql-legacy" | "mariadb-legacy" => Some(("latin1", "latin1_swedish_ci", "café")),
@@ -593,6 +599,28 @@ async fn main() -> Result<(), String> {
             extra["options"]["caPath"] = json!(ca);
             extra["options"]["serverName"] = json!("localhost");
         }
+    }
+    if kind.starts_with("redis") || kind == "sentinel" {
+        extra["options"]["redisClientName"] = json!("dbunk-redis-probe");
+        extra["options"]["redisConnectTimeoutMs"] = json!(20000);
+        extra["options"]["redisCommandTimeoutMs"] = json!(12500);
+    }
+    if kind.starts_with("clickhouse") {
+        extra["options"]["clickhouseConnectTimeoutMs"] = json!(20000);
+        extra["options"]["clickhouseQueryTimeoutMs"] = json!(100000);
+        extra["options"]["clickhouseBrowseTimeoutMs"] = json!(30000);
+        extra["options"]["clickhouseCompression"] = json!(match kind.as_str() {
+            "clickhouse-tcp" => "lz4",
+            "clickhouse-tcp-tls" => "zstd",
+            _ => "gzip",
+        });
+    }
+    if kind == "clickhouse-tcp-timeout" {
+        extra["options"]["clickhouseQueryTimeoutMs"] = json!(400);
+        extra["options"]["clickhouseCompression"] = json!("lz4");
+    }
+    if kind == "sqlserver-timeout" {
+        extra["options"]["sqlQueryTimeoutMs"] = json!(400);
     }
     if kind == "sentinel" {
         extra["options"]["redisSentinel"] = json!("dbunk");
@@ -700,6 +728,18 @@ async fn main() -> Result<(), String> {
             .await;
         if !matches!(rejected, Ok(DevelopmentConnectionTest::Failed { .. })) {
             return Err("Wrong TLS identity did not produce a failed connection".into());
+        }
+    }
+    if matches!(kind.as_str(), "postgres-tls" | "postgres-direct") {
+        let mut incompatible = form.clone();
+        incompatible["driverOptions"]["sslMinProtocolVersion"] = json!("TLSv1.2");
+        incompatible["driverOptions"]["sslMaxProtocolVersion"] = json!("TLSv1.2");
+        let settings = serde_json::from_value(incompatible).map_err(|e| e.to_string())?;
+        let blocked = backend
+            .test_engine_with_credentials(None, settings, secret.clone(), String::new())
+            .await?;
+        if !matches!(blocked, DevelopmentConnectionTest::Failed { .. }) {
+            return Err("TLSv1.2 client unexpectedly accepted a TLSv1.3-only server".into());
         }
     }
     if kind == "cassandra-tls" {
@@ -943,6 +983,7 @@ async fn main() -> Result<(), String> {
         }
         DevelopmentEngineConnection::Redis(_) => {
             let session = backend.open_redis_session(id_conn).await?;
+            verify_redis_name(&session).await?;
             if kind == "redis-json" {
                 exercise_redis_json(&session).await?;
             }
@@ -1061,6 +1102,7 @@ async fn main() -> Result<(), String> {
                     .await
                     .map_err(|e| e.to_string())?;
                 assert!(page.keys.is_empty());
+                verify_redis_name(&session).await?;
                 let written = session
                     .run(
                         vec![b"SET".to_vec(), b"resumed".to_vec(), b"yes".to_vec()],
@@ -1081,6 +1123,16 @@ async fn main() -> Result<(), String> {
                 .open_clickhouse_session(id_conn)
                 .await
                 .map_err(|e| e.message)?;
+            if kind == "clickhouse-tcp-timeout" {
+                let result = session.query("SELECT sleep(3)", true, &id()).await;
+                if !matches!(result,Err(ref error) if matches!(error.kind,clickhouse::ClickHouseErrorKind::Timeout))
+                {
+                    return Err("Expected a ClickHouse client-side timeout".into());
+                }
+                session.close().await;
+                backend.shutdown().await?;
+                return Ok(());
+            }
             let _catalog = session.catalog().await.map_err(|e| e.message)?;
             let ClickHouseQueryOutcome::Rows(settings) = session.query("SELECT toUInt8(getSetting('prefer_column_name_to_alias')),toUInt64(getSetting('max_bytes_before_remerge_sort'))", true, &id()).await.map_err(|e|e.message)? else {return Err("Expected ClickHouse settings".into())};
             assert_eq!(settings.rows[0], [Some("1".into()), Some("65536".into())]);
@@ -1380,6 +1432,44 @@ async fn main() -> Result<(), String> {
         }
         DevelopmentEngineConnection::SqlServer(_) | DevelopmentEngineConnection::Cassandra(_) => {
             let session = backend.open_remote_session(id_conn.clone()).await?;
+            if kind.starts_with("sqlserver") {
+                // Cross several negotiated TDS packet boundaries and verify the
+                // server received the statement intact on this same socket.
+                let sql=format!("SELECT HOST_NAME(), CONVERT(varchar(10), CONNECTIONPROPERTY('net_transport')), net_packet_size, DATALENGTH('{}') FROM sys.dm_exec_connections WHERE session_id = @@SPID","x".repeat(18_000));
+                let QueryOutcome::Results(results) = session.query(&sql, None, &id()).await? else {
+                    return Err("Expected SQL Server connection properties".into());
+                };
+                let row = &results[0].rows[0];
+                assert_eq!(row[0].as_deref(), Some("dbunk-fixture"));
+                assert_eq!(row[1].as_deref(), Some("TCP"));
+                let bytes = row[2].as_deref().unwrap().parse::<u32>().unwrap();
+                // Login requests 4096. TLS peers can negotiate a different
+                // payload size. The LOGIN7 wire test checks the exact request.
+                if matches!(kind.as_str(), "sqlserver" | "sqlserver-timeout") {
+                    assert_eq!(bytes, 4096);
+                } else {
+                    assert!((512..=16383).contains(&bytes));
+                }
+                assert_eq!(row[3].as_deref(), Some("18000"));
+            }
+            if kind == "sqlserver-timeout" {
+                let sql = "WAITFOR DELAY '00:00:03'";
+                let result = match session.query(sql, None, &id()).await {
+                    Ok(QueryOutcome::NeedsConfirmation(_, review)) => {
+                        session.query(sql, Some(review), &id()).await
+                    }
+                    result => result,
+                };
+                if !matches!(result,Err(ref message) if message.contains("timed out"))
+                    || !session.is_closed()
+                {
+                    return Err(
+                        "Expected an in-flight SQL Server timeout to retire the session".into(),
+                    );
+                }
+                backend.shutdown().await?;
+                return Ok(());
+            }
             if kind == "sqlserver-ae" {
                 use remote::EncryptedParameter;
                 assert!(session.always_encrypted());
@@ -2106,6 +2196,18 @@ async fn remote_ddl(session: &RemoteSession, sql: &str) -> Result<(), String> {
         return Err("Missing DDL confirmation".into());
     };
     session.query(sql, Some(review), &id()).await?;
+    Ok(())
+}
+
+async fn verify_redis_name(session: &RedisSession) -> Result<(), String> {
+    let response = session
+        .run(vec![b"CLIENT".to_vec(), b"GETNAME".to_vec()], false)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        matches!(&response,RedisConsoleOutcome::Reply{value:RedisValue::Text(name),truncated:false,..} if name=="dbunk-redis-probe"),
+        "{response:?}"
+    );
     Ok(())
 }
 

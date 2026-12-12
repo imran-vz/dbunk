@@ -71,6 +71,10 @@ pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssl_negotiation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_min_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_max_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gss_encryption: bool,
@@ -612,17 +616,7 @@ impl Backend {
                     secondary_password,
                 )
                 .await?;
-                let budget = match &connection {
-                    StoredConnection::Cassandra(c)
-                        if c.options.cassandra_connect_timeout_ms.is_some() =>
-                    {
-                        crate::backend::remote::connect_timeout(&connection)
-                    }
-                    StoredConnection::MySQL(c) => {
-                        crate::backend::mysql_sessions::connect_timeout(&c.options)
-                    }
-                    _ => std::time::Duration::from_secs(10),
-                };
+                let budget = probe_limit(&connection, false);
                 let deadline = tokio::time::Instant::now() + budget;
                 // C08.a: the route lives until the probe has joined its drivers.
                 let (_route, connection) =
@@ -682,21 +676,24 @@ impl Backend {
                     credentials::hydrate_keystore(&mut connection,&secrets);
                     // A tunnelled connection needs its owned route; direct ones
                     // pass through. The route outlives the gate with the probe.
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                    Ok::<_, String>(
-                        crate::backend::bastions::route_probe(&state, connection, deadline).await,
-                    )
+                    let deadline = tokio::time::Instant::now() + probe_limit(&connection, true);
+                    let routed = crate::backend::bastions::route_probe(&state, connection, deadline).await;
+                    Ok::<_, String>(routed.map(|(route, connection)| (route, connection, deadline)))
                 }
                 .await)
             })
             .await
             .map_err(|_| "Native backend is closing".to_string())??;
-        let (_route, connection) = match connection {
+        let (_route, connection, deadline) = match connection {
             Ok(routed) => routed,
             Err(reason) => return Ok(DevelopmentConnectionTest::Failed { reason }),
         };
-        probe(&tasks, &connection, std::time::Duration::from_secs(5)).await
+        probe(
+            &tasks,
+            &connection,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await
     }
 
     pub async fn disconnect_development_connection(&self, id: String) -> Result<(), String> {
@@ -884,6 +881,23 @@ async fn prepare_engine_probe(
         password
     });
     Ok(connection)
+}
+
+/// SSH and the database handshake share one deadline. Limit how long an
+/// explicit test can hold the credential guard, even for long-running profiles.
+fn probe_limit(connection: &StoredConnection, health: bool) -> std::time::Duration {
+    use std::time::Duration;
+    let ms = match connection {
+        StoredConnection::PostgreSQL(c) => c.driver_options.as_ref().and_then(|o| o.connect_timeout_ms),
+        StoredConnection::MySQL(c) => c.options.mysql_connect_timeout_ms,
+        StoredConnection::SqlServer(c) => c.options.sql_connect_timeout_ms,
+        StoredConnection::ClickHouse(c) => c.options.clickhouse_connect_timeout_ms,
+        StoredConnection::Redis(c) => c.options.redis_connect_timeout_ms,
+        StoredConnection::Cassandra(c) => c.options.cassandra_connect_timeout_ms,
+        _ => None,
+    };
+    let duration = Duration::from_millis(u64::from(ms.unwrap_or(10_000)));
+    duration.min(Duration::from_secs(if health { 5 } else { 120 }))
 }
 
 /// One bounded connect/close probe. Driver errors are classified without
@@ -1184,6 +1198,8 @@ impl DevelopmentPostgresConnection {
                 alternate_hosts: options.alternate_hosts,
                 channel_binding: options.channel_binding,
                 ssl_negotiation: options.ssl_negotiation,
+                ssl_min_protocol_version: options.ssl_min_protocol_version,
+                ssl_max_protocol_version: options.ssl_max_protocol_version,
                 kerberos_service: options.kerberos_service,
                 gss_encryption: options.gss_encryption,
                 passfile: options.passfile,
@@ -1272,6 +1288,8 @@ impl DevelopmentPostgresConnection {
                 alternate_hosts: self.driver_options.alternate_hosts,
                 channel_binding: self.driver_options.channel_binding,
                 ssl_negotiation: self.driver_options.ssl_negotiation,
+                ssl_min_protocol_version: self.driver_options.ssl_min_protocol_version,
+                ssl_max_protocol_version: self.driver_options.ssl_max_protocol_version,
                 kerberos_service: self.driver_options.kerberos_service,
                 gss_encryption: self.driver_options.gss_encryption,
                 passfile: self.driver_options.passfile,

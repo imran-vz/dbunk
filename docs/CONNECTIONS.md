@@ -42,7 +42,7 @@ The importer maps supported startup settings to the form, including statement, l
 
 For SCRAM-only imports, combine `require_auth=scram-sha-256` with `channel_binding=require`. Backup and restore pass the binding policy directly to libpq. Older tools that cannot enforce the setting will refuse the connection. For `require_auth=gss`, choose Kerberos before importing. Use a single DNS host and full TLS verification.
 
-Service timeouts use seconds. The form uses milliseconds. Review the imported fields before connecting. The importer does not follow includes or read credentials from a file during import. In the form, alternate hosts without a port inherit the primary port. Use brackets around an IPv6 address when specifying a port.
+Service timeouts use seconds. The form uses milliseconds. Test Connection shares the login timeout between SSH and the database, up to two minutes. Background health checks use at most five seconds. Review the imported fields before connecting. The importer does not follow includes or read credentials from a file during import. In the form, alternate hosts without a port inherit the primary port. Use brackets around an IPv6 address when specifying a port.
 
 To use an explicit [PostgreSQL password file](https://www.postgresql.org/docs/current/libpq-pgpass.html), choose **Use password file** and select the file. A pasted `passfile` path needs this selection before testing or saving. The app uses the first matching host, port, database and user entry. Put exact entries before wildcards. The file must belong to your user, have mode `0600` or `0400` and be a regular file up to 1 MiB. Symlinks are refused. A Unix socket entry matches the configured directory or a wildcard.
 
@@ -51,6 +51,8 @@ Saving this mode removes the stored login password. A missing file or match stop
 Use the absolute socket directory as Host for a local Unix socket. Choose **Disable** and remove TLS fields, SSH and alternate hosts. Port selects the socket filename.
 
 For direct TCP, the dedicated driver can try another host after a DNS or TCP failure or a successful login to a server that does not match the requested target. TLS and authentication errors stop the search. Choose `any`, `read-write`, `read-only`, `primary`, `standby` or `prefer-standby`. Random order shuffles the candidates before connecting. This selection never replays a user query. Backup and restore pin one endpoint for the job. Pooled operations that cannot enforce a setting refuse it.
+
+To pin the TLS protocol, set **Minimum TLS** or **Maximum TLS** to `TLSv1.2` or `TLSv1.3`. For example, `postgresql://db.example/orders?sslmode=verify-full&ssl_min_protocol_version=TLSv1.3` requires TLS 1.3. Both fields accept the same value. PostgreSQL profiles with bounds require Require, Verify CA or Verify full. A server outside the range fails the connection. The same bounds apply during diagnosis, alternate-host login and backup or restore. Named services and URIs accept the [libpq names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-SSL-MIN-PROTOCOL-VERSION). The JDBC importer also accepts `sslMinProtocolVersion` and `sslMaxProtocolVersion` as dbunk aliases.
 
 Leave **TLS negotiation** blank for the standard PostgreSQL SSL request. Use `direct` for endpoints that expect TLS immediately, with Require, Verify CA or Verify full. The app requires the server to negotiate [PostgreSQL ALPN](https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-FLOW-SSL) before sending login data. URI, service and libpq imports accept [sslnegotiation](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNECT-SSLNEGOTIATION). JDBC uses `sslNegotiation`. SQLx pool operations refuse direct TLS. Backup and restore pass the option in the connection string so incompatible clients reject it.
 
@@ -136,6 +138,12 @@ The app checks up to eight libraries, 64 MiB combined, and loads a private copy 
 
 ## ClickHouse
 
+**Connect timeout** includes routing and the first query. **Query timeout** applies to the editor, confirmed edits and whole-table exports. **Browse timeout** covers catalog reads, table pages and review. Use 100 to 120,000 ms for connecting and 100 to 3,600,000 ms for other operations. Leave fields blank for the built-in limits.
+
+For **Compression**, choose `gzip` for HTTP or HTTPS, `lz4` or `zstd` for native TCP, or `none` for the default. The native reader checks frame lengths and checksums. Each frame can expand to 16 MiB. A larger result may span many frames.
+
+For example, `clickhouses://db.example/events?compression=lz4&connectTimeoutMs=12000&queryTimeoutMs=45000&browseTimeoutMs=9000`. These client limits are separate from server settings such as `connect_timeout` and `max_execution_time`.
+
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
 You can include supported settings in a URI or JDBC URL, such as `clickhouse://db.example/default?prefer_column_name_to_alias=true&max_block_size=8192`. HTTP and TCP check the same settings. Set `wait_for_async_insert=1` when enabling `async_insert` so the app can report server failures.
@@ -143,6 +151,12 @@ You can include supported settings in a URI or JDBC URL, such as `clickhouse://d
 Enter settings as comma-separated pairs, for example `max_block_size=8192,join_algorithm='direct,hash',session_timezone=Asia/Kolkata`. The [settings parser](../backend/src/clickhouse/settings.rs) lists accepted names and values. HTTP keeps exact decimal tokens and nested object keys. TCP accepts INSERT SELECT and typed VALUES, including 256-bit integers, decimals, nested arrays, tuples and maps. For a zoned timestamp, use an explicit expression such as `toDateTime64('2025-02-03 12:00:00.123', 3, 'UTC')`. Ambiguous local times and excess fractional digits can prevent a write. For fractional timestamps before 1970, the grid writes signed Unix ticks. Raw HTTP statements use the server's parser, which can misread negative fractional seconds on ClickHouse 25.8. Use an explicit timestamp function with signed epoch ticks for these values. Use HTTP for other expressions or input formats. TCP decodes common aggregate states as JSON objects. These include exact and sampled quantiles, t-digest centroids, distinct hashes and grouped arrays. Hashes cannot recover the original strings. Unsupported sketch types still require server-side conversion. For example, an average retains its sum and count. To get the final result instead, use `finalizeAggregation(column)`. TCP also decodes native JSON, Dynamic and Variant values, including nested arrays, maps, tuples, enums and timestamps in shared storage. If the server uses a nested type that the decoder cannot read, try `output_format_native_write_json_as_string=1` or HTTP. **Server tools** opens inspectable queries in separate tabs. A missing system table or insufficient permission can prevent an individual view from loading.
 
 ## Redis
+
+Set **Client name** to identify data sockets in `CLIENT LIST`. The name is optional and requires permission to run `CLIENT SETNAME`. Use up to 128 printable ASCII characters without spaces. The app sets the name on replacement data connections, including after failover. Sentinel monitor connections keep their separate credentials.
+
+**Connect timeout** covers the route, discovery and login. **Command timeout** limits console commands, browsing and edits. The defaults are 10 and 15 seconds respectively. Explicit values use milliseconds, from 100 to 120,000 for connecting and 100 to 3,600,000 for commands. On timeout, check the outcome before retrying a write.
+
+For example, `rediss://cache.example/0?client_name=studio&connectTimeoutMs=12000&commandTimeoutMs=20000`. The importer also accepts whole seconds for `socket_connect_timeout` and `socket_timeout`. Specify a timeout only once.
 
 For standalone access, enter the host, port, optional ACL user, password and database number. For a local socket, enter its absolute path in Host or import `redis+unix:///tmp/redis%20test.sock?db=2&protocol=3`. Sockets cannot use TLS, SSH, Sentinel or Cluster.
 
@@ -165,6 +179,12 @@ In **Console**, choose **Indexes**, then **Inspect index**. Use **Search documen
 The console accepts up to 200 IDs per page. Use dialect 2 or later for parameters. The server must permit the requested Search commands. Index listing and metadata can arrive in full before display limits apply.
 
 ## Microsoft SQL Server
+
+**Login timeout** covers connection setup, including the SSH route or Java helper when used. **Query timeout** includes waiting for the session and running a request. Enter milliseconds, from 100 to 120,000 for login and 100 to 3,600,000 for queries. A request that expires in the queue never starts. An in-flight timeout closes the session. Verify the outcome of writes before retrying.
+
+The importer accepts explicit `connectTimeoutMs` and `queryTimeoutMs` values. Standard [JDBC login and query times](https://learn.microsoft.com/en-us/sql/connect/jdbc/setting-the-connection-properties) use seconds, as in `jdbc:sqlserver://db.example:1433;encrypt=true;loginTimeout=20;queryTimeout=90;packetSize=4096;workstationID=studio`. ADO.NET accepts `Connect Timeout`, `Command Timeout`, `Packet Size` and `Workstation ID`.
+
+**Workstation ID** is a client-supplied label of up to 128 UTF-16 units. **Packet size** requests a [network packet size](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-network-packet-size-server-configuration-option) between 512 and 16,383 bytes for TLS or up to 32,767 bytes for plaintext. SQL Server may negotiate a different size.
 
 Enter a host and TCP port, or enter `host\instance` and clear Port for discovery. SSH requires a fixed TCP port. Choose SQL credentials, a supplied Microsoft Entra token or the current macOS Kerberos ticket. Kerberos needs a fully qualified service name. Kerberos and Azure redirects both require verified TLS and a direct connection.
 

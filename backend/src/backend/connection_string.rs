@@ -85,6 +85,23 @@ impl Params {
             })
             .transpose()
     }
+    // JDBC and ADO.NET login and query timeouts are in seconds. Profile
+    // fields and explicit *Ms URI keys are always milliseconds.
+    fn duration_ms(&mut self, millis: &[&str], seconds: &[&str]) -> Result<Option<u32>, String> {
+        let parse = |s: String| {
+            s.parse::<u32>()
+                .map_err(|_| "Expected a non-negative integer timeout".to_string())
+        };
+        match (self.take(millis)?, self.take(seconds)?) {
+            (None, None) => Ok(None),
+            (Some(_), Some(_)) => Err(CONFLICT.into()),
+            (Some(v), None) => parse(v).map(Some),
+            (None, Some(v)) => parse(v)?
+                .checked_mul(1000)
+                .map(Some)
+                .ok_or_else(|| "Timeout exceeds the supported range".into()),
+        }
+    }
     fn number<T: std::str::FromStr>(&mut self, key: &str) -> Result<Option<T>, String> {
         self.take(&[key])?
             .map(|s| {
@@ -149,6 +166,15 @@ fn clickhouse_option(key: &str) -> bool {
             | "verify"
             | "verifytlscert"
             | "verify_tls_cert"
+            | "connecttimeoutms"
+            | "connect_timeout_ms"
+            | "querytimeoutms"
+            | "query_timeout_ms"
+            | "browsetimeoutms"
+            | "browse_timeout_ms"
+            | "compression"
+            | "clientcompression"
+            | "client_compression"
             | "maxthreads"
             | "max_threads"
             | "maxmemoryusage"
@@ -518,6 +544,13 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 return Err(CONFLICT.into());
             }
             let use_tls = tls.unwrap_or(encrypted);
+            options.redis_client_name = params.take(&["clientname"])?;
+            options.redis_connect_timeout_ms = params.duration_ms(
+                &["connecttimeoutms", "socketconnecttimeoutms"],
+                &["socketconnecttimeout"],
+            )?;
+            options.redis_command_timeout_ms =
+                params.duration_ms(&["commandtimeoutms", "sockettimeoutms"], &["sockettimeout"])?;
             options.redis_cluster = params
                 .flag(&["cluster"])?
                 .unwrap_or(scheme.ends_with("+cluster"));
@@ -585,6 +618,12 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 (false, true) => 8443,
                 (false, false) => 8123,
             };
+            options.clickhouse_connect_timeout_ms = params.number("connecttimeoutms")?;
+            options.clickhouse_query_timeout_ms = params.number("querytimeoutms")?;
+            options.clickhouse_browse_timeout_ms = params.number("browsetimeoutms")?;
+            options.clickhouse_compression = params
+                .take(&["compression", "clientcompression"])?
+                .map(|v| v.to_ascii_lowercase());
             options.max_threads = params.number("maxthreads")?;
             options.max_memory_usage = params.number("maxmemoryusage")?;
             options.max_execution_time = params.number("maxexecutiontime")?;
@@ -622,6 +661,16 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                     }
                     verify_tls_cert = !trust;
                 }
+                options.sql_connect_timeout_ms = params.duration_ms(
+                    &["connecttimeoutms", "logintimeoutms"],
+                    &["logintimeout", "connecttimeout", "connectiontimeout"],
+                )?;
+                options.sql_query_timeout_ms = params.duration_ms(
+                    &["querytimeoutms", "commandtimeoutms"],
+                    &["querytimeout", "commandtimeout"],
+                )?;
+                options.sql_packet_size = params.number("packetsize")?;
+                options.sql_workstation_id = params.take(&["workstationid", "wsid"])?;
                 options.sql_application_name = params.take(&["applicationname", "app"])?;
                 options.sql_language = params.take(&["language", "currentlanguage"])?;
                 options.sql_date_format = params.take(&["dateformat"])?;
@@ -736,6 +785,43 @@ fn validate(form: &Form) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_budgets_keep_driver_units_and_compression_separate_from_server_settings() {
+        let Form::SqlServer(sql)=parse("jdbc:sqlserver://db.example:1433;user=reader;encrypt=true;loginTimeout=20;queryTimeout=75;packetSize=8192;workstationID=studio").unwrap().settings else{panic!()};
+        assert_eq!(sql.options.sql_connect_timeout_ms, Some(20000));
+        assert_eq!(sql.options.sql_query_timeout_ms, Some(75000));
+        assert_eq!(sql.options.sql_packet_size, Some(8192));
+        assert_eq!(sql.options.sql_workstation_id.as_deref(), Some("studio"));
+        let Form::Redis(redis)=parse("rediss://cache.example/1?client_name=studio&socket_connect_timeout=2&command_timeout_ms=5500").unwrap().settings else{panic!()};
+        assert_eq!(redis.options.redis_connect_timeout_ms, Some(2000));
+        assert_eq!(redis.options.redis_command_timeout_ms, Some(5500));
+        assert_eq!(redis.options.redis_client_name.as_deref(), Some("studio"));
+        let Form::ClickHouse(ch)=parse("clickhouse+https://server/db?connectTimeoutMs=19000&query_timeout_ms=71000&browse-timeout-ms=20000&compression=GZIP&connect_timeout=4").unwrap().settings else{panic!()};
+        assert_eq!(ch.options.clickhouse_connect_timeout_ms, Some(19000));
+        assert_eq!(ch.options.clickhouse_query_timeout_ms, Some(71000));
+        assert_eq!(ch.options.clickhouse_browse_timeout_ms, Some(20000));
+        assert_eq!(ch.options.clickhouse_compression.as_deref(), Some("gzip"));
+        assert_eq!(
+            ch.options.clickhouse_settings.as_deref(),
+            Some("connect_timeout=4")
+        );
+        for invalid in [
+            "Server=db;User ID=u;Connect Timeout=5;ConnectTimeoutMs=1",
+            "Server=db;User ID=u;QueryTimeout=4294967295",
+            "Server=db;User ID=u;Encrypt=True;Packet Size=16384",
+            "Server=db;User ID=u;Workstation ID={   }",
+            "redis://cache/0?client_name=a%20b",
+            "redis://cache/0?commandTimeoutMs=0",
+            "redis://cache/0?socket_connect_timeout=5&connectTimeoutMs=6000",
+            "clickhouse://db?compression=gzip",
+            "clickhouse+https://db?compression=lz4",
+            "clickhouses://db?browseTimeoutMs=99",
+            "clickhouse+http://db?connectTimeoutMs=120001",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn clickhouse_query_settings_retain_lists_and_cannot_smuggle_controls() {
         for scheme in ["clickhouses", "jdbc:ch:https", "clickhouse+https"] {

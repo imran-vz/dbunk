@@ -334,6 +334,20 @@ impl Form {
                 "TLS negotiation (postgres / direct)",
                 data.driver_options.ssl_negotiation.unwrap_or_default(),
             ),
+            (
+                "pg-min-protocol",
+                "Minimum TLS (TLSv1.2 / TLSv1.3)",
+                data.driver_options
+                    .ssl_min_protocol_version
+                    .unwrap_or_default(),
+            ),
+            (
+                "pg-max-protocol",
+                "Maximum TLS (TLSv1.2 / TLSv1.3)",
+                data.driver_options
+                    .ssl_max_protocol_version
+                    .unwrap_or_default(),
+            ),
             ("pg-service", "Service name", String::new()),
             (
                 "pg-passfile",
@@ -382,6 +396,21 @@ impl Form {
                 data.driver_options.load_balance_hosts.unwrap_or_default(),
             ),
             ("mysql-mode", "SQL mode (comma separated)", String::new()),
+            ("redis-connect", "Connect timeout (ms)", String::new()),
+            ("redis-command", "Command timeout (ms)", String::new()),
+            ("redis-client", "Client name", String::new()),
+            ("ch-connect", "Connect timeout (ms)", String::new()),
+            ("ch-query", "Query timeout (ms)", String::new()),
+            ("ch-browse", "Browse timeout (ms)", String::new()),
+            (
+                "ch-compression",
+                "Compression (none, gzip, lz4, zstd)",
+                String::new(),
+            ),
+            ("sql-connect", "Login timeout (ms)", String::new()),
+            ("sql-query", "Query timeout (ms)", String::new()),
+            ("sql-packet", "Packet size (bytes)", String::new()),
+            ("sql-workstation", "Workstation ID", String::new()),
             ("mysql-connect", "Connect timeout (ms)", String::new()),
             ("mysql-statement", "Statement timeout (ms)", String::new()),
             ("mysql-idle", "Idle timeout (seconds)", String::new()),
@@ -774,6 +803,8 @@ impl Form {
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
                 ssl_negotiation: optional("pg-negotiation"),
+                ssl_min_protocol_version:optional("pg-min-protocol"),
+                ssl_max_protocol_version:optional("pg-max-protocol"),
                 passfile:match (self.toggles.pg_passfile,optional("pg-passfile")){
                     (true, Some(path))=>Some(path),
                     (true,None)=>return Err("Choose a PostgreSQL password file".into()),
