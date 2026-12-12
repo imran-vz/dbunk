@@ -101,6 +101,7 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
             if pairs
                 .as_chunks::<2>()
                 .0
+                .iter()
                 .any(|pair| pair[0].is_empty() || pair[0].contains(&0))
             {
                 return Err(PARAMS);
