@@ -34,7 +34,7 @@ fn repertoires<'a>(
         }
         let set = sets.entry(&column.charset).or_default();
         for text in change.rows.iter().filter_map(|row| row[index].as_deref()) {
-            set.include(text)?;
+            set.include(text, &column.charset)?;
         }
     }
     if let Action::Update { values } = &change.action {
@@ -44,7 +44,7 @@ fn repertoires<'a>(
                 .get(&change.columns[*index])
                 .ok_or_else(|| refuse(STALE))?;
             if let (Some(set), Some(text)) = (sets.get_mut(column.charset.as_str()), value) {
-                set.include(text)?;
+                set.include(text, &column.charset)?;
             }
         }
     }

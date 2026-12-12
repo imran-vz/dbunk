@@ -95,6 +95,10 @@ fn legacy_write_preflight_checks_new_values_and_only_their_column_encoding() {
     };
     // An expression in an unrelated UTF-8 column is not narrowed.
     assert!(super::repertoires(&target, &edit).unwrap().is_empty());
+    target.columns.get_mut("s`tr").unwrap().charset = "gb18030".into();
+    assert!(super::repertoires(&target, &edit)
+        .unwrap()
+        .contains_key("gb18030"));
     target.columns.get_mut("s`tr").unwrap().charset = "latin1".into();
     assert!(super::repertoires(&target, &edit).is_err());
     edit.action = Action::Update {

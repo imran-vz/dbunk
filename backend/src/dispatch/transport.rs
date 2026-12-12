@@ -81,15 +81,13 @@ pub(crate) fn mysql_legacy_charset(name: &str) -> bool {
             | "tis620"
             | "macce"
             | "macroman"
-            | "big5"
-            | "cp932"
-            | "eucjpms"
-            | "euckr"
-            | "gb18030"
-            | "gb2312"
-            | "gbk"
-            | "sjis"
-            | "ujis"
+    ) || mysql_multibyte_legacy(name)
+}
+
+pub(crate) fn mysql_multibyte_legacy(name: &str) -> bool {
+    matches!(
+        name,
+        "big5" | "cp932" | "eucjpms" | "euckr" | "gb18030" | "gb2312" | "gbk" | "sjis" | "ujis"
     )
 }
 

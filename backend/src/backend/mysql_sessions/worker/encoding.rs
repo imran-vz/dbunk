@@ -69,7 +69,7 @@ impl Legacy {
 
     pub(super) async fn enter(&self, db: &mut MySqlConnection, sql: &str) -> Result<(), Failure> {
         let mut chars = Repertoire::default();
-        chars.include(sql)?;
+        chars.include(sql, &self.charset)?;
         chars.verify(db, &self.charset).await?;
         match self.activate(db).await {
             Err(error @ Failure::Request(_)) => {
@@ -94,9 +94,13 @@ impl Legacy {
 pub(super) struct Repertoire(BTreeSet<char>);
 
 impl Repertoire {
-    pub(super) fn include(&mut self, text: &str) -> Result<(), Failure> {
+    pub(super) fn include(&mut self, text: &str, charset: &str) -> Result<(), Failure> {
+        let multi = crate::dispatch::transport::mysql_multibyte_legacy(charset);
         for ch in text.chars().filter(|c| !c.is_ascii()) {
             self.0.insert(ch);
+            if !multi && self.0.len() > 256 {
+                return Err(refuse(LOSS));
+            }
             if self.0.len() > 65536 {
                 return Err(refuse(
                     "Split the batch to check up to 65,536 distinct non-ASCII characters at a time",
