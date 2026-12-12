@@ -453,6 +453,25 @@ async fn connect_options_apply_defaults_and_leave_server_session_settings_alone(
 }
 
 #[tokio::test]
+async fn clear_password_plugin_requires_verified_server_identity() {
+    use crate::MySqlTlsMode::*;
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.options.mysql_clear_password = true;
+    for mode in [Disabled, Preferred, Required, VerifyCa] {
+        mysql.options.mysql_tls = Some(mode);
+        assert!(connect_options(&mysql).await.is_err());
+    }
+    mysql.options.mysql_tls = Some(VerifyIdentity);
+    assert!(connect_options(&mysql).await.is_ok());
+    mysql.options.mysql_socket = Some("/tmp/test.sock".into());
+    assert!(connect_options(&mysql).await.is_err());
+}
+
+#[tokio::test]
 async fn mysql_socket_and_text_settings_are_checked_before_connecting() {
     let StoredConnection::MySQL(mut mysql) =
         stored(Environment::Development, SafeMode::Inherit, false)

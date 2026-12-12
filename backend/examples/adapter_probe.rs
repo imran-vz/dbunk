@@ -438,6 +438,7 @@ async fn main() -> Result<(), String> {
     if kind == "mysql-verified" {
         extra["ssl"] = json!(true);
         extra["options"]["mysqlTls"] = json!("verify-identity");
+        extra["options"]["mysqlClearPassword"] = json!(true);
     }
     if let Ok(ca) = env::var("DBUNK_CA") {
         if !kind.starts_with("postgres") {

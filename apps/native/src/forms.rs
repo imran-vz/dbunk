@@ -1080,6 +1080,9 @@ impl Form {
             }
             FormAction::MySqlTls(mode) => {
                 self.toggles.mysql_tls = Some(mode);
+                if mode != MySqlTlsMode::VerifyIdentity {
+                    self.toggles.mysql_clear_password = false;
+                }
                 cx.notify();
                 return;
             }

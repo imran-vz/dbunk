@@ -210,6 +210,9 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
             }
             let port = if c.port == 0 { 3306 } else { c.port };
             let mode = super::transport::mysql_mode(c)?;
+            if c.options.mysql_clear_password {
+                return Err("Use the native MySQL session for mysql_clear_password".into());
+            }
             if c.options.mysql_hosts.is_some()
                 || super::transport::mysql_selects_peer(&c.options)?
                 || c.options

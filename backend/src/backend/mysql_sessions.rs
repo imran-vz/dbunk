@@ -787,6 +787,7 @@ async fn connect_options(
                 .parse::<MySqlSslMode>()
                 .map_err(|error| error.to_string())?,
         )
+        .enable_cleartext_plugin(connection.options.mysql_clear_password)
         .timezone(connection.options.mysql_time_zone.clone())
         .pipes_as_concat(false)
         .no_engine_substitution(false)

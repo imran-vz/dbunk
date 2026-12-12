@@ -701,6 +701,7 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.cipher_raw_key != b.cipher_raw_key
             || a.mysql_socket != b.mysql_socket
             || a.mysql_tls != b.mysql_tls
+            || a.mysql_clear_password != b.mysql_clear_password
             || a.aad_token != b.aad_token
             || a.sql_kerberos != b.sql_kerberos
             || a.sql_azure_cli != b.sql_azure_cli

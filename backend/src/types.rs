@@ -522,6 +522,7 @@ pub struct AdapterOptions {
     pub mysql_socket: Option<String>,
     pub mysql_hosts: Option<String>,
     pub mysql_balance_hosts: bool,
+    pub mysql_clear_password: bool,
     pub mysql_target: Option<String>,
     pub mysql_sql_mode: Option<String>,
     pub mysql_lock_wait_secs: Option<u32>,

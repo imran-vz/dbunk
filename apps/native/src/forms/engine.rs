@@ -28,6 +28,7 @@ pub(super) enum Toggle {
     PgTicket,
     PgPassfile,
     BalanceMySql,
+    ClearPasswordMySql,
     SqlStrict,
     AlwaysEncrypted,
     CqlBundle,
@@ -53,6 +54,7 @@ pub(super) enum Toggle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Toggles {
     pub(super) mysql_balance: bool,
+    pub(super) mysql_clear_password: bool,
     pub(super) mysql_tls: Option<MySqlTlsMode>,
     mysql_ssl: bool,
     pub(super) https: bool,
@@ -87,6 +89,7 @@ impl Default for Toggles {
     fn default() -> Self {
         Self {
             mysql_balance: false,
+            mysql_clear_password: false,
             mysql_tls: None,
             mysql_ssl: true,
             https: false,
@@ -125,6 +128,7 @@ impl Toggles {
         match settings {
             DevelopmentEngineConnection::MySQL(c) => {
                 toggles.mysql_balance = c.options.mysql_balance_hosts;
+                toggles.mysql_clear_password = c.options.mysql_clear_password;
                 toggles.mysql_tls = c.options.mysql_tls;
                 toggles.mysql_ssl = c.ssl;
             }
@@ -193,6 +197,7 @@ impl Toggles {
             Toggle::RedisVerify => self.redis_verify,
             Toggle::RedisResp3 => self.redis_resp3,
             Toggle::BalanceMySql => self.mysql_balance,
+            Toggle::ClearPasswordMySql => self.mysql_clear_password,
             Toggle::PgTicket => self.pg_ticket,
             Toggle::PgPassfile => self.pg_passfile,
             Toggle::AlwaysEncrypted => self.always_encrypted,
@@ -226,6 +231,10 @@ impl Toggles {
             Toggle::RedisVerify => self.redis_verify = value,
             Toggle::RedisResp3 => self.redis_resp3 = value,
             Toggle::BalanceMySql => self.mysql_balance = value,
+            Toggle::ClearPasswordMySql => {
+                self.mysql_clear_password =
+                    value && self.mysql_mode() == MySqlTlsMode::VerifyIdentity
+            }
             Toggle::PgTicket => {
                 self.pg_ticket = value;
                 if value {
@@ -812,6 +821,7 @@ pub(super) fn input(
         mysql_hosts: optional("mysql-hosts"),
         mysql_target: optional("mysql-target"),
         mysql_balance_hosts: engine == Engine::MySql && toggles.mysql_balance,
+        mysql_clear_password: engine == Engine::MySql && toggles.mysql_clear_password,
         redis_cluster: engine == Engine::Redis && toggles.redis_cluster,
         redis_sentinel_user: optional("sentinel-user"),
         clickhouse_native: engine == Engine::ClickHouse && toggles.clickhouse_native,
@@ -1165,6 +1175,7 @@ mod tests {
             https: true,
             redis_tls: true,
             mysql_tls: Some(MySqlTlsMode::VerifyIdentity),
+            mysql_clear_password: true,
             foreign_keys: Some(true),
             ..Toggles::default()
         };
@@ -1234,6 +1245,7 @@ mod tests {
                 (engine == Engine::Sqlite).then_some(0)
             );
             assert_eq!(options.mysql_tls.is_some(), engine == Engine::MySql);
+            assert_eq!(options.mysql_clear_password, engine == Engine::MySql);
             assert_eq!(options.mysql_charset.is_some(), engine == Engine::MySql);
             assert_eq!(
                 options.max_memory_usage.is_some(),

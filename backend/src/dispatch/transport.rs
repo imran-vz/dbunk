@@ -201,6 +201,10 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
     let mode = options
         .mysql_tls
         .unwrap_or(if connection.ssl { Preferred } else { Disabled });
+    // The plugin sends the password or login token verbatim inside TLS.
+    if options.mysql_clear_password && (mode != VerifyIdentity || options.mysql_socket.is_some()) {
+        return Err("mysql_clear_password requires TCP and Verify identity".into());
+    }
     if let Some(name) = options.server_name.as_deref() {
         if mode == Disabled || rustls_pki_types::ServerName::try_from(name).is_err() {
             return Err("A MySQL TLS server name requires TLS and a valid DNS name or IP".into());

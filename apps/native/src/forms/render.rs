@@ -792,6 +792,16 @@ impl Form {
                         cx,
                     ))
                     .child(hint("Target selects a server. Read-only controls writes."));
+                if self.toggles.mysql_mode() == MySqlTlsMode::VerifyIdentity {
+                    driver = driver
+                        .child(self.button(
+                            "Allow mysql_clear_password",
+                            FormAction::EngineToggle(engine::Toggle::ClearPasswordMySql),
+                            self.toggles.mysql_clear_password,
+                            cx,
+                        ))
+                        .child(hint("Sends the password or token inside verified TLS."));
+                }
             }
             if engine == Engine::Cassandra && !self.toggles.cql_bundle {
                 driver = driver.child(self.button(

@@ -549,6 +549,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         || (engine != E::MySQL
             && (o.mysql_hosts.is_some()
                 || o.mysql_balance_hosts
+                || o.mysql_clear_password
                 || o.mysql_target.is_some()
                 || o.mysql_tls.is_some()
                 || o.mysql_socket.is_some()
