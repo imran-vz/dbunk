@@ -20,7 +20,7 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
     if change.rows.is_empty() || change.rows.len() > max_rows {
         return Err(format!("Review between 1 and {max_rows} rows at a time"));
     }
-    if matches!(change.action, RowsAction::Insert)
+    if matches!(change.action, RowsAction::Insert | RowsAction::UpdateEach { .. })
         && change.rows.len().saturating_mul(change.columns.len()) > IMPORT_CELLS
     {
         return Err("Review up to 100,000 cells at once".into());
@@ -34,7 +34,10 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
     {
         return Err("Each row must match the named columns".into());
     }
-    if let RowsAction::Update { values } = &change.action {
+    if matches!(&change.action, RowsAction::UpdateEach { rows } if rows.len() != change.rows.len()) {
+        return Err("Match one set of replacements to each selected row".into());
+    }
+    for values in change.action.updates() {
         if values.is_empty() || values.len() > change.columns.len() {
             return Err("Choose at least one column to update".into());
         }
@@ -43,8 +46,8 @@ pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
             if *i >= change.columns.len() || !targets.insert(*i) {
                 return Err("Update each column at most once".into());
             }
-            if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE) {
-                return Err("A grid value exceeds 64 KiB".into());
+            if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE || v.contains('\0')) {
+                return Err("A grid value exceeds 64 KiB or contains NUL".into());
             }
         }
     }
@@ -91,7 +94,7 @@ impl<'a> Projection<'a> {
             }
             columns.push((quote(name), spec));
         }
-        if let RowsAction::Update { values } = &change.action {
+        for values in change.action.updates() {
             for (i, _) in values {
                 let (_, spec) = columns.get(*i).ok_or(STALE)?;
                 if !spec.writable || spec.key.is_some() {
@@ -216,6 +219,7 @@ impl<'a> Projection<'a> {
         row: &[Option<String>],
         keys: &str,
         values: &[(usize, Option<String>)],
+        guard_all: bool,
     ) -> Result<Option<String>, String> {
         let mut assignments = Vec::new();
         let mut guards = Vec::new();
@@ -234,18 +238,25 @@ impl<'a> Projection<'a> {
                 }
                 guarded_existing = true;
             }
-            let guard = compare(spec, self.tds, name, old)?;
-            size += name.len() + new.len() + guard.len();
+            if !guard_all {
+                let guard = compare(spec, self.tds, name, old)?;
+                size += guard.len();
+                guards.push(guard);
+            }
+            size += name.len() + new.len();
             if size > MAX_SQL {
                 return Err(TOO_LARGE.into());
             }
             assignments.push(format!("{name} = {new}"));
-            guards.push(guard);
         }
         if assignments.is_empty() {
             return Ok(None);
         }
-        if !self.tds && !guarded_existing {
+        if guard_all {
+            // A comparison can match on columns other than the primary key.
+            // Include their original values even if they aren't being edited.
+            guards = self.original_guards(row)?;
+        } else if !self.tds && !guarded_existing {
             // IF col = null alone can recreate a deleted row. Require an
             // existing regular cell from this specific clustering row too.
             let guard = self
@@ -260,10 +271,11 @@ impl<'a> Projection<'a> {
                 })
                 .ok_or("Cannot safely edit a missing Cassandra value. Use the query editor")?;
             guards.push(guard);
-        }
-        for ((name, spec), cell) in self.columns.iter().zip(row) {
-            if spec.row_version {
-                guards.push(compare(spec, self.tds, name, cell.as_deref())?);
+        } else if self.tds {
+            for ((name, spec), cell) in self.columns.iter().zip(row) {
+                if spec.row_version {
+                    guards.push(compare(spec, self.tds, name, cell.as_deref())?);
+                }
             }
         }
         let prefix = if self.tds { "UPDATE TOP (1)" } else { "UPDATE" };
@@ -271,7 +283,7 @@ impl<'a> Projection<'a> {
         Ok(Some(self.guarded(&sql, keys, guards)))
     }
 
-    fn delete(&self, row: &[Option<String>], keys: &str) -> Result<String, String> {
+    fn original_guards(&self, row: &[Option<String>]) -> Result<Vec<String>, String> {
         let mut guards = Vec::new();
         let mut size = 0;
         let mut has_value = false;
@@ -280,7 +292,7 @@ impl<'a> Projection<'a> {
                 continue;
             }
             if !spec.writable && !spec.row_version {
-                return Err("Cannot verify every non-key column before deletion".into());
+                return Err("Cannot verify every non-key column before this change".into());
             }
             has_value |= cell.is_some();
             let guard = compare(spec, self.tds, name, cell.as_deref())?;
@@ -293,6 +305,11 @@ impl<'a> Projection<'a> {
         if !self.tds && !guards.is_empty() && !has_value {
             return Err("Cannot distinguish an absent Cassandra row from an all-NULL row".into());
         }
+        Ok(guards)
+    }
+
+    fn delete(&self, row: &[Option<String>], keys: &str) -> Result<String, String> {
+        let guards = self.original_guards(row)?;
         let prefix = if self.tds {
             "DELETE TOP (1) FROM"
         } else {
@@ -358,7 +375,8 @@ pub(super) fn render(
             .keys(row, matches!(change.action, RowsAction::Insert))
             .map_err(at_row)?;
         let statement = match &change.action {
-            RowsAction::Update { values } => table.update(row, &keys, values),
+            RowsAction::Update { values } => table.update(row, &keys, values, false),
+            RowsAction::UpdateEach { rows } => table.update(row, &keys, &rows[i], true),
             RowsAction::Insert => table.insert(row, &keys).map(Some),
             RowsAction::Delete => table.delete(row, &keys).map(Some),
         };

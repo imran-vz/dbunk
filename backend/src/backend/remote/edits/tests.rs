@@ -181,6 +181,54 @@ fn updates_keep_original_row_numbers_and_guard_every_changed_value() {
 }
 
 #[test]
+fn matched_rows_keep_distinct_assignments_and_guard_unchanged_columns() {
+    let mut edit: RowsChange = change().into();
+    edit.columns.push("quantity".into());
+    edit.rows[0].push(Some("4".into()));
+    edit.rows.push(vec![
+        Some("east".into()),
+        Some("43".into()),
+        Some("west".into()),
+        Some("8".into()),
+    ]);
+    edit.action = RowsAction::UpdateEach {
+        rows: vec![vec![(0, Some("first".into()))], vec![(3, Some("9".into()))]],
+    };
+    let (sql, statements) = plan::render(Cassandra, &cql_columns(), &edit).unwrap();
+    let first = &sql[statements[0].span.clone()];
+    let second = &sql[statements[1].span.clone()];
+    assert!(first.contains(r#"SET "name" = 'first'"#));
+    assert!(first.ends_with(r#"IF "name" = 'O''Brien ' AND "quantity" = 4;"#));
+    assert!(second.contains(r#"SET "quantity" = 9"#));
+    assert!(second.ends_with(r#"IF "name" = 'east' AND "quantity" = 8;"#));
+
+    let mut quantity = sql_columns().columns.remove("name").unwrap();
+    quantity.ty = "smallint".into();
+    let mut shape = sql_columns();
+    shape.columns.insert("quantity".into(), quantity);
+    let (sql, statements) = plan::render(SqlServer, &shape, &edit).unwrap();
+    let first = &sql[statements[0].span.clone()];
+    let second = &sql[statements[1].span.clone()];
+    assert!(first.contains("SET [name] = N'first'"));
+    assert!(first.contains("[id] = 42 AND"));
+    assert!(first.contains("[quantity] = 4"));
+    assert!(second.contains("SET [quantity] = 9"));
+    assert!(second.contains("[id] = 43 AND"));
+    assert!(second.contains("CONVERT(varbinary(max), N'east')"));
+
+    shape.columns.get_mut("name").unwrap().writable = false;
+    edit.rows.remove(0);
+    assert!(plan::validate_bounds(&edit).is_err());
+    edit.action = RowsAction::UpdateEach {
+        rows: vec![vec![(3, Some("9".into()))]],
+    };
+    assert!(plan::render(SqlServer, &shape, &edit).is_err());
+    edit.rows[0][0] = None;
+    edit.rows[0][3] = None;
+    assert!(plan::render(Cassandra, &cql_columns(), &edit).is_err());
+}
+
+#[test]
 fn sql_insert_omits_generated_columns_and_cannot_split_literal_text() {
     let mut edit: RowsChange = change().into();
     edit.action = RowsAction::Insert;

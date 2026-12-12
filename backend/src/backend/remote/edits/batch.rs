@@ -9,15 +9,7 @@ use tokio::{
     time::{Duration, Instant},
 };
 
-pub enum RowsAction {
-    /// Each (column index, new value) is applied to every selected row.
-    Update {
-        values: Vec<(usize, Option<String>)>,
-    },
-    /// The named columns are the insert projection. Omit generated columns.
-    Insert,
-    Delete,
-}
+pub use crate::backend::grid_changes::Action as RowsAction;
 
 pub struct RowsChange {
     pub database: String,
@@ -111,10 +103,12 @@ impl RowsOutcome {
 
 fn command(engine: DatabaseEngine, action: &RowsAction) -> &'static str {
     match (engine, action) {
-        (DatabaseEngine::SqlServer, RowsAction::Update { .. }) => "sql_server_cell_edit",
+        (DatabaseEngine::SqlServer, RowsAction::Update { .. } | RowsAction::UpdateEach { .. }) => {
+            "sql_server_cell_edit"
+        }
         (DatabaseEngine::SqlServer, RowsAction::Insert) => "sql_server_insert_rows",
         (DatabaseEngine::SqlServer, RowsAction::Delete) => "sql_server_delete_rows",
-        (_, RowsAction::Update { .. }) => "cassandra_cell_edit",
+        (_, RowsAction::Update { .. } | RowsAction::UpdateEach { .. }) => "cassandra_cell_edit",
         (_, RowsAction::Insert) => "cassandra_insert_rows",
         (_, RowsAction::Delete) => "cassandra_delete_rows",
     }
