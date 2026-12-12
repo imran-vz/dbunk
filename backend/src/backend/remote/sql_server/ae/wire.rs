@@ -35,6 +35,17 @@ pub(super) async fn login(
     ];
     let valid_login = match fields[14] {
         "sql" => !fields[3].trim().is_empty(),
+        "gss" => {
+            let name = if fields[5].is_empty() {
+                fields[0]
+            } else {
+                fields[5]
+            };
+            fields[3].is_empty()
+                && fields[4].is_empty()
+                && super::super::auth::fqdn(name)
+                && fields[1].parse::<u16>().is_ok_and(|port| port != 0)
+        }
         "token" => {
             fields[3].is_empty()
                 && !fields[4].is_empty()
@@ -151,6 +162,7 @@ async fn tag(
         b"KEYSTORE" => "Check the Always Encrypted keystore, password and trusted alias",
         b"TLS" => "SQL Server TLS failed. Check the server name and certificate",
         b"LOGIN" => "SQL Server JDBC login failed. Check the server and credentials",
+        b"KERBEROS" => "SQL Server Kerberos login failed. Check your ticket, service name and JDK native GSS support",
         b"PARAMETER" => "Check the Always Encrypted parameter types, values and column encryption",
         b"QUERY" => "SQL Server JDBC statement failed. Check the outcome before retrying",
         b"LIMIT" => {

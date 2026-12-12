@@ -56,14 +56,9 @@ fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), 
         }
         return Ok(());
     }
-    if !endpoint.tls
-        || !endpoint.verify
-        || endpoint.sql_kerberos
-        || endpoint.sql_azure_redirect
-        || instance.is_some()
-    {
+    if !endpoint.tls || !endpoint.verify || endpoint.sql_azure_redirect || instance.is_some() {
         return Err(
-            "Always Encrypted requires direct SQL or Entra login with a fixed port and verified TLS, without redirection".into(),
+            "Always Encrypted requires a direct connection with a fixed port and verified TLS, without redirection".into(),
         );
     }
     if endpoint.aad_token && !endpoint.user.is_empty() {

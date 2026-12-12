@@ -558,12 +558,7 @@ impl Form {
                 (engine::Toggle::SqlStrict, "Strict encryption (TDS 8.0)"),
                 (engine::Toggle::AlwaysEncrypted, "Always Encrypted"),
             ] {
-                if self.toggles.always_encrypted
-                    && matches!(
-                        toggle,
-                        engine::Toggle::Kerberos | engine::Toggle::AzureRedirect
-                    )
-                {
+                if self.toggles.always_encrypted && toggle == engine::Toggle::AzureRedirect {
                     continue;
                 }
                 endpoint = endpoint.child(div().col_span(2).child(self.button(

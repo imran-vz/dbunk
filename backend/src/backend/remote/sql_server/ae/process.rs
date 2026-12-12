@@ -182,22 +182,35 @@ async fn java_home() -> Result<std::path::PathBuf, String> {
         .map_err(str::to_owned)
 }
 
-pub(super) async fn launcher() -> Result<Command, String> {
+pub(super) async fn launcher(kerberos: bool) -> Result<Command, String> {
     #[cfg(target_os = "macos")]
     {
-        let mut command = runtime();
+        let mut command = runtime(kerberos);
         command.env("JAVA_HOME", java_home().await?);
         Ok(command)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Ok(runtime())
+        if kerberos {
+            return Err("SQL Server Kerberos requires macOS".into());
+        }
+        Ok(runtime(false))
     }
 }
 
-pub(super) fn runtime() -> Command {
+pub(super) fn runtime(kerberos: bool) -> Command {
     let mut command = Command::new("/usr/bin/java");
     command.env_clear();
+    if kerberos {
+        // OpenJDK consults the system GSS provider, never a profile-provided
+        // library or ticket cache. Keep the JVM's interactive login disabled.
+        command.args([
+            "-Dsun.security.jgss.native=true",
+            "-Dsun.security.jgss.lib=/System/Library/Frameworks/GSS.framework/GSS",
+            "-Dsun.security.jgss.mechanism=1.2.840.113554.1.2.2",
+            "-Djavax.security.auth.useSubjectCredsOnly=true",
+        ]);
+    }
     // Restrict class loading and prevent diagnostic files containing query
     // or key material. No shell, profile-derived arguments or inherited JVM options.
     command

@@ -16,6 +16,9 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.LogManager;
 import javax.net.SocketFactory;
+import org.ietf.jgss.GSSCredential;
+import org.ietf.jgss.GSSManager;
+import org.ietf.jgss.Oid;
 
 public final class AlwaysEncrypted {
     private static final int MAX = 16 * 1024 * 1024;
@@ -106,6 +109,19 @@ public final class AlwaysEncrypted {
             check(user.isEmpty() && !credential.isEmpty()
                     && credential.chars().allMatch(c -> c >= 33 && c <= 126));
             p.setProperty("accessToken", credential);
+        } else if (method.equals("gss")) {
+            check(user.isEmpty() && credential.isEmpty());
+            check(System.getProperty("os.name").startsWith("Mac")
+                    && Boolean.getBoolean("sun.security.jgss.native")
+                    && "/System/Library/Frameworks/GSS.framework/GSS".equals(
+                            System.getProperty("sun.security.jgss.lib")));
+            check(name.length() <= 128 && name.contains(".")
+                    && name.matches("[a-zA-Z0-9.-]+") && !name.contains(".."));
+            p.setProperty("integratedSecurity", "true");
+            p.setProperty("authenticationScheme", "JavaKerberos");
+            // The authenticated TLS name is also the Kerberos target. Do not
+            // let reverse DNS or a server-provided redirect select a principal.
+            p.setProperty("serverSpn", "MSSQLSvc/" + name + ":" + port);
         } else {
             check(method.equals("sql") && !user.isBlank());
             p.setProperty("user", user);
@@ -237,6 +253,7 @@ public final class AlwaysEncrypted {
         Properties props = settings(host, port, database, user, credential,
                                     name.isEmpty() ? host : name, strict, app, intent, method);
         Path roots = null;
+        GSSCredential ticket = null;
         try {
             configureEnclave(props, hgs);
             loader.vault = store.equals("AZURE_KEY_VAULT");
@@ -272,6 +289,17 @@ public final class AlwaysEncrypted {
                 .invoke(null, Map.of(host + ":" + port, List.of(alias)));
             Driver driver = (Driver) loader.loadClass(JDBC + "Driver").getConstructor().newInstance();
             failure = "LOGIN";
+            if (method.equals("gss")) {
+                failure = "KERBEROS";
+                // Driver 13.6.3 only honors useDefaultGSSCredential on
+                // Windows. An explicit initiator credential selects the
+                // nondelegating, mutually authenticated GSS path on macOS.
+                Oid kerberos = new Oid("1.2.840.113554.1.2.2");
+                ticket = GSSManager.getInstance().createCredential(null,
+                        GSSCredential.DEFAULT_LIFETIME, kerberos, GSSCredential.INITIATE_ONLY);
+                check(ticket != null && ticket.getRemainingInitLifetime(kerberos) > 0);
+                props.put("gsscredential", ticket);
+            }
             Connection db = driver.connect("jdbc:sqlserver://", props);
             check(db != null && SingleSocket.opened.get());
             failure = "DRIVER";
@@ -282,7 +310,11 @@ public final class AlwaysEncrypted {
         } finally {
             Arrays.fill(secret, '\0');
             props.clear();
-            if (roots != null) Files.deleteIfExists(roots);
+            try {
+                if (ticket != null) ticket.dispose();
+            } finally {
+                if (roots != null) Files.deleteIfExists(roots);
+            }
         }
     }
 

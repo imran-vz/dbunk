@@ -260,7 +260,6 @@ impl Toggles {
                 if value {
                     self.sql_tls = true;
                     self.sql_verify = true;
-                    self.kerberos = false;
                     self.azure_redirect = false;
                 }
             }
@@ -1321,8 +1320,9 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_columns_can_use_each_entra_login_without_changing_identity() {
+    fn encrypted_columns_preserve_ticket_or_entra_login_in_either_order() {
         for method in [
+            Toggle::Kerberos,
             Toggle::AzureCli,
             Toggle::EntraToken,
             Toggle::ManagedIdentity,
@@ -1332,11 +1332,13 @@ mod tests {
                 [Toggle::AlwaysEncrypted, method],
             ] {
                 let mut toggles = Toggles::default();
+                toggles.flip(Toggle::AzureRedirect);
                 for toggle in order {
                     toggles.flip(toggle);
                 }
                 assert!(toggles.always_encrypted && toggles.get(method));
                 assert!(toggles.sql_tls && toggles.sql_verify);
+                assert!(!toggles.azure_redirect);
                 assert_eq!(
                     toggles.shows(Engine::SqlServer, "password"),
                     method == Toggle::EntraToken

@@ -48,12 +48,13 @@ fn snapshot_is_private_pinned_and_removed_on_drop() {
 
 #[test]
 fn launcher_uses_bundled_code_and_an_owned_child() {
-    let command = process::runtime();
+    let command = process::runtime(false);
     assert!(command.get_kill_on_drop());
     let java = command.as_std();
     assert_eq!(java.get_program(), "/usr/bin/java");
     assert_eq!(java.get_envs().count(), 0);
     let args: Vec<_> = java.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    assert!(!args.iter().any(|arg| arg.contains("jgss")));
     assert!(args.ends_with(&[
         "-cp",
         "mssql-jdbc.jar",
@@ -61,6 +62,83 @@ fn launcher_uses_bundled_code_and_an_owned_child() {
         "17",
         "AlwaysEncrypted.java"
     ]));
+}
+
+#[test]
+fn encrypted_kerberos_binds_the_verified_tcp_identity_before_requesting_a_ticket() {
+    use super::super::{tests::azure_endpoint, validate};
+    let mut profile = azure_endpoint();
+    profile.sql_azure_redirect = false;
+    profile.sql_kerberos = true;
+    profile.sql_keystore = Some("/tmp/dbunk-test.jks".into());
+    profile.sql_keystore_sha256 = Some("ab".repeat(32));
+    profile.sql_key_alias = Some("test".into());
+    profile.host = "127.0.0.1".into();
+    profile.port = 1444;
+    assert!(validate(&profile).is_err());
+    profile.server_name = Some("service.example.test".into());
+    assert_eq!(validate(&profile).is_ok(), cfg!(target_os = "macos"));
+    profile.sql_strict = true;
+    assert_eq!(validate(&profile).is_ok(), cfg!(target_os = "macos"));
+    profile.password = "other".into();
+    assert!(validate(&profile).is_err());
+    profile.password.clear();
+    profile.aad_token = true;
+    assert!(validate(&profile).is_err());
+    profile.aad_token = false;
+    profile.verify = false;
+    profile.sql_strict = false;
+    assert!(validate(&profile).is_err());
+    profile.verify = true;
+    profile.host = r"service.example.test\instance".into();
+    profile.port = 1433;
+    assert!(validate(&profile).is_err());
+}
+
+#[tokio::test]
+async fn ticket_login_sends_no_database_secret_and_rejects_ambiguous_principals() {
+    let command = process::runtime(true);
+    let java = command.as_std();
+    assert_eq!(java.get_envs().count(), 0);
+    assert!(java
+        .get_args()
+        .any(|arg| arg == "-Dsun.security.jgss.lib=/System/Library/Frameworks/GSS.framework/GSS"));
+    let mut fields = [""; 15];
+    fields[0] = "127.0.0.1";
+    fields[1] = "1444";
+    fields[5] = "service.example.test";
+    fields[14] = "gss";
+    let mut sent = Vec::new();
+    wire::login(&mut sent, &mut &b"K"[..], fields)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for field in fields {
+        string(&mut expected, field);
+    }
+    assert_eq!(sent, expected);
+    for (index, value) in [
+        (3, "user"),
+        (4, "password"),
+        (1, "0"),
+        (5, ""),
+        (5, "bad@realm.example"),
+        (5, "alias.example:1444"),
+    ] {
+        let mut invalid = fields;
+        invalid[index] = value;
+        sent.clear();
+        assert!(wire::login(&mut sent, &mut &b"K"[..], invalid)
+            .await
+            .is_err());
+        assert!(sent.is_empty());
+    }
+    let mut denied = vec![b'E'];
+    string(&mut denied, "KERBEROS");
+    let message = wire::login(&mut sent, &mut denied.as_slice(), fields)
+        .await
+        .unwrap_err();
+    assert!(message.contains("Kerberos"));
 }
 
 #[tokio::test]
