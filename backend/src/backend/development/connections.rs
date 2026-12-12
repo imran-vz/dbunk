@@ -69,6 +69,8 @@ pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_negotiation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,
@@ -1161,6 +1163,7 @@ impl DevelopmentPostgresConnection {
             driver_options: DevelopmentDriverOptions {
                 alternate_hosts: options.alternate_hosts,
                 channel_binding: options.channel_binding,
+                ssl_negotiation: options.ssl_negotiation,
                 kerberos_service: options.kerberos_service,
                 target_session_attrs: options.target_session_attrs,
                 load_balance_hosts: options.load_balance_hosts,
@@ -1246,6 +1249,7 @@ impl DevelopmentPostgresConnection {
                 tls_name_override: false,
                 alternate_hosts: self.driver_options.alternate_hosts,
                 channel_binding: self.driver_options.channel_binding,
+                ssl_negotiation: self.driver_options.ssl_negotiation,
                 kerberos_service: self.driver_options.kerberos_service,
                 target_session_attrs: self.driver_options.target_session_attrs,
                 load_balance_hosts: self.driver_options.load_balance_hosts,

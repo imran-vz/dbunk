@@ -355,10 +355,11 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 14] = [
+pub(super) const POSTGRES_ONLY: [&str; 15] = [
     "pg-kerberos",
     "pg-hosts",
     "channel-binding",
+    "pg-negotiation",
     "pg-target",
     "pg-balance",
     "application-name",

@@ -865,6 +865,8 @@ pub(crate) struct PgDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_negotiation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,

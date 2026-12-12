@@ -143,6 +143,10 @@ impl Form {
             ("server-name", parsed.tls.server_name.unwrap_or_default()),
             ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
             (
+                "pg-negotiation",
+                options.ssl_negotiation.unwrap_or_default(),
+            ),
+            (
                 "channel-binding",
                 options.channel_binding.unwrap_or_default(),
             ),
@@ -287,6 +291,7 @@ impl Form {
             ("pg-target", parsed.target_session_attrs.unwrap_or_default()),
             ("pg-balance", parsed.load_balance_hosts.unwrap_or_default()),
             ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
+            ("pg-negotiation", parsed.ssl_negotiation.unwrap_or_default()),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
             ("user", parsed.user),

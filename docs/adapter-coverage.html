@@ -18,8 +18,8 @@ li{padding-bottom:6px}ol{padding-left:21px}footer{font-size:12px;border-top:1px 
 <p>December 12, 2026 · macOS pre-alpha. Tests use temporary files and local containers. Company sign-in, managed services and production-scale workloads still need separate verification.</p>
 <table><thead><tr><th>Engine</th><th>In the app</th><th>Still missing or limited</th></tr></thead><tbody>
 <tr><th>PostgreSQL<a href="https://www.postgresql.org/docs/current/libpq-connect.html">libpq options</a></th>
-<td>Six TLS modes, certificates, SSH, Unix sockets, host selection by role, SCRAM channel binding and macOS Kerberos. URI, JDBC, libpq keyword and service import. Transactions, schema changes, plans, backup and restore.<span>TCP 5432</span></td>
-<td>Allow tries plaintext first. Kerberos requires direct, verified TLS and a dedicated session. No GSS transport encryption, full libpq service support or PL/pgSQL debugger.</td></tr>
+<td>Six TLS modes, direct TLS with PostgreSQL ALPN, certificates, SSH, Unix sockets, host selection by role, SCRAM channel binding and macOS Kerberos. URI, JDBC, libpq keyword and service import. Transactions, schema changes, plans, backup and restore.<span>TCP 5432</span></td>
+<td>Allow tries plaintext first. SQLx rejects direct TLS. Kerberos requires direct, verified TLS and a dedicated session. No GSS transport encryption, full libpq service support or PL/pgSQL debugger.</td></tr>
 <tr><th>MySQL<a href="https://dev.mysql.com/doc/refman/8.4/en/connection-options.html">Connection options</a></th>
 <td>TCP, sockets, SSH, randomized hosts, read-only or writable targets, five TLS modes and client certificates. UTF-8 charset, collation, time zone, SQL mode, isolation and lock wait. Schema editing, cancellation and InnoDB edits.<span>TCP 3306</span></td>
 <td>Preferred permits plaintext. Role checks run only at login. Seed jobs refuse role selection. No arbitrary authentication plugins or non-UTF-8 client encodings.</td></tr>

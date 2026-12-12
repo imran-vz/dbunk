@@ -604,6 +604,9 @@ async fn connection_command(
     );
     // Use conninfo instead of the environment so an older libpq must
     // reject an unsupported target rather than silently ignore the policy.
+    if spec.direct_tls() {
+        conninfo.push_str(" sslnegotiation=direct");
+    }
     if let Some(target) = target.as_deref() {
         conninfo.push_str(" target_session_attrs=");
         conninfo.push_str(target);
@@ -1444,6 +1447,33 @@ mod tests {
             .any(|arg| arg.ends_with(" target_session_attrs=standby")));
         server_one.await.unwrap();
         server_two.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tools_pass_direct_tls_in_conninfo_to_prevent_silent_fallback() {
+        let StoredConnection::PostgreSQL(mut pg) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        pg.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::VerifyFull,
+            ..Default::default()
+        });
+        pg.driver_options = Some(crate::PgDriverOptions {
+            ssl_negotiation: Some("direct".into()),
+            ..Default::default()
+        });
+        let (command, _material) = connection_command(&pg, Path::new("pg_dump")).await.unwrap();
+        let args = command.as_std().get_args().collect::<Vec<_>>();
+        assert!(args
+            .windows(2)
+            .any(|a| a[0] == "--dbname"
+                && a[1].to_str().unwrap().ends_with(" sslnegotiation=direct")));
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(k, v)| k == "PGSSLMODE" && v == Some(OsStr::new("verify-full"))));
     }
 
     #[tokio::test]

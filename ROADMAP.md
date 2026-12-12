@@ -6,7 +6,7 @@ The goal is to replace TablePlus and DBeaver for everyday work across seven engi
 
 The six tabular engines support reviewed edits and whole-table export. A grid import can review up to 10,000 rows within 1 MiB. Export compares up to 64 tables per side and suggests nullable column additions and selected PostgreSQL and SQL Server type widening. File tools compare CSV or TSV exports by key and convert them to INSERT scripts without retaining every row. Redis supports standalone sockets, Cluster routing, Sentinel primary checks and reviewed edits for RedisJSON and time-series samples.
 
-Connection options now include PostgreSQL Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with a local Java keystore, Cassandra secure connect bundles and separate SQLCipher attachment keys. Five engines have read-only tools for inspecting server state and metadata.
+Connection options now include PostgreSQL direct TLS and Kerberos, MySQL host and role selection, strict TDS 8, Always Encrypted with a local Java keystore, Cassandra secure connect bundles and separate SQLCipher attachment keys. Five engines have read-only tools for inspecting server state and metadata.
 
 Remaining work includes streaming imports beyond the grid review limit, schema synchronization for indexes and constraints, additional Redis module editors, vault and enclave providers for Always Encrypted, and wider native type support. The [disposable driver checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) cover local servers. Azure CLI, VM managed identity, enterprise Kerberos and managed deployments still need environment-specific verification.
 

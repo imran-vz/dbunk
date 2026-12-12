@@ -31,7 +31,7 @@ CASES = {
     "postgres-tls": (
         "postgres:18-alpine",
         [5432],
-        ["postgres-tls", "postgres-allow-tls"],
+        ["postgres-tls", "postgres-allow-tls", "postgres-direct"],
     ),
     "mysql-tls": ("mysql:8.4", [3306], ["mysql-verified"]),
     "mysql": (

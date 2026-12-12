@@ -770,28 +770,32 @@ async fn diagnose_startup(
         }
         Some(tls_config) => {
             let mut stream = stream;
-            let server_accepts =
-                match tokio::time::timeout(connect_timeout, stream.ssl_request()).await {
-                    Ok(Ok(accepts)) => accepts,
-                    Ok(Err(error)) => {
-                        report.fail(
-                            DiagnosisStageKind::Tls,
-                            tls_started,
-                            FailureKind::HandshakeFailed,
-                            format!("SSLRequest failed: {error}"),
-                        );
-                        return None;
-                    }
-                    Err(_) => {
-                        report.fail(
-                            DiagnosisStageKind::Tls,
-                            tls_started,
-                            FailureKind::TimedOut,
-                            "SSLRequest timed out".into(),
-                        );
-                        return None;
-                    }
-                };
+            let server_accepts = match tokio::time::timeout(
+                connect_timeout,
+                stream.negotiate_tls(spec.direct_tls()),
+            )
+            .await
+            {
+                Ok(Ok(accepts)) => accepts,
+                Ok(Err(error)) => {
+                    report.fail(
+                        DiagnosisStageKind::Tls,
+                        tls_started,
+                        FailureKind::HandshakeFailed,
+                        format!("SSLRequest failed: {error}"),
+                    );
+                    return None;
+                }
+                Err(_) => {
+                    report.fail(
+                        DiagnosisStageKind::Tls,
+                        tls_started,
+                        FailureKind::TimedOut,
+                        "SSLRequest timed out".into(),
+                    );
+                    return None;
+                }
+            };
             if !server_accepts {
                 if mode == PgTlsMode::Prefer {
                     // libpq semantics: fall back to plaintext on the same socket.
@@ -819,7 +823,9 @@ async fn diagnose_startup(
                     return None;
                 }
             } else {
-                let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
+                let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(
+                    &spec.configure_tls(tls_config),
+                ));
                 let connector =
                     match <MakeRustlsConnect as MakeTlsConnect<connect_spec::Socket>>::make_tls_connect(
                         &mut make,

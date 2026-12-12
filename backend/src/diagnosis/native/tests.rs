@@ -313,6 +313,39 @@ fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
     tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
 }
 
+#[tokio::test]
+async fn direct_tls_never_sends_startup_to_a_peer_without_postgres_alpn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = pg(
+        listener.local_addr().unwrap().port(),
+        PgTlsMode::Require,
+        5000,
+    );
+    let options = settings.driver_options.as_mut().unwrap();
+    options.ssl_negotiation = Some("direct".into());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        // This endpoint accepts TLS but deliberately offers no ALPN.
+        let mut tls = test_tls_acceptor().accept(stream).await.unwrap();
+        let mut first = [0];
+        assert!(!matches!(tls.read(&mut first).await, Ok(1)));
+    });
+    let (_cancel, receiver) = watch::channel(false);
+    let report = run(&settings, &DriverJoins::default(), receiver)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        NativeDiagnosisOutcome::Failed {
+            stage: NativeStageKind::Tls
+        }
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A synthetic TLS peer advertises both SCRAM mechanisms, then stops at the
 /// first SASL packet. This exercises the binding decision without a database.
 #[tokio::test]

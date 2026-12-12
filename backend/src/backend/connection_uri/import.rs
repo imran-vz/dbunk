@@ -97,7 +97,13 @@ impl Parameters {
             let previous = base.get(key).copied();
             let security = matches!(
                 key,
-                "sslmode" | "requiressl" | "sslrootcert" | "sslcert" | "sslkey" | "channel_binding"
+                "sslmode"
+                    | "sslnegotiation"
+                    | "requiressl"
+                    | "sslrootcert"
+                    | "sslcert"
+                    | "sslkey"
+                    | "channel_binding"
             );
             let destination = matches!(key, "host" | "hostaddr" | "port" | "user");
             let default_port = key == "port" && previous.is_none() && value == "5432";

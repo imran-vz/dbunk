@@ -316,10 +316,12 @@ async fn open<'a>(
     ),
     DedicatedError,
 > {
-    let tls_config = tls::client_config(&spec.tls).map_err(|error| DedicatedError::Tls {
-        kind: TlsFailureKind::InvalidLocalMaterial,
-        message: error.to_string(),
-    })?;
+    let tls_config = tls::client_config(&spec.tls)
+        .map(|config| config.map(|c| spec.configure_tls(c)))
+        .map_err(|error| DedicatedError::Tls {
+            kind: TlsFailureKind::InvalidLocalMaterial,
+            message: error.to_string(),
+        })?;
     let mut routes = Routes::new(spec).map_err(|_| selection_error(connect_spec::PROBE_FAILED))?;
     with_deadline(spec, async {
         let mut fallback = None;

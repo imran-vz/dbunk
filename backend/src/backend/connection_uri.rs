@@ -29,6 +29,7 @@ pub struct ParsedPostgresUri {
     pub target_session_attrs: Option<String>,
     pub load_balance_hosts: Option<String>,
     pub channel_binding: Option<String>,
+    pub ssl_negotiation: Option<String>,
     pub application_name: Option<String>,
     pub connect_timeout_ms: Option<u32>,
     pub keepalive_seconds: Option<u32>,
@@ -185,6 +186,7 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     let mut target_session_attrs = None;
     let mut load_balance_hosts = None;
     let mut channel_binding = None;
+    let mut ssl_negotiation = None;
     let mut application_name = None;
     let mut connect_timeout_ms = None;
     let mut ignored_params = Vec::new();
@@ -259,6 +261,10 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
             }
             "load_balance_hosts" => {
                 set_unique(&mut load_balance_hosts, value.into_owned())?;
+                continue;
+            }
+            "sslnegotiation" => {
+                set_unique(&mut ssl_negotiation, value.into_owned())?;
                 continue;
             }
             "channel_binding" => {
@@ -351,6 +357,7 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         }
         host = address;
     }
+    validate_negotiation(ssl_negotiation.as_deref(), tls_mode)?;
     if tls_mode == Some(DevelopmentTlsMode::Allow)
         && (server_name.is_some()
             || ignored_params
@@ -376,6 +383,7 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         load_balance_hosts,
         alternate_hosts,
         channel_binding,
+        ssl_negotiation,
         application_name: application_name.or(fallback_name),
         connect_timeout_ms,
         host,
@@ -495,6 +503,10 @@ pub fn build_postgres_uri(
     if let Some(balance) = options.load_balance_hosts.as_deref() {
         option("load_balance_hosts", balance);
     }
+    validate_negotiation(options.ssl_negotiation.as_deref(), Some(tls.mode))?;
+    if let Some(choice) = &options.ssl_negotiation {
+        option("sslnegotiation", choice);
+    }
     if let Some(binding) = options.channel_binding.as_deref() {
         if !matches!(binding, "disable" | "prefer" | "require")
             || (binding == "require"
@@ -557,6 +569,18 @@ pub fn build_postgres_uri(
                     .is_some_and(|path| !path.is_empty()),
         },
     })
+}
+
+fn validate_negotiation(
+    value: Option<&str>,
+    mode: Option<DevelopmentTlsMode>,
+) -> Result<(), UriError> {
+    use DevelopmentTlsMode::{Require, VerifyCa, VerifyFull};
+    match value {
+        None | Some("postgres") => Ok(()),
+        Some("direct") if matches!(mode, Some(Require | VerifyCa | VerifyFull)) => Ok(()),
+        _ => Err(UriError::InvalidDriverOption),
+    }
 }
 
 struct Endpoints {

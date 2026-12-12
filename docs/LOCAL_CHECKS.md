@@ -41,7 +41,7 @@ Table probes compare a source and destination, then check the proposed column ad
 
 ### Transport and authentication fixtures
 
-The `postgres-mtls`, `mysql-mtls`, `clickhouse-mtls`, `cassandra-mtls` and `redis-tls` cases require client certificates. Each probe first connects without the identity and expects rejection. It then tests the configured certificate and key. PostgreSQL also checks a plaintext-first connection with a client certificate on the TLS fallback. ClickHouse checks HTTP and TCP separately.
+The `postgres-mtls`, `mysql-mtls`, `clickhouse-mtls`, `cassandra-mtls` and `redis-tls` cases require client certificates. Each probe first connects without the identity and expects rejection. It then tests the configured certificate and key. PostgreSQL also checks a plaintext-first connection with a client certificate on the TLS fallback. The PostgreSQL TLS fixtures test direct negotiation with SCRAM channel binding. A local TLS peer that omits PostgreSQL ALPN must receive no login data. ClickHouse checks HTTP and TCP separately.
 
 - The MySQL fixture creates a second temporary server with global read-only mode enabled. It checks target selection, a missing match and a rejected login. No replication is configured.
 - The SQL Server 2022 TLS fixture tests a custom CA bundle and Always Encrypted using a new database, RSA keystore and disposable credentials. It needs macOS, a local JDK 17 or newer and the [pinned JDBC package](../backend/vendor/mssql-jdbc/DBUNK.md). The separate SQL Server 2025 fixture requires TDS 8 and checks the server-reported protocol and encryption status. Both require the SQL Server license opt-in above.

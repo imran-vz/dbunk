@@ -327,6 +327,11 @@ impl Form {
                 "Channel binding",
                 data.driver_options.channel_binding.unwrap_or_default(),
             ),
+            (
+                "pg-negotiation",
+                "TLS negotiation (postgres / direct)",
+                data.driver_options.ssl_negotiation.unwrap_or_default(),
+            ),
             ("pg-service", "Service name", String::new()),
             (
                 "pg-kerberos",
@@ -697,6 +702,7 @@ impl Form {
                 statement_timeout_ms: numeric("statement-timeout")?,
                 alternate_hosts: optional("pg-hosts"),
                 channel_binding: optional("channel-binding"),
+                ssl_negotiation: optional("pg-negotiation"),
                 kerberos_service: if self.toggles.pg_ticket {
                     Some(optional("pg-kerberos").ok_or("Enter the Kerberos service name")?)
                 } else {

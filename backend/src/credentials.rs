@@ -725,6 +725,14 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
                         .and_then(|o| o.channel_binding.as_ref())
                 && a.driver_options
                     .as_ref()
+                    .and_then(|o| o.ssl_negotiation.as_deref())
+                    .unwrap_or("postgres")
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.ssl_negotiation.as_deref())
+                        .unwrap_or("postgres")
+                && a.driver_options
+                    .as_ref()
                     .and_then(|o| o.kerberos_service.as_deref())
                     == b.driver_options
                         .as_ref()

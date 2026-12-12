@@ -1124,6 +1124,7 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
         &[
             "alternateHosts",
             "channelBinding",
+            "sslNegotiation",
             "kerberosService",
             "targetSessionAttrs",
             "loadBalanceHosts",

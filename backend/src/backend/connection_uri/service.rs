@@ -138,7 +138,7 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             _,
         ) => Ok(()),
         // These settings already match the native driver.
-        ("sslnegotiation", "postgres")
+        ("sslnegotiation", "postgres" | "direct")
         | ("sslsni", "1")
         | ("gssencmode", "disable")
         | ("sslcompression", "0")
@@ -296,6 +296,9 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
     let target_session_attrs = get("target_session_attrs");
     let load_balance_hosts = get("load_balance_hosts");
     crate::postgres::connect_spec::validate_routing(target_session_attrs, load_balance_hosts)?;
+    let ssl_negotiation = get("sslnegotiation");
+    super::validate_negotiation(ssl_negotiation, Some(tls.mode))
+        .map_err(|_| "Direct TLS needs sslmode=require, verify-ca or verify-full")?;
     let channel_binding = get("channel_binding");
     if !matches!(
         channel_binding,
@@ -353,6 +356,7 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             target_session_attrs: target_session_attrs.map(str::to_owned),
             load_balance_hosts: load_balance_hosts.map(str::to_owned),
             channel_binding: channel_binding.map(str::to_owned),
+            ssl_negotiation: ssl_negotiation.map(str::to_owned),
             application_name: get("application_name").map(str::to_owned),
             connect_timeout_ms,
             keepalive_seconds: get("keepalives_idle").map(seconds).transpose()?,

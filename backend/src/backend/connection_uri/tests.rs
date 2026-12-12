@@ -811,3 +811,38 @@ fn service_import_allows_stricter_verification_without_redirecting_credentials()
     )
     .is_err());
 }
+
+#[test]
+fn direct_tls_requires_encryption_and_survives_import_and_export() {
+    for raw in [
+        "postgresql://db/orders?sslmode=verify-full&sslnegotiation=direct",
+        "jdbc:postgresql://db/orders?sslmode=verify-full&sslNegotiation=direct",
+        "host=db sslmode=verify-full sslnegotiation=direct",
+    ] {
+        let connection = imported(raw);
+        assert_eq!(
+            connection.driver_options.ssl_negotiation.as_deref(),
+            Some("direct")
+        );
+    }
+    let mut connection = input();
+    connection.tls.mode = DevelopmentTlsMode::Require;
+    connection.driver_options.ssl_negotiation = Some("direct".into());
+    let exported = build_postgres_uri(&connection).unwrap();
+    assert_eq!(
+        parse_postgres_uri(&exported.uri)
+            .unwrap()
+            .ssl_negotiation
+            .as_deref(),
+        Some("direct")
+    );
+    for mode in ["disable", "allow", "prefer"] {
+        assert!(parse_postgres_connection(&format!(
+            "host=db sslmode={mode} sslnegotiation=direct"
+        ))
+        .is_err());
+    }
+    assert!(
+        parse_postgres_connection("host=db sslmode=verify-full sslnegotiation=unknown").is_err()
+    );
+}

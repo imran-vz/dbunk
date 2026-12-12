@@ -279,7 +279,7 @@ async fn main() -> Result<(), String> {
     let mut form = json!({"name":kind,"host":"127.0.0.1","port":port,"user":"dbunk","environment":"test","safeMode":"strict","readOnly":false});
     let mut extra = match kind.as_str() {
         "postgres" | "postgres-tls" | "postgres-alternate" | "postgres-unix" | "postgres-allow"
-        | "postgres-allow-tls" => {
+        | "postgres-allow-tls" | "postgres-direct" => {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
         "mysql" | "mysql-socket" | "mysql-tls" | "mysql-verified" | "mariadb"
@@ -365,7 +365,10 @@ async fn main() -> Result<(), String> {
     if kind.starts_with("postgres-allow") {
         extra["tls"] = json!({"mode":"allow"});
     }
-    if kind == "postgres-tls" {
+    if matches!(kind.as_str(), "postgres-tls" | "postgres-direct") {
+        if kind == "postgres-direct" {
+            extra["driverOptions"]["sslNegotiation"] = json!("direct");
+        }
         extra["driverOptions"]["channelBinding"] = json!("require");
         extra["tls"] = json!({"mode":"verify-full","serverName":"localhost","rootCertPath":env::var("DBUNK_CA").unwrap()});
     }
@@ -487,7 +490,7 @@ async fn main() -> Result<(), String> {
     }
     if env::var("DBUNK_CA").is_ok() && !kind.starts_with("postgres-allow") {
         let mut wrong = form.clone();
-        let key = if kind == "postgres-tls" {
+        let key = if matches!(kind.as_str(), "postgres-tls" | "postgres-direct") {
             "tls"
         } else {
             "options"
@@ -1197,7 +1200,10 @@ async fn main() -> Result<(), String> {
                     !tls
                 );
             }
-            if kind == "postgres" || kind == "postgres-tls" || kind.starts_with("postgres-allow") {
+            if kind == "postgres"
+                || matches!(kind.as_str(), "postgres-tls" | "postgres-direct")
+                || kind.starts_with("postgres-allow")
+            {
                 let doc = backend
                     .open_data_document("fixture", &id(), &id_conn)
                     .await

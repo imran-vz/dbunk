@@ -271,7 +271,7 @@ async fn diagnose_startup(
     let mut handshake = None;
     let auth_started;
     let startup = if let Some(tls_config) = tls_config {
-        let accepts = match probe.wait(stream.ssl_request()).await {
+        let accepts = match probe.wait(stream.negotiate_tls(spec.direct_tls())).await {
             Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tls, tls_started),
             Ok(Err(_)) => {
                 fail(
@@ -305,7 +305,9 @@ async fn diagnose_startup(
             auth_started = Instant::now();
             startup(&config, stream, NoTls, probe).await
         } else {
-            let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
+            let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(
+                &spec.configure_tls(tls_config),
+            ));
             let connector =
                 match <MakeRustlsConnect as MakeTlsConnect<connect_spec::Socket>>::make_tls_connect(
                     &mut make,

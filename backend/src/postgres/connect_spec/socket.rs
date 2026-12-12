@@ -43,6 +43,15 @@ impl Socket {
         Ok(Self::Tcp(socket))
     }
 
+    /// Direct TLS sends ClientHello as the first bytes on a new socket.
+    pub(crate) async fn negotiate_tls(&mut self, direct: bool) -> io::Result<bool> {
+        if direct {
+            Ok(true)
+        } else {
+            self.ssl_request().await
+        }
+    }
+
     /// Send the SSLRequest packet and read the one-byte answer.
     pub(crate) async fn ssl_request(&mut self) -> io::Result<bool> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

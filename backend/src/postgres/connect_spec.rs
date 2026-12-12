@@ -54,6 +54,12 @@ pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u1
 
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
     kerberos::validate_options(options)?;
+    if !matches!(
+        options.ssl_negotiation.as_deref(),
+        None | Some("postgres" | "direct")
+    ) {
+        return Err("Use postgres or direct for TLS negotiation".into());
+    }
     validate_routing(
         options.target_session_attrs.as_deref(),
         options.load_balance_hosts.as_deref(),
@@ -140,6 +146,16 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
+        if options.ssl_negotiation.as_deref() == Some("direct")
+            && !matches!(
+                pg.resolved_tls_mode(),
+                crate::PgTlsMode::Require
+                    | crate::PgTlsMode::VerifyCa
+                    | crate::PgTlsMode::VerifyFull
+            )
+        {
+            return Err("Direct TLS requires Require, Verify CA or Verify full".into());
+        }
         if options.kerberos_service.is_some() {
             if pg.ssh_tunnel.enabled {
                 return Err("PostgreSQL Kerberos requires a direct TCP connection".into());
@@ -182,6 +198,13 @@ pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
         return Err("PostgreSQL Kerberos requires the dedicated query driver".into());
     }
     validate_connection(pg)?;
+    if pg
+        .driver_options
+        .as_ref()
+        .is_some_and(|o| o.ssl_negotiation.as_deref() == Some("direct"))
+    {
+        return Err("Direct PostgreSQL TLS requires the dedicated connection driver".into());
+    }
     let tls = ResolvedTls::from_postgres(pg);
     super::tls::validate_sqlx_mode(tls.mode)?;
     if tls.mode.verifies_hostname() && tls.server_name_differs_from(&pg.host) {
@@ -287,6 +310,20 @@ impl ResolvedPostgresConnectSpec {
             }),
         }
     }
+    pub(crate) fn direct_tls(&self) -> bool {
+        self.driver_options.ssl_negotiation.as_deref() == Some("direct")
+    }
+
+    pub(crate) fn configure_tls(
+        &self,
+        mut config: std::sync::Arc<rustls::ClientConfig>,
+    ) -> std::sync::Arc<rustls::ClientConfig> {
+        if self.direct_tls() {
+            std::sync::Arc::make_mut(&mut config).alpn_protocols = vec![b"postgresql".to_vec()];
+        }
+        config
+    }
+
     /// The caller opens the socket first. The selected endpoint's logical name
     /// remains available to TLS for SNI and certificate verification.
     pub(crate) fn tokio_config(&self) -> tokio_postgres::Config {
@@ -297,6 +334,9 @@ impl ResolvedPostgresConnectSpec {
             .port(self.port)
             .dbname(&self.database)
             .user(&self.user);
+        if self.direct_tls() {
+            config.ssl_negotiation(tokio_postgres::config::SslNegotiation::Direct);
+        }
         config.channel_binding(match self.driver_options.channel_binding.as_deref() {
             Some("disable") => ChannelBinding::Disable,
             None | Some("prefer") => ChannelBinding::Prefer,
@@ -421,6 +461,35 @@ mod tests {
         pg.driver_options = None;
         pg.host = "/tmp".into();
         assert!(validate_connection(&pg).is_err());
+    }
+
+    #[test]
+    fn direct_requires_explicit_tls_and_a_capable_driver() {
+        let mut pg = connection(Some(PgDriverOptions {
+            ssl_negotiation: Some("direct".into()),
+            ..Default::default()
+        }));
+        for mode in [
+            PgTlsMode::Disable,
+            PgTlsMode::Allow,
+            PgTlsMode::Prefer,
+            PgTlsMode::Require,
+            PgTlsMode::VerifyCa,
+            PgTlsMode::VerifyFull,
+        ] {
+            pg.tls_options = Some(PgTlsOptions {
+                mode,
+                ..Default::default()
+            });
+            assert_eq!(
+                validate_connection(&pg).is_ok(),
+                matches!(
+                    mode,
+                    PgTlsMode::Require | PgTlsMode::VerifyCa | PgTlsMode::VerifyFull
+                )
+            );
+            assert!(validate_sqlx(&pg).is_err());
+        }
     }
 
     #[test]
