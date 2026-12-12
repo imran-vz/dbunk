@@ -64,6 +64,16 @@ impl Client {
             None if endpoint.sql_kerberos => ("gss", "", ""),
             None => ("sql", endpoint.user.as_str(), endpoint.password.as_str()),
         };
+        let packet = endpoint
+            .sql_packet_size
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        // JDBC accepts whole seconds. The enclosing Rust deadline still
+        // enforces the exact millisecond budget, including helper startup.
+        let login_seconds = endpoint
+            .sql_connect_timeout_ms
+            .map(|ms| ms.div_ceil(1000).to_string())
+            .unwrap_or_default();
         let fields = [
             host,
             &port,
@@ -84,6 +94,9 @@ impl Client {
             },
             endpoint.sql_enclave_hgs.as_deref().unwrap_or(""),
             method,
+            endpoint.sql_workstation_id.as_deref().unwrap_or(""),
+            &packet,
+            &login_seconds,
         ];
         wire::login(&mut input, &mut output, fields).await?;
         Ok(Self {

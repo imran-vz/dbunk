@@ -216,7 +216,8 @@ impl RemoteSession {
             return Err(STALE.into());
         }
         let mut closed = self.0.closed.subscribe();
-        let mut slot = self.0.socket.lock().await;
+        let deadline = self.0.command_deadline();
+        let mut slot = self.0.acquire(deadline).await?;
         let socket = slot.as_mut().ok_or(STALE)?;
         if *closed.borrow() || socket.generation != plan.token.generation {
             return Err(STALE.into());
@@ -233,7 +234,7 @@ impl RemoteSession {
         *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.into(), signal));
 
         let mut outcome = RowsOutcome::new(count);
-        let deadline = Instant::now() + Duration::from_secs(300);
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(300));
         let limits = Limits {
             max_rows: 2,
             max_bytes: 512 * 1024,

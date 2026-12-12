@@ -28,6 +28,8 @@ pub struct Config {
     pub(crate) database: Option<String>,
     pub(crate) instance_name: Option<String>,
     pub(crate) application_name: Option<String>,
+    pub(crate) workstation_id: Option<String>,
+    pub(crate) packet_size: Option<u32>,
     pub(crate) encryption: EncryptionLevel,
     pub(crate) strict: bool,
     pub(crate) trust: TrustConfig,
@@ -53,6 +55,8 @@ impl Default for Config {
             database: None,
             instance_name: None,
             application_name: None,
+            workstation_id: None,
+            packet_size: None,
             strict: false,
             #[cfg(any(
                 feature = "rustls",
@@ -117,6 +121,17 @@ impl Config {
     /// - Defaults to no name specified.
     pub fn application_name(&mut self, name: impl ToString) {
         self.application_name = Some(name.to_string());
+    }
+
+    /// Set the client-supplied LOGIN7 host name reported by HOST_NAME().
+    pub fn workstation_id(&mut self, name: impl Into<String>) {
+        self.workstation_id = Some(name.into());
+    }
+
+    /// Request a network packet size in LOGIN7. Pre-login packets keep
+    /// their original size until SQL Server acknowledges the negotiation.
+    pub fn packet_size(&mut self, bytes: u32) {
+        self.packet_size = Some(bytes);
     }
 
     /// Set the preferred encryption level.

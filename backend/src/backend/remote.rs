@@ -30,12 +30,47 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) fn connect_timeout(connection: &StoredConnection) -> Duration {
-    if let StoredConnection::Cassandra(c) = connection {
-        if let Some(ms) = c.options.cassandra_connect_timeout_ms {
-            return Duration::from_millis(ms.into());
-        }
+    let ms = match connection {
+        StoredConnection::SqlServer(c) => c.options.sql_connect_timeout_ms,
+        StoredConnection::Cassandra(c) => c.options.cassandra_connect_timeout_ms,
+        _ => None,
+    };
+    ms.map(|n| Duration::from_millis(n.into()))
+        .unwrap_or(CONNECT_TIMEOUT)
+}
+
+/// Validate both imported profiles and persisted values before dialing.
+pub(super) fn validate_sql_transport(
+    options: &crate::AdapterOptions,
+    tls: bool,
+) -> Result<(), String> {
+    if options
+        .sql_connect_timeout_ms
+        .is_some_and(|ms| !(100..=120_000).contains(&ms))
+    {
+        return Err("SQL Server connect timeout must be 100 to 120000 ms".into());
     }
-    CONNECT_TIMEOUT
+    if options
+        .sql_query_timeout_ms
+        .is_some_and(|ms| !(100..=3_600_000).contains(&ms))
+    {
+        return Err("SQL Server query timeout must be 100 to 3600000 ms".into());
+    }
+    let maximum = if tls { 16_383 } else { 32_767 };
+    if options
+        .sql_packet_size
+        .is_some_and(|bytes| !(512..=maximum).contains(&bytes))
+    {
+        return Err(format!(
+            "SQL Server packet size must be 512 to {maximum} bytes for this transport"
+        ));
+    }
+    if options.sql_workstation_id.as_deref().is_some_and(|id| {
+        id.trim().is_empty() || id.chars().any(char::is_control) || id.encode_utf16().count() > 128
+    }) {
+        return Err("SQL Server workstation ID must contain 1 to 128 UTF-16 units and no control characters".into());
+    }
+    Ok(())
 }
 
 const QUERY_LIMITS: Limits = Limits {
@@ -59,6 +94,9 @@ struct Endpoint {
     read_only: bool,
     aad_token: bool,
     sql_application_name: Option<String>,
+    sql_workstation_id: Option<String>,
+    sql_packet_size: Option<u32>,
+    sql_connect_timeout_ms: Option<u32>,
     sql_startup: String,
     sql_azure_cli: bool,
     sql_managed_identity: bool,
@@ -93,6 +131,9 @@ impl Endpoint {
             return Err("Choose a SQL Server or Cassandra connection".into());
         };
         let o = &c.options;
+        if connection.engine() == DatabaseEngine::SqlServer {
+            validate_sql_transport(o, c.use_tls)?;
+        }
         Ok(Self {
             host: c.host.clone(),
             port: connection.effective_port(),
@@ -113,6 +154,9 @@ impl Endpoint {
             read_only: c.read_only,
             aad_token: o.aad_token,
             sql_application_name: o.sql_application_name.clone(),
+            sql_workstation_id: o.sql_workstation_id.clone(),
+            sql_packet_size: o.sql_packet_size,
+            sql_connect_timeout_ms: o.sql_connect_timeout_ms,
             sql_startup: super::session_settings::sql_server(o)?,
             sql_azure_cli: o.sql_azure_cli,
             sql_managed_identity: o.sql_managed_identity,
@@ -437,6 +481,7 @@ impl Drop for Route {
 
 struct Session {
     always_encrypted: bool,
+    command_timeout: Option<Duration>,
     id: String,
     engine: DatabaseEngine,
     pool: sqlx::SqlitePool,
@@ -447,6 +492,29 @@ struct Session {
 }
 
 impl Session {
+    fn command_deadline(&self) -> Option<tokio::time::Instant> {
+        self.command_timeout
+            .map(|duration| tokio::time::Instant::now() + duration)
+    }
+
+    // Queueing and execution spend the same budget. Expiry while waiting for
+    // the mutex must leave the previous owner and its session untouched.
+    async fn acquire(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<tokio::sync::MutexGuard<'_, Option<Socket>>, String> {
+        if let Some(deadline) = deadline {
+            return match tokio::time::timeout_at(deadline, self.socket.lock()).await {
+                Ok(slot) if tokio::time::Instant::now() < deadline => Ok(slot),
+                _ => Err(
+                    "SQL Server request timed out waiting for this session. Nothing was sent"
+                        .into(),
+                ),
+            };
+        }
+        Ok(self.socket.lock().await)
+    }
+
     fn invalidate(&self) {
         self.closed.send_replace(true);
         if let Ok(mut socket) = self.socket.try_lock() {
@@ -468,7 +536,7 @@ impl Backend {
         let authority = self.development()?;
         let inner = self.0.clone();
         let started = tokio::time::Instant::now();
-        let deadline = started + CONNECT_TIMEOUT;
+        let (send_budget, budget) = tokio::sync::oneshot::channel();
         let open = self.development_call(move |state| async move {
             Ok(async {
                 let _guard = credentials::mutation_guard(&state.credentials).await;
@@ -480,16 +548,29 @@ impl Backend {
                     return Err("Unsupported connection settings".to_owned());
                 }
                 validate(&connection)?;
+                let deadline = started + connect_timeout(&connection);
+                send_budget
+                    .send(deadline)
+                    .map_err(|_| "Connection timed out")?;
+                let command_timeout = match &connection {
+                    StoredConnection::SqlServer(c) => c
+                        .options
+                        .sql_query_timeout_ms
+                        .map(|ms| Duration::from_millis(ms.into())),
+                    _ => None,
+                };
                 if !credentials::onboarding_completed(&state.pool).await? {
                     return Err("Configure credential storage first".into());
                 }
                 let mode = crate::app::current_credential_mode(&state).await?;
                 let secrets = credentials::read_all_cached(&state.credentials, mode).await?;
                 connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
-                credentials::hydrate_keystore(&mut connection,&secrets);
+                credentials::hydrate_keystore(&mut connection, &secrets);
                 let session = Arc::new(Session {
-                    always_encrypted:matches!(&connection,StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some() || c.options.sql_vault_key.is_some()),
+                    always_encrypted: matches!(&connection, StoredConnection::SqlServer(c)
+                        if c.options.sql_keystore.is_some() || c.options.sql_vault_key.is_some()),
                     id,
+                    command_timeout,
                     engine: connection.engine(),
                     pool: state.pool.clone(),
                     policy: resolve_policy(connection.policy()),
@@ -499,21 +580,30 @@ impl Backend {
                 });
                 inner.remote.register(&session);
                 drop(_guard);
-                let route_deadline = deadline.min(started + connect_timeout(&connection));
-                let (route, connection) = bastions::route_probe(&state, connection, route_deadline)
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("Connection timed out".into());
+                }
+                let route = bastions::route_probe(&state, connection, deadline);
+                let (route, connection) = tokio::time::timeout_at(deadline, route)
                     .await
+                    .map_err(|_| "Connection timed out")?
                     .map_err(|_| "SSH route could not be opened")?;
                 let route = Route(Some(route), tokio::runtime::Handle::current());
                 Ok((session, route, connection))
             }
             .await)
         });
-        // Keep the global profile gate out of network I/O. Credentials and the
-        // registration are captured atomically above, retirement interrupts dial.
-        let (session, route, connection) = tokio::time::timeout_at(deadline, open)
-            .await
-            .map_err(|_| "Connection timed out")?
-            .map_err(|_| "Backend is closing")??;
+        // The gate covers credential and SSH route setup. Until the profile
+        // is known use the normal admission bound, then share its absolute
+        // deadline between the route and the database login outside the gate.
+        tokio::pin!(open);
+        let (session, route, connection) = tokio::select! {
+            biased;
+            result = &mut open => result,
+            Ok(deadline) = budget => tokio::time::timeout_at(deadline, open)
+                .await.map_err(|_| "Connection timed out")?,
+            _ = tokio::time::sleep_until(started + CONNECT_TIMEOUT) => return Err("Connection timed out".into()),
+        }.map_err(|_| "Backend is closing")??;
         let mut closed = session.closed.subscribe();
         if *closed.borrow() {
             return Err("Connection changed during setup".into());
@@ -601,7 +691,8 @@ impl RemoteSession {
     ) -> Result<Rows, String> {
         let started = Instant::now();
         let mut closed = self.0.closed.subscribe();
-        let mut slot = self.0.socket.lock().await;
+        let deadline = self.0.command_deadline();
+        let mut slot = self.0.acquire(deadline).await?;
         if *closed.borrow() {
             return Err("Session closed. Reconnect to continue".into());
         }
@@ -634,11 +725,12 @@ impl RemoteSession {
         } else {
             Duration::from_secs(30)
         };
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
         let result = tokio::select! {
             biased;
             _=closed.changed()=>return Err("Session closed during request".into()),
             _=stop.changed()=>return Err("Stopped waiting. The server may still be running the statement".into()),
-            result=tokio::time::timeout(timeout,socket.client.run(sql,limits,request))=>
+            result=tokio::time::timeout_at(deadline,socket.client.run(sql,limits,request))=>
                 result.map_err(|_|"Request timed out. Check the outcome before retrying")?,
         };
         let reusable = match &socket.client {
@@ -743,7 +835,7 @@ impl RemoteSession {
         let auth = match assert_permitted(&self.0.policy, &intent, review.is_some()) {
             Err(SafetyRefusal::Blocked { reason, .. }) => return Err(reason.into()),
             Err(SafetyRefusal::NeedsConfirmation { statements }) => {
-                let slot = self.0.socket.lock().await;
+                let slot = self.0.acquire(self.0.command_deadline()).await?;
                 let socket = slot
                     .as_ref()
                     .ok_or("Session closed. Reconnect to continue")?;
@@ -783,6 +875,64 @@ impl RemoteSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_transport_limits_depend_on_the_transport_and_count_utf16_units() {
+        let mut options = crate::AdapterOptions {
+            sql_connect_timeout_ms: Some(120_000),
+            sql_query_timeout_ms: Some(3_600_000),
+            sql_packet_size: Some(16_383),
+            sql_workstation_id: Some("🌍".repeat(64)),
+            ..Default::default()
+        };
+        validate_sql_transport(&options, true).unwrap();
+        options.sql_packet_size = Some(16_384);
+        assert!(validate_sql_transport(&options, true).is_err());
+        options.sql_packet_size = Some(32_767);
+        validate_sql_transport(&options, false).unwrap();
+        for bytes in [511, 32_768, u32::MAX] {
+            options.sql_packet_size = Some(bytes);
+            assert!(validate_sql_transport(&options, false).is_err());
+        }
+        options.sql_packet_size = Some(512);
+        for name in [" ".into(), "bad\nvalue".into(), "🌍".repeat(65)] {
+            options.sql_workstation_id = Some(name);
+            assert!(validate_sql_transport(&options, false).is_err());
+        }
+        options.sql_workstation_id = None;
+        for (connect, query) in [(99, 100), (100, 99), (120_001, 100), (100, 3_600_001)] {
+            options.sql_connect_timeout_ms = Some(connect);
+            options.sql_query_timeout_ms = Some(query);
+            assert!(validate_sql_transport(&options, true).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_sql_timeout_leaves_the_active_request_alone() {
+        let (signal, stop) = watch::channel(false);
+        let session = RemoteSession(Arc::new(Session {
+            id: "fixture".into(),
+            always_encrypted: false,
+            command_timeout: Some(Duration::from_millis(5)),
+            engine: DatabaseEngine::SqlServer,
+            policy: Default::default(),
+            pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
+            socket: AsyncMutex::new(None),
+            running: Mutex::new(Some(("first".into(), signal))),
+            closed: watch::channel(false).0,
+        }));
+        let active = session.0.socket.lock().await;
+        let error = session
+            .read("SELECT 1", QUERY_LIMITS, "second")
+            .await
+            .unwrap_err();
+        assert!(error.contains("Nothing was sent"));
+        assert!(!session.is_closed());
+        assert!(!*stop.borrow());
+        session.cancel("first");
+        assert!(*stop.borrow());
+        drop(active);
+    }
 
     #[test]
     fn review_cannot_move_between_statements_or_session_states() {

@@ -200,6 +200,14 @@ impl<'a> LoginMessage<'a> {
         self.integrated_security = bytes;
     }
 
+    pub(crate) fn hostname(&mut self, name: impl Into<Cow<'a, str>>) {
+        self.hostname = name.into();
+    }
+
+    pub(crate) fn packet_size(&mut self, bytes: u32) {
+        self.packet_size = bytes;
+    }
+
     pub fn app_name(&mut self, name: impl Into<Cow<'a, str>>) {
         self.app_name = name.into();
     }

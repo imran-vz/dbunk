@@ -179,6 +179,12 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     config.host(endpoint.server_name.as_deref().unwrap_or(host));
     config.port(endpoint.port);
     config.application_name(endpoint.sql_application_name.as_deref().unwrap_or("dbunk"));
+    if let Some(name) = &endpoint.sql_workstation_id {
+        config.workstation_id(name.as_str());
+    }
+    if let Some(bytes) = endpoint.sql_packet_size {
+        config.packet_size(bytes);
+    }
     // ApplicationIntent is a routing hint. The session policy enforces read-only.
     config.readonly(endpoint.read_only);
     if !endpoint.database.is_empty() {

@@ -26,12 +26,12 @@ async fn send(out: &mut (impl AsyncWrite + Unpin), value: Option<&str>) -> std::
 pub(super) async fn login(
     out: &mut (impl AsyncWrite + Unpin),
     input: &mut (impl AsyncRead + Unpin),
-    fields: [&str; 15],
+    fields: [&str; 18],
 ) -> Result<(), String> {
     // Mirror the source helper's individual byte bounds before forwarding
     // any credentials. A malformed early field must not block a pipe write.
-    const CAPS: [usize; 15] = [
-        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16, 512, 5,
+    const CAPS: [usize; 18] = [
+        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16, 512, 5, 384, 5, 3,
     ];
     let valid_login = match fields[14] {
         "sql" => !fields[3].trim().is_empty(),
@@ -53,7 +53,22 @@ pub(super) async fn login(
         }
         _ => false,
     };
+    let valid_id = fields[15].is_empty()
+        || (!fields[15].trim().is_empty()
+            && fields[15].encode_utf16().count() <= 128
+            && !fields[15].chars().any(char::is_control));
+    let valid_packet = fields[16].is_empty()
+        || fields[16]
+            .parse::<u32>()
+            .is_ok_and(|n| (512..=16_383).contains(&n));
+    let valid_timeout = fields[17].is_empty()
+        || fields[17]
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=120).contains(&n));
     if !valid_login
+        || !valid_id
+        || !valid_packet
+        || !valid_timeout
         || fields
             .iter()
             .zip(CAPS)

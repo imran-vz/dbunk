@@ -20,6 +20,9 @@ pub(super) fn azure_endpoint() -> Endpoint {
         read_only: false,
         aad_token: false,
         sql_application_name: None,
+        sql_workstation_id: None,
+        sql_packet_size: None,
+        sql_connect_timeout_ms: None,
         sql_startup: String::new(),
         sql_azure_cli: false,
         sql_managed_identity: false,
@@ -294,6 +297,8 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
     assert_eq!(ca_snapshot(path).unwrap().len(), 2);
     let mut profile = strict_profile();
     profile.ca_path = Some(path.into());
+    profile.sql_workstation_id = Some("client-雪".into());
+    profile.sql_packet_size = Some(8192);
     let snapshot = config(&profile, &profile.host).await.unwrap();
     // A later replacement cannot affect login or a permitted redirect.
     drop(bundle);
@@ -321,6 +326,14 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
             ack.extend(done);
             let login = respond(&mut tls, 0x10, &ack).await;
             assert_eq!(login[4..8], 0x08000000u32.to_le_bytes());
+            assert_eq!(login[8..12], 8192u32.to_le_bytes());
+            let host_offset = u16::from_le_bytes([login[36], login[37]]) as usize;
+            let host_units = u16::from_le_bytes([login[38], login[39]]) as usize;
+            let expected: Vec<_> = "client-雪"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(&login[host_offset..host_offset + host_units * 2], expected);
             if strict_ack {
                 let mut reply = vec![
                     0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, b'n', 0, 0xd1, 42, 0, 0, 0,

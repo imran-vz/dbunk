@@ -124,6 +124,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 config.database,
                 config.host,
                 config.application_name,
+                config.workstation_id,
+                config.packet_size,
                 config.readonly,
                 prelogin,
             )
@@ -314,6 +316,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         db: Option<String>,
         server_name: Option<String>,
         application_name: Option<String>,
+        workstation_id: Option<String>,
+        packet_size: Option<u32>,
         readonly: bool,
         prelogin: PreloginMessage,
     ) -> crate::Result<Self> {
@@ -330,6 +334,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
 
         if let Some(app_name) = application_name {
             login_message.app_name(app_name);
+        }
+
+        if let Some(name) = workstation_id {
+            login_message.hostname(name);
+        }
+        if let Some(bytes) = packet_size {
+            login_message.packet_size(bytes);
         }
 
         login_message.readonly(readonly);

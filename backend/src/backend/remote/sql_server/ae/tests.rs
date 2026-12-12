@@ -103,7 +103,7 @@ async fn ticket_login_sends_no_database_secret_and_rejects_ambiguous_principals(
     assert!(java
         .get_args()
         .any(|arg| arg == "-Dsun.security.jgss.lib=/System/Library/Frameworks/GSS.framework/GSS"));
-    let mut fields = [""; 15];
+    let mut fields = [""; 18];
     fields[0] = "127.0.0.1";
     fields[1] = "1444";
     fields[5] = "service.example.test";
@@ -124,6 +124,11 @@ async fn ticket_login_sends_no_database_secret_and_rejects_ambiguous_principals(
         (5, ""),
         (5, "bad@realm.example"),
         (5, "alias.example:1444"),
+        (15, "machine\nother"),
+        (16, "511"),
+        (16, "16384"),
+        (17, "0"),
+        (17, "121"),
     ] {
         let mut invalid = fields;
         invalid[index] = value;
@@ -277,6 +282,9 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
         "ReadWrite",
         "",
         "sql",
+        "client-雪",
+        "8192",
+        "12",
     ];
     let mut sent = Vec::new();
     wire::login(&mut sent, &mut &b"K"[..], fields)
@@ -300,7 +308,7 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
 
 #[tokio::test]
 async fn token_login_is_explicit_and_malformed_combinations_write_nothing() {
-    let mut fields = [""; 15];
+    let mut fields = [""; 18];
     fields[0] = "sales.database.windows.net";
     fields[1] = "1433";
     fields[4] = "example.fake.access-token";
@@ -403,7 +411,7 @@ async fn local_keystores_cannot_start_a_vault_exchange() {
     assert!(wire::collect(&mut unsolicited, limits(), None)
         .await
         .is_err());
-    let mut fields = [""; 15];
+    let mut fields = [""; 18];
     fields[3] = "reader";
     fields[7] = "AZURE_KEY_VAULT";
     fields[14] = "sql";

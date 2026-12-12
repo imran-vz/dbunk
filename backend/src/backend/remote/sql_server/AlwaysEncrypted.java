@@ -250,11 +250,27 @@ public final class AlwaysEncrypted {
         char[] secret = field(65536).toCharArray();
         String alias = field(4096), strict = field(1), app = field(1024), intent = field(16);
         String hgs = field(512), method = field(5);
+        String workstation = field(384), packet = field(5), login = field(3);
         Properties props = settings(host, port, database, user, credential,
                                     name.isEmpty() ? host : name, strict, app, intent, method);
         Path roots = null;
         GSSCredential ticket = null;
         try {
+            if (!workstation.isEmpty()) {
+                check(!workstation.isBlank() && workstation.length() <= 128
+                    && workstation.chars().noneMatch(Character::isISOControl));
+                props.setProperty("workstationID", workstation);
+            }
+            if (!packet.isEmpty()) {
+                int size = Integer.parseInt(packet);
+                check(size >= 512 && size <= 16383);
+                props.setProperty("packetSize", packet);
+            }
+            if (!login.isEmpty()) {
+                int seconds = Integer.parseInt(login);
+                check(seconds > 0 && seconds <= 120);
+                props.setProperty("loginTimeout", login);
+            }
             configureEnclave(props, hgs);
             loader.vault = store.equals("AZURE_KEY_VAULT");
             Object provider;
