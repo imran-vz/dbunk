@@ -1,6 +1,6 @@
 //! Reuse the native read-only grid and navigator. Their database node represents
 //! a SQL Server schema in the selected database, or a Cassandra keyspace.
-use super::{Limits, RemoteSession, Rows, QUERY_LIMITS};
+use super::{Limits, RemoteSession, Rows};
 use crate::backend::clickhouse::{
     ClickHouseCatalog, ClickHouseDatabase, ClickHouseMaterializedView, ClickHouseRows,
     ClickHouseSkipIndex, ClickHouseStructure, ClickHouseStructureColumn, ClickHouseTable,
@@ -17,7 +17,7 @@ const STRUCTURE_LIMITS: Limits = Limits {
     max_rows: 20_000,
     max_bytes: 8 * 1024 * 1024,
 };
-const BROWSE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const BROWSE_BYTES: usize = 16 * 1024 * 1024;
 
 // Fetch one extra row within the TDS limit to distinguish truncation from an
 // exact fit without abandoning an unread stream and retiring the session.
@@ -157,7 +157,7 @@ impl RemoteSession {
     ) -> Result<ClickHouseRows, String> {
         check_names(database, table)?;
         let limit = limit.clamp(1, BROWSE_PAGE_ROWS);
-        let (sql, skip, approximate) = match self.engine() {
+        let (result, approximate) = match self.engine() {
             DatabaseEngine::SqlServer => {
                 let pk = self
                     .metadata(
@@ -175,25 +175,24 @@ impl RemoteSession {
                     .map(|row| cell(row, 0))
                     .collect::<Result<Vec<_>, _>>()?;
                 let sql = sql_page(database, table, order, &key, offset, limit)?;
-                (sql, 0, key.is_empty())
+                let limits = Limits {
+                    max_rows: limit,
+                    max_bytes: BROWSE_BYTES,
+                };
+                (self.read(&sql, limits, query_id).await?, key.is_empty())
             }
             DatabaseEngine::Cassandra => {
-                let (sql, skip) = cql_page(database, table, order, offset, limit)?;
-                (sql, skip, true)
+                let sql = cql_page(database, table, order)?;
+                (self.browse_cql(&sql, offset, limit, query_id).await?, false)
             }
             _ => return Err("Unsupported browse engine".into()),
         };
-        let limits = Limits {
-            max_rows: skip + limit,
-            max_bytes: BROWSE_BYTES,
-        };
-        let mut rows = self.read(&sql, limits, query_id).await?.into_grid();
+        let mut rows = result.into_grid();
         if rows.truncated.is_some() {
             return Err(
                 "Table page exceeds the result budget. Select fewer columns in a query".into(),
             );
         }
-        rows.rows.drain(..skip.min(rows.rows.len()));
         rows.approximate_order = approximate;
         Ok(rows)
     }
@@ -296,33 +295,19 @@ fn sql_page(
     ))
 }
 
-// CQL has no OFFSET or cluster-wide ORDER BY. Replay only a bounded prefix,
-// then discard the preceding rows. Never sort just the visible page.
-fn cql_page(
-    database: &str,
-    table: &str,
-    order: Option<(&str, bool)>,
-    offset: u64,
-    limit: usize,
-) -> Result<(String, usize), String> {
+// A paging token only applies to the exact original statement. Never
+// approximate cluster-wide sorting by reordering the visible rows.
+fn cql_page(database: &str, table: &str, order: Option<(&str, bool)>) -> Result<String, String> {
     if order.is_some() {
         return Err(
             "Cassandra sorting requires a partition key. Run a CQL query with WHERE and ORDER BY"
                 .into(),
         );
     }
-    let skip = usize::try_from(offset).map_err(|_| "Cassandra page offset is too large")?;
-    let count = skip
-        .checked_add(limit)
-        .filter(|count| *count <= QUERY_LIMITS.max_rows)
-        .ok_or("Cassandra browse limit reached. Narrow the result with a CQL query")?;
-    Ok((
-        format!(
-            "SELECT * FROM {}.{} LIMIT {count}",
-            crate::quote_double(database),
-            crate::quote_double(table)
-        ),
-        skip,
+    Ok(format!(
+        "SELECT * FROM {}.{}",
+        crate::quote_double(database),
+        crate::quote_double(table)
     ))
 }
 
@@ -542,12 +527,10 @@ mod tests {
     }
 
     #[test]
-    fn cql_uses_a_bounded_prefix_and_never_sorts_an_incomplete_page() {
-        let (sql, skip) = cql_page("Ks", "A\"B", None, 200, 101).unwrap();
-        assert_eq!(sql, r#"SELECT * FROM "Ks"."A""B" LIMIT 301"#);
-        assert_eq!(skip, 200);
-        assert!(cql_page("ks", "t", Some(("id", false)), 0, 100).is_err());
-        assert!(cql_page("ks", "t", None, u64::MAX, 100).is_err());
+    fn cql_quotes_the_object_and_never_sorts_an_incomplete_page() {
+        let sql = cql_page("Ks", "A\"B", None).unwrap();
+        assert_eq!(sql, r#"SELECT * FROM "Ks"."A""B""#);
+        assert!(cql_page("ks", "t", Some(("id", false))).is_err());
     }
 
     #[test]

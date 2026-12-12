@@ -1,5 +1,6 @@
 //! A cluster-aware CQL session. The remote session owns timeouts and cancellation.
 //! Fetch one page at a time so stopping a query also stops page requests.
+mod paging;
 mod tls;
 mod values;
 
@@ -21,6 +22,7 @@ use std::sync::Arc;
 
 pub(super) struct Client {
     session: Session,
+    pages: paging::Cache,
 }
 
 fn consistency(value: Option<&str>) -> Result<Consistency, String> {
@@ -117,7 +119,10 @@ impl Client {
             NewSessionError::UseKeyspaceError(_) => "Cassandra could not select that keyspace",
             _ => "Cassandra connection failed. Check contact points, TLS, credentials and cluster access",
         })?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            pages: paging::Cache::default(),
+        })
     }
 
     /// System metadata uses a read consistency even for write-only profiles.
@@ -128,70 +133,109 @@ impl Client {
     }
 
     pub(super) async fn query(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
-        self.execute(Statement::new(sql), limits).await
+        let keyspace = self.session.get_keyspace();
+        let result = self.execute(Statement::new(sql), limits).await;
+        // USE can change the session's keyspace even when the server returns
+        // an error. DDL and non-row writes can also invalidate older cursors.
+        if self.session.get_keyspace() != keyspace
+            || result.as_ref().is_ok_and(|rows| rows.columns.is_empty())
+        {
+            self.pages = paging::Cache::default();
+        }
+        result
+    }
+
+    pub(super) async fn browse(
+        &mut self,
+        sql: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Rows, String> {
+        let session = &self.session;
+        let limits = Limits {
+            max_rows: limit,
+            max_bytes: super::catalog::BROWSE_BYTES,
+        };
+        self.pages
+            .read(sql, offset, limit, async |state, size, rows| {
+                let statement = Statement::new(sql).with_page_size(size);
+                Self::fetch(session, statement, state, rows, limits).await
+            })
+            .await
     }
 
     async fn execute(&self, mut statement: Statement, limits: Limits) -> Result<Rows, String> {
         statement.set_page_size(limits.max_rows.saturating_add(1).min(128) as i32);
         let mut state = PagingState::start();
         let mut rows = Rows::new(Vec::new());
-        loop {
-            let (result, next) = self
-                .session
-                .query_single_page(statement.clone(), (), state.clone())
-                .await
-                .map_err(query_error)?;
-            if !result.is_rows() {
-                if state != PagingState::start() || !next.finished() {
-                    return Err("Cassandra returned an unexpected response while paging".into());
-                }
-                // DDL and non-conditional DML have no server-supplied affected count.
-                return Ok(rows);
+        while let Some(next) =
+            Self::fetch(&self.session, statement.clone(), state, &mut rows, limits).await?
+        {
+            state = next;
+        }
+        Ok(rows)
+    }
+
+    async fn fetch(
+        session: &Session,
+        statement: Statement,
+        state: PagingState,
+        rows: &mut Rows,
+        limits: Limits,
+    ) -> Result<Option<PagingState>, String> {
+        let (result, next) = session
+            .query_single_page(statement, (), state.clone())
+            .await
+            .map_err(query_error)?;
+        if !result.is_rows() {
+            if state != PagingState::start() || !next.finished() {
+                return Err("Cassandra returned an unexpected response while paging".into());
             }
-            let page = result
-                .into_rows_result()
-                .map_err(|_| "Invalid Cassandra result metadata")?;
-            let columns = page
-                .column_specs()
-                .iter()
-                .map(|spec| (spec.name().to_owned(), spec.typ().to_string()))
-                .collect::<Vec<_>>();
-            if state == PagingState::start() {
-                let first = Rows::new(columns);
-                if first.bytes > limits.max_bytes {
-                    rows.truncated = true;
-                    return Ok(rows);
-                }
-                rows = first;
-            } else if rows.columns != columns {
-                return Err("Cassandra result columns changed between pages".into());
+            // DDL and non-conditional DML have no server-supplied affected count.
+            return Ok(None);
+        }
+        let page = result
+            .into_rows_result()
+            .map_err(|_| "Invalid Cassandra result metadata")?;
+        let columns = page
+            .column_specs()
+            .iter()
+            .map(|spec| (spec.name().to_owned(), spec.typ().to_string()))
+            .collect::<Vec<_>>();
+        if rows.columns.is_empty() {
+            let first = Rows::new(columns);
+            if first.bytes > limits.max_bytes {
+                rows.truncated = true;
+                return Ok(None);
             }
-            let records = page
-                .rows::<ColumnIterator>()
-                .map_err(|_| "Invalid Cassandra result types")?;
-            for record in records {
-                if rows.rows.len() >= limits.max_rows {
-                    rows.truncated = true;
-                    return Ok(rows);
-                }
-                let record = record.map_err(|_| "Invalid Cassandra result row")?;
-                let Some(values) =
-                    values::decode(record, limits.max_bytes.saturating_sub(rows.bytes))?
-                else {
-                    rows.truncated = true;
-                    return Ok(rows);
-                };
-                if !rows.push(values, limits) {
-                    return Ok(rows);
-                }
+            *rows = first;
+        } else if rows.columns != columns {
+            return Err("Cassandra result columns changed between pages".into());
+        }
+        let records = page
+            .rows::<ColumnIterator>()
+            .map_err(|_| "Invalid Cassandra result types")?;
+        for record in records {
+            if rows.rows.len() >= limits.max_rows {
+                rows.truncated = true;
+                return Ok(None);
             }
-            match next.into_paging_control_flow() {
-                ControlFlow::Break(()) => return Ok(rows),
-                ControlFlow::Continue(cursor) if cursor == state => {
-                    return Err("Cassandra repeated the previous paging state".into());
-                }
-                ControlFlow::Continue(cursor) => state = cursor,
+            let record = record.map_err(|_| "Invalid Cassandra result row")?;
+            let Some(values) = values::decode(record, limits.max_bytes.saturating_sub(rows.bytes))?
+            else {
+                rows.truncated = true;
+                return Ok(None);
+            };
+            if !rows.push(values, limits) {
+                return Ok(None);
             }
+        }
+        match next.into_paging_control_flow() {
+            ControlFlow::Break(()) => Ok(None),
+            ControlFlow::Continue(cursor) if cursor == state => {
+                Err("Cassandra repeated the previous paging state".into())
+            }
+            ControlFlow::Continue(cursor) => Ok(Some(cursor)),
         }
     }
 }
