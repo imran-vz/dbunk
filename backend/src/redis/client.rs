@@ -21,6 +21,9 @@ pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo,
     if connection.options.redis_sentinel.is_some() {
         return Err("A Sentinel service must be resolved before Redis authentication".into());
     }
+    if connection.options.redis_peers.is_some() {
+        return Err("Resolve Redis peer mappings before opening a data socket".into());
+    }
     let host = host(connection);
     if host.is_empty() {
         return Err("Redis host is required".into());

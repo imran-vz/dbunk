@@ -1,7 +1,7 @@
 //! Explicit cluster connections trust only a validated CLUSTER SLOTS snapshot
 //! obtained from a user-supplied seed or an authenticated primary. A redirect
 //! never authorizes a new endpoint or a replay after a transport failure.
-use super::{connect, Endpoint, Socket};
+use super::{connect, Endpoint, Peers, Socket};
 use crate::RedisStoredConnection;
 use redis::Value;
 use std::net::IpAddr;
@@ -186,9 +186,10 @@ pub(super) fn seeds(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, Str
     Ok(seeds)
 }
 
-fn direct(stored: &RedisStoredConnection, endpoint: &Endpoint) -> RedisStoredConnection {
+fn seed_record(stored: &RedisStoredConnection, endpoint: &Endpoint) -> RedisStoredConnection {
     let mut node = stored.clone();
     node.options.redis_cluster = false;
+    node.options.redis_peers = None;
     node.host.clone_from(&endpoint.host);
     node.port = endpoint.port;
     node
@@ -201,7 +202,7 @@ async fn discover(stored: &RedisStoredConnection) -> Result<Routes, String> {
         .map(|limit| limit / (candidates.len() as u32))
         .unwrap_or(Duration::from_secs(2));
     for seed in candidates {
-        let record = direct(stored, &seed);
+        let record = seed_record(stored, &seed);
         let result = tokio::time::timeout(limit, async {
             let [(mut conn, _driver)] = connect::<1>(&record, false).await?;
             let slots = redis::cmd("CLUSTER")
@@ -245,13 +246,14 @@ async fn verified_sockets<const N: usize>(
 pub(crate) async fn open<const N: usize>(
     stored: &RedisStoredConnection,
 ) -> Result<(Routes, Vec<[Socket; N]>), String> {
+    let peers = Peers::parse(stored)?;
     let routes = discover(stored).await?;
     let mut connections = Vec::with_capacity(routes.count());
     for nodes in routes.primaries.chunks(MAX_CONNECTING) {
         let mut tasks = Vec::with_capacity(nodes.len());
         for node in nodes {
             tasks.push(verified_sockets::<N>(
-                direct(stored, &node.endpoint),
+                peers.data_node(stored, &node.endpoint)?,
                 node.id.clone(),
             ));
         }
@@ -295,6 +297,64 @@ mod tests {
         let routes = parse(vec![range(8192, 16383, "two", "b"), first.clone()]).unwrap();
         assert_eq!((routes.owner(8191), routes.owner(8192)), (0, 1));
         assert!(!routes.matches(&Value::Array(vec![first, range(8192, 16383, "three", "c")])));
+    }
+
+    #[test]
+    fn cluster_dials_mapped_nodes_but_redirects_still_match_advertisements_only() {
+        let stored: RedisStoredConnection = serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "cluster", "role": "", "host": "seed.example", "port": 16379,
+            "user": "", "password": "", "dbNumber": 0, "useTls": true, "verifyTlsCert": true,
+            "options": {
+                "redisCluster": true,
+                "serverName": "common.example",
+                "redisPeers": "one:6379=127.0.0.1:16379,two:6379=127.0.0.1:16380@two.example"
+            }
+        }))
+        .unwrap();
+        let seed = seed_record(&stored, &seeds(&stored).unwrap()[0]);
+        assert_eq!(seed.host, "seed.example");
+        assert!(seed.options.redis_peers.is_none());
+        let peers = Peers::parse(&stored).unwrap();
+        let mut routes = Routes::parse(
+            &Value::Array(vec![
+                range(0, 8191, "one", "a"),
+                range(8192, 16383, "two", "b"),
+            ]),
+            "seed",
+        )
+        .unwrap();
+        for (i, port, name) in [(0, 16379, "common.example"), (1, 16380, "two.example")] {
+            let node = peers
+                .data_node(&stored, &routes.primaries[i].endpoint)
+                .unwrap();
+            assert_eq!(node.host, "127.0.0.1");
+            assert_eq!(node.port, port);
+            assert_eq!(node.options.server_name.as_deref(), Some(name));
+            assert!(crate::redis::client::info(&node).is_ok());
+        }
+        let ask = |address: &str| {
+            let err =
+                redis::RedisError::from((redis::ErrorKind::Ask, "ASK", format!("517 {address}")));
+            Redirect::parse(&err, 517).unwrap()
+        };
+        assert_eq!(ask("two:6379").target(&routes), Some(1));
+        assert_eq!(ask("127.0.0.1:16380").target(&routes), None);
+        let update = routes
+            .snapshot(
+                0,
+                &Value::Array(vec![
+                    range(0, 499, "one", "a"),
+                    range(500, 16383, "two", "b"),
+                ]),
+            )
+            .unwrap();
+        assert!(routes.remap(&update));
+        let moved =
+            redis::RedisError::from((redis::ErrorKind::Moved, "MOVED", "517 two:6379".to_owned()));
+        assert_eq!(
+            Redirect::parse(&moved, 517).unwrap().target(&routes),
+            Some(1)
+        );
     }
 
     #[test]

@@ -2,10 +2,12 @@
 //! keeps separate, bounded discovery sockets and rechecks the destination
 //! before operations. Only a verified replacement may supersede both lanes.
 pub(crate) mod cluster;
+mod peers;
 
 use super::client::{Connector, Driver};
 use super::connection;
 use crate::RedisStoredConnection;
+use peers::Peers;
 use redis::{aio::MultiplexedConnection, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -107,6 +109,7 @@ pub(super) fn socket_path(
         return Err("Redis Unix sockets require a local connection without SSH".into());
     }
     if options.redis_cluster
+        || options.redis_peers.is_some()
         || options.redis_sentinel.is_some()
         || options.redis_sentinel_user.is_some()
         || !stored.sentinel_password.is_empty()
@@ -160,6 +163,7 @@ fn sentinels(stored: &RedisStoredConnection) -> Result<Vec<Endpoint>, String> {
 }
 
 pub(crate) fn validate_topology(stored: &RedisStoredConnection) -> Result<(), String> {
+    Peers::parse(stored)?;
     if stored.options.redis_cluster {
         return cluster::seeds(stored).map(|_| ());
     }
@@ -176,6 +180,7 @@ fn discovery_record(stored: &RedisStoredConnection, node: &Endpoint) -> RedisSto
     probe.password = std::mem::take(&mut probe.sentinel_password);
     probe.db_number = 0;
     probe.options.redis_sentinel = None;
+    probe.options.redis_peers = None;
     probe.options.redis_resp3 = false;
     probe.options.redis_client_name = None;
     probe.options.server_name = None;
@@ -221,13 +226,15 @@ async fn primary_record(
     stored: &RedisStoredConnection,
     target: &Endpoint,
     nodes: &[Endpoint],
+    peers: &Peers,
 ) -> Result<RedisStoredConnection, String> {
-    let socket = target
+    let mut primary = peers.data_node(stored, target)?;
+    let socket = Endpoint::new(&primary.host, primary.port)?
         .addresses()
         .await?
         .next()
         .ok_or("Redis primary address not found")?;
-    for node in nodes.iter().filter(|node| node.port == target.port) {
+    for node in nodes.iter().filter(|node| node.port == socket.port()) {
         if node
             .addresses()
             .await?
@@ -236,15 +243,8 @@ async fn primary_record(
             return Err("Redis Sentinel returned a Sentinel address as the primary".into());
         }
     }
-    let mut primary = stored.clone();
-    primary.options.redis_sentinel = None;
-    primary.options.redis_sentinel_user = None;
-    primary.sentinel_password.clear();
     primary.host = socket.ip().to_string();
     primary.port = socket.port();
-    if primary.use_tls && primary.verify_tls_cert && primary.options.server_name.is_none() {
-        primary.options.server_name = Some(target.host.clone());
-    }
     Ok(primary)
 }
 
@@ -333,6 +333,8 @@ pub(crate) struct Sentinel {
     seed: RedisStoredConnection,
     nodes: Vec<Endpoint>,
     monitors: Vec<Option<Socket>>,
+    peers: Peers,
+    advertised: Option<Endpoint>,
     current: Option<Primary>,
 }
 
@@ -373,12 +375,19 @@ impl Sentinel {
             }
         }
         let target = target.ok_or(last_error)?;
-        tokio::time::timeout(
+        // Distinct advertisements may resolve to the same forwarding
+        // socket. Never carry a transaction or cursor across that switch.
+        if self.advertised.as_ref() != Some(&target) {
+            self.current = None;
+        }
+        let record = tokio::time::timeout(
             connection::open_timeout(seed).unwrap_or(PRIMARY_TIMEOUT),
-            primary_record(seed, &target, &self.nodes),
+            primary_record(seed, &target, &self.nodes, &self.peers),
         )
         .await
-        .map_err(|_| "Redis primary address resolution timed out")?
+        .map_err(|_| "Redis primary address resolution timed out")??;
+        self.advertised = Some(target);
+        Ok(record)
     }
 
     pub(crate) async fn replacement(&mut self) -> Result<Option<RedisStoredConnection>, String> {
@@ -406,6 +415,7 @@ impl Sentinel {
 pub(crate) async fn open_session<const N: usize>(
     stored: &RedisStoredConnection,
 ) -> Result<([Socket; N], Option<Sentinel>), String> {
+    let peers = Peers::parse(stored)?;
     let nodes = sentinels(stored)?;
     if nodes.is_empty() {
         let mut sockets = connect(stored, false).await?;
@@ -416,6 +426,8 @@ pub(crate) async fn open_session<const N: usize>(
     }
     let mut sentinel = Sentinel {
         seed: stored.clone(),
+        peers,
+        advertised: None,
         monitors: (0..nodes.len()).map(|_| None).collect(),
         nodes,
         current: None,
@@ -491,9 +503,13 @@ mod tests {
         let stored = stored();
         let nodes = sentinels(&stored).unwrap();
         let same = Endpoint::parse("[::ffff:127.0.0.1]:26379", 0).unwrap();
-        assert!(primary_record(&stored, &same, &nodes).await.is_err());
+        assert!(primary_record(&stored, &same, &nodes, &Peers::default())
+            .await
+            .is_err());
         let target = Endpoint::parse("127.0.0.1:6379", 0).unwrap();
-        let primary = primary_record(&stored, &target, &nodes).await.unwrap();
+        let primary = primary_record(&stored, &target, &nodes, &Peers::default())
+            .await
+            .unwrap();
         assert_eq!(
             primary.options.server_name.as_deref(),
             Some("primary.example")
@@ -503,6 +519,71 @@ mod tests {
         assert_eq!(info.redis.password.as_deref(), Some("primary-secret"));
         assert_eq!(info.redis.protocol, redis::ProtocolVersion::RESP3);
         assert_eq!(info.redis.db, 3);
+    }
+
+    #[tokio::test]
+    async fn sentinel_checks_the_mapped_destination_and_preserves_the_advertised_identity() {
+        let mut stored = stored();
+        stored.options.server_name = None;
+        stored.options.redis_peers = Some("db-1:6379=127.0.0.1:16379,db-2:6379=127.0.0.1:16380@replica.example,db-3:6379=127.0.0.1:26379".into());
+        let nodes = sentinels(&stored).unwrap();
+        let monitor = discovery_record(&stored, &nodes[0]);
+        assert_eq!(monitor.port, 26379);
+        assert!(monitor.options.redis_peers.is_none() && monitor.options.server_name.is_none());
+        let map = Peers::parse(&stored).unwrap();
+        for (host, port, identity) in [("db-1", 16379, "db-1"), ("db-2", 16380, "replica.example")]
+        {
+            let target = Endpoint::new(host, 6379).unwrap();
+            let node = primary_record(&stored, &target, &nodes, &map)
+                .await
+                .unwrap();
+            assert_eq!(node.host, "127.0.0.1");
+            assert_eq!(node.port, port);
+            assert_eq!(node.options.server_name.as_deref(), Some(identity));
+            assert!(node.sentinel_password.is_empty());
+            assert!(client::info(&node).is_ok());
+        }
+        // Both an unlisted replacement and a mapped monitor are refused
+        // before either could receive a data-node password.
+        for host in ["db-3", "127.0.0.1"] {
+            let target = Endpoint::new(host, 6379).unwrap();
+            assert!(primary_record(&stored, &target, &nodes, &map)
+                .await
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn peer_mappings_reject_ambiguous_destinations_and_unverified_names() {
+        let mut record = stored();
+        for bad in [
+            "",
+            "a=b:1000",
+            "a:6379=b",
+            "a:0=b:1234",
+            "a:1=b:65536",
+            "a:1=b:1,",
+            "a:1=b:1,A:1=c:2",
+            "a:1=B:1,c:2=b:1",
+            "a:1=[::ffff:127.0.0.1]:1,c:2=127.0.0.1:1",
+            "a:1=::1:1234",
+            "a:1=0.0.0.0:2",
+            "a:1=b:1@",
+            "a:1=b:1@user@host",
+            "a:1=redis://db:1234",
+            "a:1=db:1234@host:80",
+        ] {
+            record.options.redis_peers = Some(bad.into());
+            assert!(validate_topology(&record).is_err(), "{bad}");
+        }
+        record.options.redis_peers = Some("[2001:db8::1]:6379=[::1]:16379@redis.example".into());
+        assert!(validate_topology(&record).is_ok());
+        record.verify_tls_cert = false;
+        assert!(validate_topology(&record).is_err());
+        record.options.redis_peers = Some("a:1=b:1".into());
+        record.options.redis_sentinel = None;
+        record.host = "db.example".into();
+        assert!(validate_topology(&record).is_err());
     }
 
     #[test]
