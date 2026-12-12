@@ -138,6 +138,10 @@ impl Client {
         Ok(Self(Some(Box::new(client))))
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(super) async fn query(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
         let mut client = self
             .0
@@ -145,17 +149,24 @@ impl Client {
             .ok_or("SQL Server session closed. Reconnect to continue")?;
         // Unsupported TDS tokens and a few value types can panic during decode.
         // Keep the failure local and discard the interrupted connection.
-        let rows = AssertUnwindSafe(async {
-            let stream = client.simple_query(sql).await.map_err(query_error)?;
+        let result = AssertUnwindSafe(async {
+            let stream = client.simple_query(sql).await?;
             collect(stream, limits).await
         })
         .catch_unwind()
         .await
-        .map_err(|_| "SQL Server response could not be decoded. Reconnect and try casting unsupported columns")??;
-        if !rows.truncated {
+        .map_err(|_| "SQL Server response could not be decoded. Reconnect and try casting unsupported columns")?;
+        // Tiberius surfaces a server error only once the token stream reaches
+        // EOF. Ordinary statement errors leave the session synchronized.
+        let reusable = match &result {
+            Ok((_, complete)) => *complete,
+            Err(Error::Server(e)) => e.class() < 20,
+            _ => false,
+        };
+        if reusable {
             self.0 = Some(client);
         }
-        Ok(rows)
+        result.map(|(rows, _)| rows).map_err(query_error)
     }
 }
 
@@ -182,6 +193,9 @@ fn query_error(error: Error) -> String {
             e.message().chars().take(4096).collect::<String>()
         ),
         Error::Io { .. } => "SQL Server connection lost. The outcome may be unknown".into(),
+        Error::Conversion(_) => {
+            "Cast unsupported SQL Server columns to a supported type to view them".into()
+        }
         _ => "Could not decode the SQL Server response".into(),
     }
 }
@@ -192,10 +206,10 @@ fn query_error(error: Error) -> String {
 async fn collect(
     mut stream: tiberius::QueryStream<'_>,
     mut limits: Limits,
-) -> Result<Rows, String> {
+) -> tiberius::Result<(Rows, bool)> {
     let mut sets: Vec<Rows> = Vec::new();
     let mut truncated = false;
-    while let Some(item) = stream.try_next().await.map_err(query_error)? {
+    while let Some(item) = stream.try_next().await? {
         match item {
             QueryItem::Metadata(meta) => {
                 if sets.len() == MAX_RESULT_SETS {
@@ -213,9 +227,7 @@ async fn collect(
                         column.column_type(),
                         tiberius::ColumnType::SSVariant | tiberius::ColumnType::Udt
                     ) {
-                        return Err(format!(
-                            "Cast SQL Server {ty} columns to a supported type to view them"
-                        ));
+                        return Err(Error::Conversion(ty.into()));
                     }
                     columns.push((column.name().to_owned(), ty.to_owned()));
                 }
@@ -229,7 +241,7 @@ async fn collect(
             QueryItem::Row(row) => {
                 let set = sets
                     .last_mut()
-                    .ok_or("SQL Server returned a row without columns")?;
+                    .ok_or_else(|| Error::Protocol("Missing SQL Server columns".into()))?;
                 if set.rows.len() >= limits.max_rows {
                     set.truncated = true;
                     truncated = true;
@@ -244,7 +256,8 @@ async fn collect(
                             break;
                         }
                     }
-                    let cell = values::render(value)?;
+                    let cell = values::render(value)
+                        .map_err(|message| Error::Conversion(message.into()))?;
                     let len = cell.as_ref().map_or(0, String::len);
                     if len > available {
                         truncated = true;
@@ -268,7 +281,24 @@ async fn collect(
     let mut result = sets.next().unwrap_or_else(|| Rows::new(Vec::new()));
     result.additional = sets.collect();
     result.truncated |= truncated;
-    Ok(result)
+    // A small overrun is common (e.g. a one-row lookahead). Drain a bounded
+    // tail, still processing transaction tokens and any late server error.
+    // Discard the socket if a larger result would block subsequent requests.
+    let complete = if truncated {
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            for _ in 0..128 {
+                if stream.try_next().await?.is_none() {
+                    return Ok::<_, Error>(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .unwrap_or(Ok(false))?
+    } else {
+        true
+    };
+    Ok((result, complete))
 }
 
 #[cfg(test)]

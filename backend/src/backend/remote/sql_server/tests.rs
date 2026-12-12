@@ -95,7 +95,9 @@ async fn two_sets(limits: Limits) -> Rows {
             .simple_query("SELECT 42 AS a; SELECT 7 AS b")
             .await
             .unwrap();
-        collect(stream, limits).await.unwrap()
+        let (rows, complete) = collect(stream, limits).await.unwrap();
+        assert!(complete);
+        rows
     };
     let ((), rows) = tokio::join!(peer, client);
     rows
