@@ -417,8 +417,9 @@ impl Worker {
                 table,
                 offset,
                 limit,
+                sort,
             } => self
-                .browse(&database, &table, offset, limit)
+                .browse(&database, &table, offset, limit, sort)
                 .await
                 .map(Reply::Result),
             Request::Definition {
@@ -493,6 +494,7 @@ impl Worker {
         table: &str,
         offset: u64,
         limit: u32,
+        sort: Option<(String, bool)>,
     ) -> Result<MySqlResult, Failure> {
         // Unique indexes, the primary key first.
         let unique = strings(
@@ -504,25 +506,32 @@ impl Worker {
             &[database, table],
         )
         .await?;
-        let order = match unique_key(unique) {
+        let key = unique_key(unique);
+        // Reuse the fallback catalog lookup for validating a requested
+        // column. Default browsing on an indexed table needs no extra query.
+        let columns = if sort.is_some() || key.is_none() {
+            strings(
+                &mut self.connection,
+                "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(EXTRA AS CHAR) \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 ORDER BY ORDINAL_POSITION LIMIT ?",
+                &[database, table],
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let sort = validated_sort(sort.as_ref(), &columns).map_err(Failure::Request)?;
+        let order = match key {
             Some(columns) => BrowseOrder {
                 columns,
                 approximate: false,
             },
             // No key (or a view): every column in ordinal order.
-            None => column_order(
-                strings(
-                    &mut self.connection,
-                    "SELECT CAST(COLUMN_NAME AS CHAR), CAST(DATA_TYPE AS CHAR) \
-                     FROM information_schema.COLUMNS \
-                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                     ORDER BY ORDINAL_POSITION LIMIT ?",
-                    &[database, table],
-                )
-                .await?,
-            ),
+            None => column_order(columns),
         };
-        let sql = browse_sql(database, table, &order.columns, offset, limit);
+        let sql = browse_sql(database, table, &order.columns, sort, offset, limit);
         let started = Instant::now();
         let mut collector = Collector::default();
         stream_into(&mut self.connection, &sql, &mut collector)
@@ -1004,24 +1013,56 @@ pub(super) fn objects_of(
     }
 }
 
+/// The native grid can only name a column from the loaded SELECT *.
+/// Never accept an expression, ordinal or an invisible column in its place.
+pub(super) fn validated_sort<'a>(
+    sort: Option<&'a (String, bool)>,
+    columns: &[Vec<String>],
+) -> Result<Option<(&'a str, bool)>, MySqlSessionError> {
+    let Some((name, descending)) = sort else {
+        return Ok(None);
+    };
+    if name.is_empty()
+        || name.contains('\0')
+        || !columns.iter().any(|row| {
+            row.first() == Some(name)
+                && row.get(2).is_some_and(|extra| {
+                    !extra
+                        .split([' ', ','])
+                        .any(|word| word.eq_ignore_ascii_case("INVISIBLE"))
+                })
+        })
+    {
+        return Err(MySqlSessionError::Database(
+            "The selected sort column is unavailable. Reload the table".into(),
+        ));
+    }
+    Ok(Some((name.as_str(), *descending)))
+}
+
 /// `limit + 1` rows so the caller can tell whether another page exists.
 pub(super) fn browse_sql(
     database: &str,
     table: &str,
     key: &[String],
+    sort: Option<(&str, bool)>,
     offset: u64,
     limit: u32,
 ) -> String {
-    let order = if key.is_empty() {
+    let mut terms = Vec::new();
+    if let Some((column, descending)) = sort {
+        let direction = if descending { "DESC" } else { "ASC" };
+        terms.push(format!("{} {direction}", quote_backtick(column)));
+    }
+    for column in key {
+        if sort.is_none_or(|(name, _)| !name.eq_ignore_ascii_case(column)) {
+            terms.push(quote_backtick(column));
+        }
+    }
+    let order = if terms.is_empty() {
         String::new()
     } else {
-        format!(
-            " ORDER BY {}",
-            key.iter()
-                .map(|column| quote_backtick(column))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        format!(" ORDER BY {}", terms.join(", "))
     };
     format!(
         "SELECT * FROM {}.{}{order} LIMIT {} OFFSET {offset}",

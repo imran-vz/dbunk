@@ -248,6 +248,7 @@ enum Request {
         table: String,
         offset: u64,
         limit: u32,
+        sort: Option<(String, bool)>,
     },
     Structure {
         database: String,
@@ -536,6 +537,31 @@ impl MySqlSession {
         limit: u32,
         id: MySqlRequestId,
     ) -> Result<MySqlResult, MySqlSessionError> {
+        self.browse_sorted(database, table, offset, limit, None, id)
+            .await
+    }
+
+    /// Order by a visible column before applying the page offset. The
+    /// boolean selects descending order. Ties keep the normal browse order.
+    pub async fn browse_sorted(
+        &self,
+        database: String,
+        table: String,
+        offset: u64,
+        limit: u32,
+        sort: Option<(String, bool)>,
+        id: MySqlRequestId,
+    ) -> Result<MySqlResult, MySqlSessionError> {
+        for name in [&database, &table]
+            .into_iter()
+            .chain(sort.as_ref().map(|(name, _)| name))
+        {
+            if name.is_empty() || name.contains('\0') || name.len() > 1024 {
+                return Err(MySqlSessionError::Database(
+                    "Invalid MySQL browse identifier".into(),
+                ));
+            }
+        }
         match self
             .request(
                 id.0,
@@ -544,6 +570,7 @@ impl MySqlSession {
                     table,
                     offset,
                     limit: limit.clamp(1, MYSQL_MAX_PAGE_ROWS),
+                    sort,
                 },
             )
             .await?

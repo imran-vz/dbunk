@@ -132,6 +132,27 @@ fn inserts_may_omit_generated_ids_but_never_required_values() {
 }
 
 #[test]
+fn a_new_sort_replaces_the_previous_pages_edit_proofs_for_that_table_only() {
+    let mut pages = Pages::default();
+    let mut old = change();
+    let mut next = old.clone();
+    next.rows[0][0] = Some("1".into());
+    let page = |change: &Change| MySqlResult {
+        columns: change.columns.clone(),
+        rows: change.rows.clone(),
+        ..MySqlResult::default()
+    };
+    pages.remember(&old.namespace, &old.table, &page(&old));
+    pages.remember(&old.namespace, "other", &page(&old));
+    assert!(pages.accepts(&old));
+    pages.remember(&next.namespace, &next.table, &page(&next));
+    assert!(!pages.accepts(&old));
+    assert!(pages.accepts(&next));
+    old.table = "other".into();
+    assert!(pages.accepts(&old));
+}
+
+#[test]
 fn guards_cannot_be_removed_with_malformed_keys_generated_targets_or_duplicate_rows() {
     let mut edit = change();
     let mut layout = shape();

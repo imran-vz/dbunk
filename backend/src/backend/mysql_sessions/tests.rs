@@ -2,7 +2,7 @@
 use super::rows::{self, CellKind, Collector};
 use super::worker::{
     self, authorize, browse_sql, column_order, definition_sql, objects_of, page, pinned_database,
-    timed_out, unique_key, BrowseOrder,
+    timed_out, unique_key, validated_sort, BrowseOrder,
 };
 use super::*;
 use crate::backend::{
@@ -125,11 +125,18 @@ fn collector_keeps_the_last_result_set_and_counts_dropped_rows() {
 #[test]
 fn browse_pages_read_one_row_ahead_and_order_by_the_primary_key() {
     assert_eq!(
-        browse_sql("shop", "order`s", &["id".into(), "line".into()], 50, 25),
+        browse_sql(
+            "shop",
+            "order`s",
+            &["id".into(), "line".into()],
+            None,
+            50,
+            25
+        ),
         "SELECT * FROM `shop`.`order``s` ORDER BY `id`, `line` LIMIT 26 OFFSET 50"
     );
     assert_eq!(
-        browse_sql("shop", "log", &[], 0, 10),
+        browse_sql("shop", "log", &[], None, 0, 10),
         "SELECT * FROM `shop`.`log` LIMIT 11 OFFSET 0"
     );
     let rows = |count: usize| MySqlResult {
@@ -150,6 +157,53 @@ fn browse_pages_read_one_row_ahead_and_order_by_the_primary_key() {
     let cut = page(cut, 10);
     assert!(cut.has_more && cut.truncated);
     assert!(MYSQL_MAX_PAGE_ROWS < MYSQL_MAX_ROWS as u32);
+}
+
+#[test]
+fn mysql_sort_uses_the_selected_column_once_then_every_remaining_key_part() {
+    let key = ["tenant".into(), "id".into()];
+    assert_eq!(
+        browse_sql("shop", "order", &key, Some(("amount", true)), 40, 20),
+        "SELECT * FROM `shop`.`order` ORDER BY `amount` DESC, `tenant`, `id` LIMIT 21 OFFSET 40"
+    );
+    assert_eq!(
+        browse_sql("shop", "order", &key, Some(("id", false)), 0, 20),
+        "SELECT * FROM `shop`.`order` ORDER BY `id` ASC, `tenant` LIMIT 21 OFFSET 0"
+    );
+    assert_eq!(
+        browse_sql(
+            "shop",
+            "log",
+            &[],
+            Some(("body", true)),
+            500,
+            MYSQL_MAX_PAGE_ROWS
+        ),
+        "SELECT * FROM `shop`.`log` ORDER BY `body` DESC LIMIT 501 OFFSET 500"
+    );
+}
+
+#[test]
+fn mysql_sort_accepts_exact_catalog_names_including_punctuation_but_not_raw_sql() {
+    let name = "net`price, id DESC";
+    let columns = vec![
+        vec![name.into(), "decimal".into(), "".into()],
+        vec![
+            "hidden".into(),
+            "int".into(),
+            "DEFAULT_GENERATED INVISIBLE".into(),
+        ],
+    ];
+    let sort = (name.to_string(), true);
+    let order = validated_sort(Some(&sort), &columns).unwrap();
+    assert_eq!(
+        browse_sql("db", "t", &["id".into()], order, 0, 1),
+        "SELECT * FROM `db`.`t` ORDER BY `net``price, id DESC` DESC, `id` LIMIT 2 OFFSET 0"
+    );
+    for bad in ["hidden", "id DESC", "1", "amount; DROP TABLE t", "", "x\0"] {
+        assert!(validated_sort(Some(&(bad.to_string(), false)), &columns).is_err());
+    }
+    assert_eq!(validated_sort(None, &[]).unwrap(), None);
 }
 
 #[test]
@@ -781,6 +835,25 @@ async fn live_session_tree_documents_cancel_and_failures() {
         .unwrap();
     assert_eq!(second.rows[0][0].as_deref(), Some("2"));
     assert!(!second.has_more);
+
+    let epoch = session.data_epoch();
+    for (offset, expected) in [(0, "2"), (1, "1")] {
+        let sorted = session
+            .browse_sorted(
+                "dbunk_live".into(),
+                "orders".into(),
+                offset,
+                1,
+                Some(("total".into(), true)),
+                session.request_id(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sorted.rows[0][0].as_deref(), Some(expected));
+        assert_eq!(sorted.has_more, offset == 0);
+        assert!(!sorted.approximate);
+        assert_eq!(session.data_epoch(), epoch);
+    }
 
     let structure = session
         .structure("dbunk_live".into(), "orders".into())
