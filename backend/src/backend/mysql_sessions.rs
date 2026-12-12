@@ -1061,13 +1061,14 @@ async fn cloned_mysql_options_enforce_tls_versions_through_the_name_bridge() {
         .await
         .unwrap();
         let options = prepared.options.clone();
+        let tls12 = [&rustls::version::TLS12];
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_protocol_versions(if max.is_some() {
             rustls::DEFAULT_VERSIONS
         } else {
-            &[&rustls::version::TLS12]
+            &tls12
         })
         .unwrap()
         .with_no_client_auth()

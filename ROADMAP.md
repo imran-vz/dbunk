@@ -6,7 +6,7 @@ The goal is to replace TablePlus and DBeaver for everyday work across seven engi
 
 All six tabular engines support reviewed edits and whole-table export. The shared grid stages CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet Excel imports in encrypted batches. PostgreSQL uses its own review and mapping workflow. Whole tables stream to CSV, TSV, JSON Lines, XML and Parquet, optionally split into a ZIP. Encrypted table pins support key comparisons, reviewed copies and missing-row selection. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, streams, time series, filters and sketches.
 
-Connection options include PostgreSQL password files, direct TLS and protocol bounds, macOS Kerberos and GSS encryption, MySQL host and role selection, Redis client names, ClickHouse compression, driver deadlines, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
+All six network engines support TLS version bounds. Connection options include PostgreSQL password files, direct TLS and TCP keepalives, macOS Kerberos and GSS encryption, MySQL host and role selection, Redis client names, ClickHouse compression, driver deadlines, strict TDS 8, Always Encrypted with local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
 
 ### Remaining compatibility work
 
@@ -157,7 +157,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
   connection's default DB; re-key open key tabs or reuse the scan session's
   connection.
 - **Redis topology** now supports separate Sentinel credentials, failover without replay, slot-aware routing and cluster scans.
-- **Module viewers** include RedisTimeSeries, RedisBloom and Redis Search index inspection with paged document IDs.
+- **Module viewers** include RedisTimeSeries, RedisBloom and Redis Search index inspection with paged document IDs, bounded aggregate queries and autocomplete.
 - **Advanced tab kinds** — Transaction Builder, Lua / Redis Functions
   scripting, MONITOR capture; parameter substitution for saved commands;
   non-string multi-key compare.
@@ -196,10 +196,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
 Found during the Plan 031 Step 5 / Plan 032 window run on 2026-10-11 and left
 open; the blocking defects from that run were fixed with it.
 
-- **Keyboard: forms** — Tab moves focus to controls below the fold without
-  scrolling them into view (connection form, Test/Save). Enter in a field does
-  not submit single-purpose forms (Open table, Unlock credentials). Setup gate
-  Tab order visits the password fields before the storage options above them.
+- **Keyboard checks**. Retest Tab and Shift-Tab through the visible form controls in page order, including fields below the fold. Check Enter in Open table, Rename and Unlock credentials with and without marked input.
 - **Table grid polish (Plan 032)** — hiding a column in the Columns popover
   moves it to the bottom of the list, so the item under the pointer changes.
   The outcome-unknown strip says "refresh, then Mark resolved" but Mark
@@ -207,8 +204,7 @@ open; the blocking defects from that run were fixed with it.
   review, and the UPDATE is guarded). The inline cell editor shows IME
   composition without the marked-text underline.
 - **Engine surfaces (Plan 031)** — MySQL: the default database is not expanded
-  on connect; the tree has no Shift-Enter for structure; Stop on `SLEEP()`
-  kills the query server-side but the result shows as an ordinary success.
+  on connect; the tree has no Shift-Enter for structure.
   ClickHouse: header-click sort shows no sort indicator, and numbers are left
   aligned unlike the PostgreSQL grid. Sidebar: the empty project picker label
   is clipped.

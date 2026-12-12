@@ -126,6 +126,8 @@ required-features = ["isolated-profile"]
 
 # Both workspace roots must select the same pinned transport patches.
 [patch.crates-io]
+sqlx-core = { path = "vendor/sqlx-core" }
+sqlx-mysql = { path = "vendor/sqlx-mysql" }
 libgssapi = { path = "vendor/libgssapi" }
 scylla = { path = "vendor/scylla" }
 tiberius = { path = "vendor/tiberius" }

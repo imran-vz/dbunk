@@ -334,6 +334,19 @@ impl Toggles {
             | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" => {
                 self.always_encrypted
             }
+            "tls-min-version" | "tls-max-version" => match engine {
+                Engine::MySql => matches!(
+                    self.mysql_mode(),
+                    MySqlTlsMode::VerifyCa | MySqlTlsMode::VerifyIdentity
+                ),
+                Engine::ClickHouse => self.https,
+                Engine::Redis => self.redis_tls && self.redis_verify,
+                Engine::Cassandra => {
+                    self.cql_bundle || (self.cassandra_tls && self.cassandra_verify)
+                }
+                Engine::SqlServer => self.sql_tls && self.sql_verify,
+                _ => false,
+            },
             "pg-kerberos" => self.pg_ticket,
             "pg-negotiation" | "pg-min-protocol" | "pg-max-protocol" | "channel-binding"
             | "root-cert"
@@ -517,6 +530,7 @@ impl Engine {
             | "cql-pool" | "cql-connect" | "cql-request" | "cql-agreement" | "cql-metadata"
             | "cql-read-policy" | "cql-routing" | "consistency" | "serial-consistency"
             | "compression" => self == Self::Cassandra,
+            "tls-min-version" | "tls-max-version" => !matches!(self, Self::Postgres | Self::Sqlite),
             "root-cert" => self != Self::Sqlite,
             "client-cert" | "client-key" => !matches!(self, Self::Sqlite | Self::SqlServer),
             "server-name" => matches!(
@@ -684,6 +698,14 @@ pub(super) fn initial_values(
     ] {
         if let Some(n) = n {
             values.push((key, n.to_string()));
+        }
+    }
+    for (key, bound) in [
+        ("tls-min-version", options.tls_min_version),
+        ("tls-max-version", options.tls_max_version),
+    ] {
+        if let Some(version) = bound {
+            values.push((key, version.as_str().to_owned()));
         }
     }
     let database_key = if matches!(settings, Redis(_)) {
@@ -958,6 +980,12 @@ pub(super) fn input(
                 v.parse::<u64>()
                     .map_err(|_| "Enter a memory limit in bytes")
             })
+            .transpose()?,
+        tls_min_version: optional("tls-min-version")
+            .map(|v| v.parse::<dbunk_lib::backend::TlsVersion>())
+            .transpose()?,
+        tls_max_version: optional("tls-max-version")
+            .map(|v| v.parse::<dbunk_lib::backend::TlsVersion>())
             .transpose()?,
         ca_path: optional("root-cert"),
         client_cert: optional("client-cert"),
@@ -1686,8 +1714,13 @@ mod tests {
             environment: DevelopmentEnvironment::Production,
             safe_mode: DevelopmentSafeMode::Strict,
             read_only: true,
-            ssl: false,
-            options: AdapterOptions::default(),
+            ssl: true,
+            options: AdapterOptions {
+                mysql_tls: Some(MySqlTlsMode::VerifyIdentity),
+                tls_min_version: Some(dbunk_lib::backend::TlsVersion::V12),
+                tls_max_version: Some(dbunk_lib::backend::TlsVersion::V13),
+                ..Default::default()
+            },
             ssh_tunnel: None,
         });
         let initial = initial_values(&saved);

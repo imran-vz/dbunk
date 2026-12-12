@@ -159,6 +159,14 @@ fn clickhouse_option(key: &str) -> bool {
             | "hostname_in_certificate"
             | "tlsservername"
             | "tls_server_name"
+            | "tlsminversion"
+            | "tls_min_version"
+            | "tlsmaxversion"
+            | "tls_max_version"
+            | "sslminprotocolversion"
+            | "ssl_min_protocol_version"
+            | "sslmaxprotocolversion"
+            | "ssl_max_protocol_version"
             | "tls"
             | "ssl"
             | "secure"
@@ -428,6 +436,14 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
     if database.len() > 256 || database.contains('/') {
         return Err(INVALID.into());
     }
+    options.tls_min_version = params
+        .take(&["tlsminversion", "sslminprotocolversion"])?
+        .map(|s| s.parse::<crate::TlsVersion>())
+        .transpose()?;
+    options.tls_max_version = params
+        .take(&["tlsmaxversion", "sslmaxprotocolversion"])?
+        .map(|s| s.parse::<crate::TlsVersion>())
+        .transpose()?;
     options.ca_path = params.take(&["sslca", "cacert", "rootcert", "capath"])?;
     options.client_cert = params.take(&["sslcert", "clientcert"])?;
     options.client_key = params.take(&["sslkey", "clientkey"])?;
@@ -785,6 +801,41 @@ fn validate(form: &Form) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn version_bounds_require_a_verified_transport_and_cannot_be_ignored() {
+        use crate::TlsVersion::{V12, V13};
+        for uri in [
+            "mysql://u@db/app?sslmode=verify_identity&tlsMinVersion=1.2&tlsMaxVersion=TLSv1.3",
+            "rediss://db/0?tls_min_version=1.2&tls_max_version=1.3",
+            "clickhouse+https://db/main?ssl_min_protocol_version=TLSv1.2&tlsMaxVersion=1.3",
+            "cassandras://db/app?tls_min_version=1.2&tls_max_version=1.3",
+            "Server=db;Encrypt=True;TLS Min Version=1.2;TLS Max Version=1.3",
+        ] {
+            let settings = parse(uri).unwrap_or_else(|e| panic!("{uri} {e}")).settings;
+            let options = match settings {
+                Form::MySQL(c) => c.options,
+                Form::ClickHouse(c) => c.options,
+                Form::Redis(c) => c.options,
+                Form::SqlServer(c) | Form::Cassandra(c) => c.options,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                (options.tls_min_version, options.tls_max_version),
+                (Some(V12), Some(V13))
+            );
+        }
+        for uri in [
+            "mysql://u@db/app?sslmode=preferred&tlsMinVersion=1.3",
+            "redis://db/0?tlsMinVersion=1.3",
+            "rediss://db/0?verify=false&tlsMaxVersion=1.2",
+            "clickhouse+https://db/main?tlsMinVersion=1.3&tlsMaxVersion=1.2",
+            "cassandras://db/app?tlsMinVersion=1.0",
+            "Server=db;Encrypt=True;TrustServerCertificate=True;TLS Max Version=1.2",
+        ] {
+            assert!(parse(uri).is_err(), "{uri}");
+        }
+    }
+
     #[test]
     fn connection_budgets_keep_driver_units_and_compression_separate_from_server_settings() {
         let Form::SqlServer(sql)=parse("jdbc:sqlserver://db.example:1433;user=reader;encrypt=true;loginTimeout=20;queryTimeout=75;packetSize=8192;workstationID=studio").unwrap().settings else{panic!()};

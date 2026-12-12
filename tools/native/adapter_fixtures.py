@@ -379,7 +379,7 @@ wait""",
         flags += ["--entrypoint", "sh"]
         settings = ""
         if tls:
-            settings = "--port 0 --tls-port 6379 --tls-cert-file /tmp/tls.crt --tls-key-file /tmp/tls.key --tls-ca-cert-file /tmp/ca.crt --tls-auth-clients yes"
+            settings = "--port 0 --tls-port 6379 --tls-cert-file /tmp/tls.crt --tls-key-file /tmp/tls.key --tls-ca-cert-file /tmp/ca.crt --tls-auth-clients yes --tls-protocols TLSv1.2"
         if kind == "redis-cluster":
             settings = "--cluster-enabled yes --cluster-announce-ip 127.0.0.1 --cluster-config-file /tmp/nodes.conf"
         cmd = ["-ec", 'exec redis-server --requirepass "$REDISCLI_AUTH" ' + settings]

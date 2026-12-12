@@ -562,6 +562,8 @@ impl Form {
                 "TLS server name",
                 data.tls.server_name.unwrap_or_default(),
             ),
+            ("tls-min-version", "Minimum TLS (1.2 or 1.3)", String::new()),
+            ("tls-max-version", "Maximum TLS (1.2 or 1.3)", String::new()),
             (
                 "busy-timeout",
                 "Busy timeout (ms, default 5000)",
@@ -939,6 +941,8 @@ impl Form {
             "client-cert",
             "client-key",
             "server-name",
+            "tls-min-version",
+            "tls-max-version",
         ] {
             if key == "password" || !self.value(key, cx).is_empty() {
                 self.replace_field(key, String::new(), window, cx);

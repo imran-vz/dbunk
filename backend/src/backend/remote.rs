@@ -87,6 +87,8 @@ struct Endpoint {
     database: String,
     tls: bool,
     verify: bool,
+    tls_min_version: Option<crate::TlsVersion>,
+    tls_max_version: Option<crate::TlsVersion>,
     ca_path: Option<String>,
     client_cert: Option<String>,
     client_key: Option<String>,
@@ -131,6 +133,7 @@ impl Endpoint {
             return Err("Choose a SQL Server or Cassandra connection".into());
         };
         let o = &c.options;
+        crate::dispatch::transport::validate_versions(o, c.use_tls, c.verify_tls_cert)?;
         if connection.engine() == DatabaseEngine::SqlServer {
             validate_sql_transport(o, c.use_tls)?;
         }
@@ -142,6 +145,8 @@ impl Endpoint {
             database: c.database.clone(),
             tls: c.use_tls,
             verify: c.verify_tls_cert,
+            tls_min_version: o.tls_min_version,
+            tls_max_version: o.tls_max_version,
             ca_path: o.ca_path.clone(),
             client_cert: o.client_cert.clone(),
             client_key: o.client_key.clone(),

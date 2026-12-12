@@ -228,6 +228,11 @@ pub(super) async fn open(connection: &RedisStoredConnection) -> Result<Client, S
             "This Redis operation requires a native session to verify the remote TLS name".into(),
         );
     }
+    if options.tls_min_version.is_some() || options.tls_max_version.is_some() {
+        return Err(
+            "This Redis operation requires a native session to enforce TLS version bounds".into(),
+        );
+    }
     if !transport::has_material(options) {
         return Client::open(info).map_err(redis_err);
     }

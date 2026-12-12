@@ -588,6 +588,20 @@ async fn main() -> Result<(), String> {
         extra["useTls"] = json!(true);
         extra["verifyTlsCert"] = json!(true);
     }
+    match kind.as_str() {
+        "mysql-verified" | "sqlserver-verified" | "sqlserver-ae" | "redis-tls"
+        | "cassandra-bundle" | "cassandra-tls" => {
+            extra["options"]["tlsMaxVersion"] = json!("TLSv1.2");
+        }
+        "clickhouse-tls" | "clickhouse-tcp-tls" => {
+            extra["options"]["tlsMinVersion"] = json!("TLSv1.3");
+        }
+        "sqlserver-strict" => {
+            extra["options"]["tlsMinVersion"] = json!("TLSv1.2");
+            extra["options"]["tlsMaxVersion"] = json!("TLSv1.3");
+        }
+        _ => {}
+    }
     if kind == "sqlserver-ae" {
         extra["options"]["sqlKeystore"] = json!(env::var("DBUNK_AE_FILE").unwrap());
         extra["options"]["sqlKeyAlias"] = json!("dbunk-fixture");
@@ -746,6 +760,26 @@ async fn main() -> Result<(), String> {
             return Err("TLSv1.2 client unexpectedly accepted a TLSv1.3-only server".into());
         }
     }
+    if matches!(
+        kind.as_str(),
+        "sqlserver-verified" | "sqlserver-ae" | "redis-tls"
+    ) {
+        let mut incompatible = form.clone();
+        incompatible["options"]["tlsMinVersion"] = json!("TLSv1.3");
+        incompatible["options"]["tlsMaxVersion"] = json!("TLSv1.3");
+        let settings = serde_json::from_value(incompatible).map_err(|e| e.to_string())?;
+        let blocked = backend
+            .test_engine_with_credentials(
+                None,
+                settings,
+                secret.clone(),
+                env::var("DBUNK_AE_PASS").unwrap_or_default(),
+            )
+            .await?;
+        if !matches!(blocked, DevelopmentConnectionTest::Failed { .. }) {
+            return Err("TLSv1.3 client accepted a TLSv1.2-only fixture".into());
+        }
+    }
     if kind == "cassandra-tls" {
         let mut wrong = form.clone();
         wrong["options"]["cassandraPeers"] =
@@ -797,6 +831,18 @@ async fn main() -> Result<(), String> {
                 .open_mysql_session(id_conn.clone())
                 .await
                 .map_err(|e| format!("{e:?}"))?;
+            if kind == "mysql-verified" {
+                let negotiated = session
+                    .query(
+                        "SHOW SESSION STATUS LIKE 'Ssl_version'".into(),
+                        None,
+                        true,
+                        session.request_id(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(negotiated.rows[0][1].as_deref(), Some("TLSv1.2"));
+            }
             if matches!(kind.as_str(), "mysql" | "mariadb" | "mysql-verified") {
                 use mysql_sessions::{MySqlCancel, MySqlSessionError};
                 use std::time::Duration;

@@ -615,6 +615,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.sql_date_format.is_some()
                 || o.sql_lock_timeout_ms.is_some()))
         || (engine == E::SqlServer && (o.client_cert.is_some() || o.client_key.is_some()))
+        || (engine == E::SQLite && (o.tls_min_version.is_some() || o.tls_max_version.is_some()))
         || (engine == E::SQLite && transport::has_material(o))
         || o.tunnel_server_name.is_some()
     {

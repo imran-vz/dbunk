@@ -694,6 +694,15 @@ fn trust_changes_require_new_credentials_and_mismatched_options_are_rejected() {
     let mut input = remote("sql.invalid", 1433);
     let build = |form| DevelopmentEngineConnection::SqlServer(form).into_stored("sql".into(), None);
     let old = build(input.clone()).unwrap();
+    input.options.tls_max_version = Some(crate::TlsVersion::V12);
+    assert!(!credentials::destination_matches(
+        &build(input.clone()).unwrap(),
+        &old
+    ));
+    input.options.tls_min_version = Some(crate::TlsVersion::V13);
+    assert!(build(input.clone()).is_err());
+    input.options.tls_min_version = None;
+    input.options.tls_max_version = None;
     input.options.ca_path = Some("/certs/other.pem".into());
     assert!(!credentials::destination_matches(
         &build(input.clone()).unwrap(),

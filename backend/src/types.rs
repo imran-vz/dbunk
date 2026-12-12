@@ -555,11 +555,44 @@ pub struct SqliteExtension {
     pub entry_point: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TlsVersion {
+    #[serde(rename = "TLSv1.2")]
+    V12,
+    #[serde(rename = "TLSv1.3")]
+    V13,
+}
+
+impl TlsVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V12 => "TLSv1.2",
+            Self::V13 => "TLSv1.3",
+        }
+    }
+}
+
+impl FromStr for TlsVersion {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "TLSv1.2" | "1.2" => Ok(Self::V12),
+            "TLSv1.3" | "1.3" => Ok(Self::V13),
+            _ => Err("Enter TLSv1.2 or TLSv1.3"),
+        }
+    }
+}
+
 /// Additional driver settings. The connection's engine determines the valid
 /// subset. Secrets live exclusively in the credential store.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdapterOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_min_version: Option<TlsVersion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_max_version: Option<TlsVersion>,
     pub ca_path: Option<String>,
     pub client_cert: Option<String>,
     pub client_key: Option<String>,

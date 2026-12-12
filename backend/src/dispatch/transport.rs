@@ -12,11 +12,41 @@ pub(crate) fn has_material(options: &AdapterOptions) -> bool {
     options.ca_path.is_some() || options.client_cert.is_some() || options.client_key.is_some()
 }
 
+pub(crate) fn tls_versions(
+    min: Option<crate::TlsVersion>,
+    max: Option<crate::TlsVersion>,
+) -> Result<&'static [&'static rustls::SupportedProtocolVersion], String> {
+    use crate::TlsVersion::{V12, V13};
+    static VERSIONS_12: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+    static VERSIONS_13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    match (min, max) {
+        (Some(V13), Some(V12)) => Err("Minimum TLS version exceeds maximum TLS version".into()),
+        (Some(V13), _) => Ok(&VERSIONS_13),
+        (_, Some(V12)) => Ok(&VERSIONS_12),
+        _ => Ok(rustls::DEFAULT_VERSIONS),
+    }
+}
+
+pub(crate) fn validate_versions(
+    options: &AdapterOptions,
+    encrypted: bool,
+    verify: bool,
+) -> Result<(), String> {
+    if options.tls_min_version.is_some() || options.tls_max_version.is_some() {
+        if !encrypted || !verify {
+            return Err("TLS protocol bounds require verified TLS".into());
+        }
+        tls_versions(options.tls_min_version, options.tls_max_version)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_material(
     options: &AdapterOptions,
     encrypted: bool,
     verify: bool,
 ) -> Result<(), String> {
+    validate_versions(options, encrypted, verify)?;
     if !encrypted && has_material(options) {
         return Err("Certificate files require TLS".into());
     }
@@ -42,7 +72,8 @@ pub(crate) fn verified_config(
         client_cert_path: options.client_cert.as_deref().map(Into::into),
         client_key_path: options.client_key.as_deref().map(Into::into),
     };
-    tls::native::client_config(&tls)
+    let versions = tls_versions(options.tls_min_version, options.tls_max_version)?;
+    tls::native::client_config_with_versions(&tls, versions)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "TLS verification is unavailable".into())
 }

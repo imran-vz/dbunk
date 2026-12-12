@@ -53,13 +53,16 @@ pub(super) async fn request(
     let https = url.scheme() == "https";
     let options = &ch.options;
     transport::validate_material(options, https, true)?;
+    let custom_tls = transport::has_material(options)
+        || options.tls_min_version.is_some()
+        || options.tls_max_version.is_some();
     let override_name = options
         .server_name
         .as_ref()
         .or(options.tunnel_server_name.as_ref());
     let gzip = super::settings::compression(ch) == "gzip";
     let client = if override_name.is_none()
-        && !transport::has_material(options)
+        && !custom_tls
         && options.clickhouse_connect_timeout_ms.is_none()
         && !gzip
     {
@@ -98,7 +101,7 @@ pub(super) async fn request(
                 );
             }
         }
-        if transport::has_material(options) {
+        if custom_tls {
             let host = url.host_str().ok_or("Missing ClickHouse host")?.to_owned();
             let options = options.clone();
             let config =

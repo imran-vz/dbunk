@@ -705,6 +705,12 @@ impl Form {
                 _ => "Transport",
             };
             let mut section = ui::section(title).child(view);
+            if let (Some(min), Some(max)) = (
+                field(self, "tls-min-version"),
+                field(self, "tls-max-version"),
+            ) {
+                section = section.child(grid(2).child(min).child(max));
+            }
             let mut files = grid(2);
             let mut has_files = false;
             for (key, pick) in TLS_FILES.into_iter().zip([

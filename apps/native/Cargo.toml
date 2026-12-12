@@ -62,6 +62,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 # does not inherit `[patch]`, so the ones its closure needs are repeated here
 # at the same revisions.
 [patch.crates-io]
+sqlx-core = { path = "../../backend/vendor/sqlx-core" }
+sqlx-mysql = { path = "../../backend/vendor/sqlx-mysql" }
 libgssapi = { path = "../../backend/vendor/libgssapi" }
 scylla = { path = "../../backend/vendor/scylla" }
 tiberius = { path = "../../backend/vendor/tiberius" }

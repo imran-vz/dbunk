@@ -675,7 +675,9 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
     // Session tuning (timeouts, consistency, cache sizes) does not
     // change who receives credentials. Identity and routing choices do.
     if let (Some(a), Some(b)) = (supplied.adapter_options(), stored.adapter_options()) {
-        if a.ca_path != b.ca_path
+        if a.tls_min_version != b.tls_min_version
+            || a.tls_max_version != b.tls_max_version
+            || a.ca_path != b.ca_path
             || a.client_cert != b.client_cert
             || a.client_key != b.client_key
             || a.server_name != b.server_name

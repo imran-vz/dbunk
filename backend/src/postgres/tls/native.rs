@@ -40,7 +40,13 @@ pub(crate) fn postgres_config(
     tls: &ResolvedTls,
     options: &crate::PgDriverOptions,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
-    let versions = protocols(tls, options)?;
+    client_config_with_versions(tls, protocols(tls, options)?)
+}
+
+pub(crate) fn client_config_with_versions(
+    tls: &ResolvedTls,
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
     if tls.mode == PgTlsMode::Disable {
         return Ok(None);
     }

@@ -29,6 +29,8 @@ async def check_bundle(root, host_id, port, probe):
     async def route(reader, writer):
         tasks = []
         try:
+            if writer.get_extra_info("ssl_object").version() != "TLSv1.2":
+                return
             upstream, out = await asyncio.open_connection("127.0.0.1", port)
             tasks = [
                 asyncio.create_task(forward(reader, out)),
@@ -45,6 +47,8 @@ async def check_bundle(root, host_id, port, probe):
 
     async def metadata(reader, writer):
         try:
+            if writer.get_extra_info("ssl_object").version() != "TLSv1.2":
+                return
             header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
             if not header.startswith(b"GET /metadata "):
                 return

@@ -16,7 +16,7 @@ pub mod server_tools;
 mod session_settings;
 pub use crate::types::{
     AdapterOptions, AttachmentKey, CipherHash, MySqlTlsMode, SqliteAttachment,
-    SqliteCipherSettings, SqliteExtension,
+    SqliteCipherSettings, SqliteExtension, TlsVersion,
 };
 pub mod completion;
 pub mod connection_diagnosis;
