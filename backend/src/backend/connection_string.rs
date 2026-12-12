@@ -121,6 +121,7 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
     let mut params = Params::default();
     let raw = raw.trim();
     let url = raw.strip_prefix("jdbc:").unwrap_or(raw);
+    let jdbc = url != raw;
     let location = url.strip_prefix("sqlite:").unwrap_or(url);
     let local_file = location.strip_prefix("file:").unwrap_or(location);
     let short_sqlite = (location != url || local_file != location || raw == ":memory:")
@@ -147,11 +148,17 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             let (body, query) = tail.split_once('?').unwrap_or((tail, ""));
             params.query(query)?;
             let (authority, path) = body.split_once('/').unwrap_or((body, ""));
-            (
-                scheme.to_ascii_lowercase(),
-                authority.to_owned(),
-                decode(path)?,
-            )
+            // ClickHouse JDBC defaults to HTTP. A native clickhouse:// URI uses
+            // the binary protocol, even if a nonstandard port is supplied.
+            let mut scheme = scheme.to_ascii_lowercase();
+            if jdbc {
+                scheme = match scheme.as_str() {
+                    "clickhouse" | "ch" | "clickhouse:http" | "ch:http" => "clickhouse+http".into(),
+                    "clickhouse:https" | "ch:https" => "clickhouse+https".into(),
+                    _ => scheme,
+                };
+            }
+            (scheme, authority.to_owned(), decode(path)?)
         }
     } else {
         ado::parse(raw, &mut params)?;
@@ -251,12 +258,22 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             sentinel_password,
         });
     }
-    let mut all = hosts.split(',');
-    let (mut host, port) = split_host(all.next().ok_or(INVALID)?)?;
-    let others = all.collect::<Vec<_>>();
-    for peer in &others {
-        split_host(peer)?;
-    }
+    let socket = matches!(scheme.as_str(), "redis+unix" | "unix");
+    let (mut host, port, others, path) = if socket {
+        if !hosts.is_empty() || path.is_empty() || path.starts_with('/') || path.trim_end() != path
+        {
+            return Err(INVALID.into());
+        }
+        (format!("/{path}"), None, Vec::new(), String::new())
+    } else {
+        let mut all = hosts.split(',');
+        let (host, port) = split_host(all.next().ok_or(INVALID)?)?;
+        let others = all.collect::<Vec<_>>();
+        for peer in &others {
+            split_host(peer)?;
+        }
+        (host, port, others, path)
+    };
     if others.len() > 31
         || hosts.len() > 4096
         || host.contains('\\') && !matches!(scheme.as_str(), "sqlserver" | "mssql")
@@ -310,6 +327,9 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 Some("required") => MySqlTlsMode::Required,
                 Some("verify-ca") => MySqlTlsMode::VerifyCa,
                 Some("verify-identity") => MySqlTlsMode::VerifyIdentity,
+                Some("verify-full") if scheme == "mariadb" => MySqlTlsMode::VerifyIdentity,
+                Some("trust") if scheme == "mariadb" => MySqlTlsMode::Required,
+                Some("disable") if scheme == "mariadb" => MySqlTlsMode::Disabled,
                 None => match tls {
                     Some(false) => MySqlTlsMode::Disabled,
                     Some(true) => MySqlTlsMode::VerifyIdentity,
@@ -320,7 +340,16 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             options.mysql_tls = Some(mode);
             options.mysql_hosts = (!others.is_empty()).then(|| others.join(","));
             options.mysql_socket = params.take(&["socket", "unixsocket"])?;
-            options.mysql_charset = params.take(&["charset", "characterencoding"])?;
+            let jdbc_encoding = jdbc && params.0.contains_key("characterencoding");
+            options.mysql_charset = params
+                .take(&["charset", "characterencoding"])?
+                .map(|value| {
+                    if jdbc_encoding && value.eq_ignore_ascii_case("UTF-8") {
+                        "utf8mb4".into()
+                    } else {
+                        value
+                    }
+                });
             options.mysql_collation = params.take(&["collation", "connectioncollation"])?;
             options.mysql_time_zone = params.take(&["timezone", "connectiontimezone"])?;
             options.mysql_sql_mode = params.take(&["sqlmode"])?;
@@ -339,8 +368,11 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 ssh_tunnel: None,
             })
         }
-        "redis" | "rediss" | "redis+sentinel" | "rediss+sentinel" | "redis+cluster"
-        | "rediss+cluster" => {
+        "redis+unix" | "unix" | "redis" | "rediss" | "redis+sentinel" | "rediss+sentinel"
+        | "redis+cluster" | "rediss+cluster" => {
+            if socket && (tls == Some(true) || verify.is_some()) {
+                return Err(CONFLICT.into());
+            }
             let encrypted = scheme.starts_with("rediss");
             if encrypted && tls == Some(false) {
                 return Err(CONFLICT.into());
@@ -558,6 +590,36 @@ fn validate(form: &Form) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn jdbc_transport_defaults_are_specific_to_the_driver() {
+        for (uri, native, tls, port) in [
+            ("clickhouse://db/default", true, false, 9000),
+            ("jdbc:clickhouse://db/default", false, false, 8123),
+            ("jdbc:ch:http://db:9000/default", false, false, 9000),
+            ("jdbc:clickhouse:https://db/default", false, true, 8443),
+            ("jdbc:ch://db:1234/default?ssl=true", false, true, 1234),
+        ] {
+            let Form::ClickHouse(c) = parse(uri).unwrap().settings else {
+                panic!()
+            };
+            assert_eq!(
+                (c.options.clickhouse_native, c.use_https, c.port),
+                (native, tls, port)
+            );
+        }
+        assert!(parse("jdbc:ch:https://db/default?ssl=false").is_err());
+        let Form::MySQL(c) =
+            parse("jdbc:mariadb://db/orders?sslMode=verify-full&characterEncoding=UTF-8")
+                .unwrap()
+                .settings
+        else {
+            panic!()
+        };
+        assert_eq!(c.options.mysql_tls, Some(MySqlTlsMode::VerifyIdentity));
+        assert_eq!(c.options.mysql_charset.as_deref(), Some("utf8mb4"));
+        assert!(parse("jdbc:mysql://db/orders?sslMode=trust").is_err());
+    }
+
+    #[test]
     fn local_file_options_and_jdbc_do_not_change_the_file_or_access_mode() {
         for input in [
             "file:/tmp/a%20b?mode=ro",
@@ -646,6 +708,26 @@ mod tests {
             (true, 8443, Some(4))
         );
     }
+    #[test]
+    fn redis_socket_import_preserves_paths_and_rejects_mixed_transports() {
+        let parsed =
+            parse("redis+unix://alice:db%40pw@/tmp/redis%20test.sock?db=2&protocol=3").unwrap();
+        assert_eq!(parsed.password, "db@pw");
+        let Form::Redis(c) = parsed.settings else {
+            unreachable!()
+        };
+        assert_eq!(c.host, "/tmp/redis test.sock");
+        assert!(c.options.redis_resp3 && !c.use_tls && c.db_number == 2);
+        for invalid in [
+            "unix://host/tmp/file",
+            "unix:///tmp/file?tls=true",
+            "unix:///tmp/file?sentinel=primary",
+            "redis+unix:///tmp/file?cluster=true",
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+    }
+
     #[test]
     fn rejects_ambiguous_or_weakened_security_without_echoing_credentials() {
         for input in [

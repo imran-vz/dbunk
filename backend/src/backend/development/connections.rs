@@ -13,9 +13,10 @@ pub(in crate::backend) mod engine_connections;
 #[path = "redis_session.rs"]
 mod redis_session;
 pub use redis_session::{
-    RedisConsoleOutcome, RedisDatabase, RedisKey, RedisKeyInspection, RedisKeyValue, RedisOverview,
-    RedisPolicy, RedisScanPage, RedisSession, RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS,
-    REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
+    RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
+    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisScanPage, RedisSession,
+    RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS,
+    REDIS_SCAN_COUNT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -386,9 +387,15 @@ impl Backend {
                             {
                                 let changed = old.options.aad_token != new.options.aad_token
                                     || old.options.sql_kerberos != new.options.sql_kerberos
-                                    || old.options.sql_azure_cli != new.options.sql_azure_cli;
-                                if changed && !new.options.sql_kerberos && !new.options.sql_azure_cli && password.is_empty() {
+                                    || old.options.sql_azure_cli != new.options.sql_azure_cli
+                                    || old.options.sql_managed_identity != new.options.sql_managed_identity;
+                                if changed && !new.options.sql_kerberos && !new.options.sql_azure_cli && !new.options.sql_managed_identity && password.is_empty() {
                                     return Err("Enter a new credential when switching SQL Server authentication".into());
+                                }
+                            }
+                            if let StoredConnection::SQLite(db) = &connection {
+                                if db.options.cipher_raw_key && !password.is_empty() {
+                                    crate::backend::sqlite_files::validate_raw_key(&password)?;
                                 }
                             }
                             if let StoredConnection::Redis(redis) = &mut connection {
@@ -785,7 +792,7 @@ async fn prepare_engine_probe(
     require_supported(&connection, authority)?;
     // A new authentication boundary must never receive an old credential.
     // A ticket or plain file does not use the credential it replaces.
-    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli)
+    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
         || matches!(&connection, StoredConnection::SQLite(file) if !file.options.sqlcipher);
     if !passwordless
         && password.is_empty()

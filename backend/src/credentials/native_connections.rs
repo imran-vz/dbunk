@@ -103,7 +103,7 @@ pub(crate) async fn mutate(
         } => {
             let previous = all.iter().find(|old| old.id() == connection.id());
             let changed = previous.is_some_and(|old| !destination_matches(connection, old));
-            let remove = matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli)
+            let remove = matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
                 || matches!(connection, StoredConnection::SQLite(sql) if !sql.options.sqlcipher
                     && previous.is_some_and(|old| old.adapter_options().is_some_and(|o| o.sqlcipher)));
             if changed && !remove && password.is_empty() && secrets.contains_key(connection.id()) {

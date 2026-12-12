@@ -15,6 +15,30 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     {
         return Err("Select SQLCipher compatibility 1 through 4 for an encrypted file".into());
     }
+    if !options.sqlcipher
+        && (options.cipher_raw_key
+            || options.cipher_page_size.is_some()
+            || options.cipher_kdf_iter.is_some()
+            || options.cipher_kdf_hash.is_some()
+            || options.cipher_hmac_hash.is_some())
+    {
+        return Err("Enable SQLCipher before setting encryption options".into());
+    }
+    if options
+        .cipher_page_size
+        .is_some_and(|n| !(512..=65536).contains(&n) || !n.is_power_of_two())
+    {
+        return Err("SQLCipher page size must be a power of two from 512 to 65536".into());
+    }
+    if options
+        .cipher_kdf_iter
+        .is_some_and(|n| n == 0 || n > i32::MAX as u32)
+    {
+        return Err("SQLCipher KDF iterations must be between 1 and 2147483647".into());
+    }
+    if options.cipher_raw_key && options.cipher_kdf_iter.is_some() {
+        return Err("SQLCipher raw keys bypass passphrase iterations".into());
+    }
     if options.sqlite_attachments.len() > 10 {
         return Err("Attach up to ten databases".into());
     }
@@ -35,6 +59,26 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     crate::dispatch::transport::busy_timeout(options).map(|_| ())
 }
 
+pub(super) fn validate_raw_key(value: &str) -> Result<(), String> {
+    if !matches!(value.len(), 64 | 96) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(
+            "Enter 64 hex digits for the key, optionally followed by 32 hex digits of salt".into(),
+        );
+    }
+    Ok(())
+}
+
+fn key_text(settings: &AdapterOptions, secret: &str) -> Result<String, String> {
+    if settings.cipher_raw_key {
+        validate_raw_key(secret)?;
+        Ok(format!("x'{secret}'"))
+    } else if secret.is_empty() || secret.contains('\0') || secret.len() > 4096 {
+        Err("Enter a SQLCipher passphrase of 1 to 4096 bytes".into())
+    } else {
+        Ok(secret.to_owned())
+    }
+}
+
 fn configured(
     config: SqliteConnectOptions,
     settings: &AdapterOptions,
@@ -43,15 +87,28 @@ fn configured(
     validate(settings)?;
     let mut config = crate::dispatch::transport::sqlite_options(config, settings)?;
     if settings.sqlcipher {
-        if secret.is_empty() || secret.contains('\0') || secret.len() > 4096 {
-            return Err("Enter a SQLCipher passphrase of 1 to 4096 bytes".into());
-        }
-        // SQLx emits PRAGMA key first. SQLite does not allow parameters here.
-        config = config
-            .disable_statement_logging()
-            .pragma("key", format!("'{}'", secret.replace('\'', "''")));
+        let key = key_text(settings, secret)?;
+        // SQLx normally emits kdf_iter before cipher_compatibility. Apply the
+        // preset immediately after the key so it cannot erase explicit overrides.
+        let mut first = format!("'{}'", key.replace('\'', "''"));
         if let Some(version) = settings.cipher_compatibility {
-            config = config.pragma("cipher_compatibility", version.to_string());
+            first.push_str(&format!("; PRAGMA cipher_compatibility = {version}"));
+        }
+        config = config.disable_statement_logging().pragma("key", first);
+        if let Some(n) = settings.cipher_kdf_iter {
+            config = config.pragma("kdf_iter", n.to_string());
+        }
+        if let Some(n) = settings.cipher_page_size {
+            config = config.pragma("cipher_page_size", n.to_string());
+        }
+        if let Some(hash) = settings.cipher_kdf_hash {
+            config = config.pragma(
+                "cipher_kdf_algorithm",
+                format!("PBKDF2_HMAC_{}", hash.name()),
+            );
+        }
+        if let Some(hash) = settings.cipher_hmac_hash {
+            config = config.pragma("cipher_hmac_algorithm", format!("HMAC_{}", hash.name()));
         }
     }
     Ok(config)
@@ -74,8 +131,7 @@ pub(super) async fn open(
     let options = configured(config, settings, secret)?;
     let mut conn = options.connect().await.map_err(|e| {
         if settings.sqlcipher {
-            "Could not unlock the file. Check the SQLCipher passphrase and compatibility version."
-                .to_owned()
+            "Could not unlock the file. Check the SQLCipher key and encryption options.".to_owned()
         } else {
             format!("Could not open the SQLite database: {e}")
         }
@@ -107,7 +163,7 @@ pub(super) async fn open(
             .bind(uri.as_str())
             .bind(&attachment.schema);
         if settings.sqlcipher {
-            query = query.bind(secret);
+            query = query.bind(key_text(settings, secret)?);
         }
         query.execute(&mut conn).await.map_err(|_| {
             format!(
@@ -181,6 +237,72 @@ impl super::Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cipher_overrides_survive_reopen_and_cannot_be_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.db");
+        let settings = AdapterOptions {
+            sqlcipher: true,
+            cipher_compatibility: Some(4),
+            cipher_page_size: Some(8192),
+            cipher_kdf_iter: Some(270000),
+            cipher_kdf_hash: Some(crate::CipherHash::Sha256),
+            cipher_hmac_hash: Some(crate::CipherHash::Sha256),
+            ..Default::default()
+        };
+        create(&path, &settings, "custom").await.unwrap();
+        let config = || SqliteConnectOptions::new().filename(&path).read_only(true);
+        let mut db = open(config(), &settings, "custom", true).await.unwrap();
+        for (pragma, expected) in [
+            ("cipher_page_size", "8192"),
+            ("kdf_iter", "270000"),
+            ("cipher_kdf_algorithm", "PBKDF2_HMAC_SHA256"),
+            ("cipher_hmac_algorithm", "HMAC_SHA256"),
+        ] {
+            let value: String = sqlx::query_scalar(&format!("PRAGMA {pragma}"))
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(value, expected);
+        }
+        db.close().await.unwrap();
+        let wrong = AdapterOptions {
+            cipher_kdf_iter: None,
+            ..settings
+        };
+        assert!(open(config(), &wrong, "custom", true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hex_keys_use_the_supplied_bytes_and_optional_salt() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AdapterOptions {
+            sqlcipher: true,
+            cipher_raw_key: true,
+            ..Default::default()
+        };
+        for n in [32, 48] {
+            let path = dir.path().join(format!("raw-{n}.db"));
+            let key = "ab".repeat(n);
+            create(&path, &settings, &key).await.unwrap();
+            if n == 48 {
+                assert_eq!(&std::fs::read(&path).unwrap()[..16], &[0xab; 16]);
+            }
+            let config = || SqliteConnectOptions::new().filename(&path).read_only(true);
+            open(config(), &settings, &key, true)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            assert!(open(config(), &settings, &"cd".repeat(n), true)
+                .await
+                .is_err());
+        }
+        assert!(validate_raw_key(&"z".repeat(64)).is_err());
+        assert!(validate_raw_key(&"0".repeat(65)).is_err());
+    }
 
     #[tokio::test]
     async fn encrypted_creation_is_exclusive_and_wrong_keys_do_not_fall_back() {

@@ -519,6 +519,11 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         || (engine != E::SQLite
             && (o.sqlcipher
                 || o.cipher_compatibility.is_some()
+                || o.cipher_raw_key
+                || o.cipher_page_size.is_some()
+                || o.cipher_kdf_iter.is_some()
+                || o.cipher_kdf_hash.is_some()
+                || o.cipher_hmac_hash.is_some()
                 || !o.sqlite_attachments.is_empty()
                 || o.busy_timeout_ms.is_some()
                 || o.foreign_keys.is_some()
@@ -554,6 +559,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
         || (engine != E::SqlServer
             && (o.aad_token
                 || o.sql_azure_cli
+                || o.sql_managed_identity
                 || o.sql_kerberos
                 || o.sql_azure_redirect
                 || o.sql_application_name.is_some()

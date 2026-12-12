@@ -50,6 +50,7 @@ struct Endpoint {
     sql_application_name: Option<String>,
     sql_startup: String,
     sql_azure_cli: bool,
+    sql_managed_identity: bool,
     sql_kerberos: bool,
     sql_azure_redirect: bool,
     local_dc: Option<String>,
@@ -91,6 +92,7 @@ impl Endpoint {
             sql_application_name: o.sql_application_name.clone(),
             sql_startup: super::session_settings::sql_server(o)?,
             sql_azure_cli: o.sql_azure_cli,
+            sql_managed_identity: o.sql_managed_identity,
             sql_kerberos: o.sql_kerberos,
             sql_azure_redirect: o.sql_azure_redirect,
             local_dc: o.local_dc.clone(),
@@ -116,7 +118,10 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
                 "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
             );
         }
-        if (endpoint.sql_azure_cli || endpoint.sql_kerberos || endpoint.sql_azure_redirect)
+        if (endpoint.sql_managed_identity
+            || endpoint.sql_azure_cli
+            || endpoint.sql_kerberos
+            || endpoint.sql_azure_redirect)
             && connection.ssh_tunnel().is_some_and(|t| t.enabled)
         {
             return Err(
@@ -202,8 +207,8 @@ impl Rows {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Request {
+    Export(super::table_stream::Sink),
     Query,
     User(Option<Review>),
     Metadata,
@@ -230,16 +235,23 @@ impl Client {
     }
 
     async fn run(&mut self, sql: &str, limits: Limits, request: Request) -> Result<Rows, String> {
-        match self {
-            Self::SqlServer(client) if matches!(request, Request::User(_)) => {
-                client.script(sql, limits).await
+        match (self, request) {
+            (client, Request::Export(sink)) => {
+                match client {
+                    Self::SqlServer(client) => client.export_table(sql, sink).await?,
+                    Self::Cassandra(client) => client.export_table(sql, sink).await?,
+                }
+                Ok(Rows::default())
             }
-            Self::SqlServer(client) => client.query(sql, limits).await,
-            Self::Cassandra(client) => match request {
-                Request::Metadata => client.catalog(sql, limits).await,
-                Request::Query | Request::User(_) => client.query(sql, limits).await,
-                Request::Page { offset, limit } => client.browse(sql, offset, limit).await,
-            },
+            (Self::SqlServer(client), Request::User(_)) => client.script(sql, limits).await,
+            (Self::SqlServer(client), _) => client.query(sql, limits).await,
+            (Self::Cassandra(client), Request::Metadata) => client.catalog(sql, limits).await,
+            (Self::Cassandra(client), Request::Page { offset, limit }) => {
+                client.browse(sql, offset, limit).await
+            }
+            (Self::Cassandra(client), Request::Query | Request::User(_)) => {
+                client.query(sql, limits).await
+            }
         }
     }
 }
@@ -454,6 +466,9 @@ impl RemoteSession {
     fn engine(&self) -> DatabaseEngine {
         self.0.engine
     }
+    pub fn engine_name(&self) -> &'static str {
+        self.0.engine.as_str()
+    }
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -491,7 +506,7 @@ impl RemoteSession {
         if *closed.borrow() {
             return Err("Session closed. Reconnect to continue".into());
         }
-        if let Request::User(review) = request {
+        if let Request::User(review) = &request {
             let socket = slot.as_mut().ok_or("Session is unavailable")?;
             if review.is_some_and(|review| review != Review::new(socket.generation, sql)) {
                 return Err("Statement or session changed. Run again to review.".into());
@@ -510,7 +525,9 @@ impl RemoteSession {
             .socket
             .as_mut()
             .expect("the request owns this socket");
-        let timeout = if matches!(request, Request::Query | Request::User(_)) {
+        let timeout = if matches!(request, Request::Export(_)) {
+            3600
+        } else if matches!(request, Request::Query | Request::User(_)) {
             300
         } else {
             30
@@ -532,6 +549,34 @@ impl RemoteSession {
         let mut rows = result?;
         rows.runtime_ms = started.elapsed().as_millis() as u64;
         Ok(rows)
+    }
+
+    /// Stream one generated SELECT on the same serialized session. Nothing
+    /// can change the active database between the query and its final row.
+    pub async fn export_table(
+        &self,
+        database: &str,
+        table: &str,
+        sink: super::table_stream::Sink,
+    ) -> Result<(), String> {
+        catalog::check_names(database, table)?;
+        let sql = if self.engine() == DatabaseEngine::SqlServer {
+            format!(
+                "SELECT * FROM {}.{}",
+                catalog::bracket(database),
+                catalog::bracket(table)
+            )
+        } else {
+            catalog::cql_page(database, table, None)?
+        };
+        self.run(
+            &sql,
+            QUERY_LIMITS,
+            &uuid::Uuid::new_v4().to_string(),
+            Request::Export(sink),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn read(&self, sql: &str, limits: Limits, id: &str) -> Result<Rows, String> {

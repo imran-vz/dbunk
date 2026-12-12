@@ -170,6 +170,7 @@ pub(super) async fn http(
     limits: Limits,
     user: bool,
     session: Option<(&str, bool)>,
+    output: &mut super::driver::Output,
 ) -> Result<ClickHouseRows, ClickHouseError> {
     let ch = super::as_ch(connection).map_err(ClickHouseError::refused)?;
     let url = request_url(connection, query_id, user, session)?;
@@ -184,7 +185,12 @@ pub(super) async fn http(
         })?
         .map_err(ClickHouseError::refused)?
         .timeout(limits.timeout.saturating_sub(started.elapsed()))
-        .body(query.to_owned());
+        .body(if output.streaming() {
+            // Avoid parsing Decimal and Int256 through a JSON floating point number.
+            format!("{query} FORMAT JSONCompactStringsEachRowWithNamesAndTypes")
+        } else {
+            query.to_owned()
+        });
     let mut response = request.send().await.map_err(transport)?;
     let status = response.status();
     let written_rows = response
@@ -221,11 +227,37 @@ pub(super) async fn http(
     }
     let mut reader = RowReader::new(limits);
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if reader.push(&chunk)? == Flow::Stop {
+        if output.streaming() {
+            for piece in chunk.chunks(16 * 1024) {
+                if reader.push(piece)? == Flow::Stop || reader.stage == Stage::Text {
+                    return Err(ClickHouseError::new(
+                        ClickHouseErrorKind::Protocol,
+                        "Invalid or oversized ClickHouse export response",
+                    ));
+                }
+                if reader.stage == Stage::Rows
+                    && (reader.result.rows.len() >= 128 || reader.consumed >= 1024 * 1024)
+                {
+                    output.flush(&mut reader.result).await?;
+                    reader.consumed = 0;
+                }
+            }
+        } else if reader.push(&chunk)? == Flow::Stop {
             break;
         }
     }
+    if output.streaming()
+        && (reader.stage != Stage::Rows
+            || !reader.pending.is_empty()
+            || reader.result.columns.iter().any(|c| c.type_name.is_empty()))
+    {
+        return Err(ClickHouseError::new(
+            ClickHouseErrorKind::Protocol,
+            "Incomplete ClickHouse table export",
+        ));
+    }
     let mut rows = reader.finish()?;
+    output.flush(&mut rows).await?;
     rows.runtime_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     rows.written_rows = written_rows;
     Ok(rows)

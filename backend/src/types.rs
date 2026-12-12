@@ -452,6 +452,34 @@ pub struct SqliteAttachment {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CipherHash {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+impl CipherHash {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+            Self::Sha512 => "SHA512",
+        }
+    }
+}
+impl FromStr for CipherHash {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_uppercase().as_str() {
+            "SHA1" => Ok(Self::Sha1),
+            "SHA256" => Ok(Self::Sha256),
+            "SHA512" => Ok(Self::Sha512),
+            _ => Err("Use SHA1, SHA256 or SHA512 for SQLCipher"),
+        }
+    }
+}
+
 /// Additional driver settings. The connection's engine determines the valid
 /// subset. Secrets live exclusively in the credential store.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +505,11 @@ pub struct AdapterOptions {
     pub clickhouse_settings: Option<String>,
     pub sqlcipher: bool,
     pub cipher_compatibility: Option<u8>,
+    pub cipher_raw_key: bool,
+    pub cipher_page_size: Option<u32>,
+    pub cipher_kdf_iter: Option<u32>,
+    pub cipher_kdf_hash: Option<CipherHash>,
+    pub cipher_hmac_hash: Option<CipherHash>,
     pub sqlite_attachments: Vec<SqliteAttachment>,
     pub mysql_charset: Option<String>,
     pub mysql_collation: Option<String>,
@@ -499,6 +532,7 @@ pub struct AdapterOptions {
     pub compression: Option<String>,
     pub aad_token: bool,
     pub sql_azure_cli: bool,
+    pub sql_managed_identity: bool,
     pub sql_kerberos: bool,
     pub sql_azure_redirect: bool,
     pub redis_sentinel: Option<String>,

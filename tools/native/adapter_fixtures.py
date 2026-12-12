@@ -25,7 +25,11 @@ CASES = {
     ),
     "postgres-tls": ("postgres:18-alpine", [5432], ["postgres-tls"]),
     "mysql-tls": ("mysql:8.4", [3306], ["mysql-verified"]),
-    "mysql": ("mysql:8.4", [3306], ["mysql", "mysql-tls", "mysql-failover"]),
+    "mysql": (
+        "mysql:8.4",
+        [3306],
+        ["mysql", "mysql-tls", "mysql-failover", "mysql-socket"],
+    ),
     "mariadb": ("mariadb:11.4", [3306], ["mariadb"]),
     "clickhouse": (
         "clickhouse/clickhouse-server:25.8",
@@ -39,7 +43,8 @@ CASES = {
     ),
     "cassandra-tls": ("cassandra:5.0", [9042], ["cassandra-tls"]),
     "sentinel": ("redis:7-alpine", [26379], ["sentinel"]),
-    "redis": ("redis:7-alpine", [6379], ["redis"]),
+    "redis": ("redis:7-alpine", [6379], ["redis", "redis-unix"]),
+    "redis-json": ("redis/redis-stack-server:7.4.0-v8", [6379], ["redis-json"]),
     "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
     "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
     "redis-cluster": ("redis:7-alpine", [6379], ["redis-cluster"]),
@@ -265,6 +270,8 @@ exec redis-server /tmp/sentinel.conf --sentinel""",
 done
 wait""",
         ]
+    elif kind == "redis-json":
+        variables = {"REDIS_ARGS": "--requirepass " + secret}
     elif kind.startswith("redis"):
         variables = {"REDISCLI_AUTH": secret}
         flags += ["--entrypoint", "sh"]
@@ -431,8 +438,21 @@ client_encryption_options:
                     and "port: 3306" in log
                 ):
                     break
-                if kind.startswith("sqlserver") and "SQL Server is now ready" in log:
-                    break
+                # The listener can start before the first-run SA credential
+                # and tempdb are usable. Check inside our disposable instance.
+                if tds and "Recovery is complete" in log:
+                    ready = docker(
+                        "exec",
+                        container,
+                        "sh",
+                        "-ec",
+                        'export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"; '
+                        'exec /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -d tempdb -C -l 4 -b -h -1 -W -Q "SET NOCOUNT ON; SELECT 1"',
+                        check=False,
+                        timeout=10,
+                    )
+                    if ready == "1":
+                        break
                 if kind.startswith("cassandra") and "Startup complete" in log:
                     break
                 if (
@@ -452,6 +472,20 @@ client_encryption_options:
                 time.sleep(1)
             else:
                 raise RuntimeError("Fixture startup timed out")
+            if kind.startswith("postgres"):
+                docker(
+                    "exec",
+                    container,
+                    "psql",
+                    "-U",
+                    "dbunk",
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,label text); CREATE TABLE public.shape_target(id int PRIMARY KEY)",
+                )
             if kind == "cassandra-auth":
                 # Bootstrap a fresh fixture role after the default system role is created.
                 for _ in range(30):

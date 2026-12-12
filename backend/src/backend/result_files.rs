@@ -349,7 +349,7 @@ pub fn publish_new(
     })
 }
 
-fn publish_temporary(
+pub(super) fn publish_temporary(
     temporary: tempfile::NamedTempFile,
     destination: &Path,
     cancel: &Cancellation,

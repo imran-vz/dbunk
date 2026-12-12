@@ -3,6 +3,7 @@ use dbunk_lib::backend::{
     clickhouse::ClickHouseQueryOutcome,
     remote::{schema, CellChange, QueryOutcome, RemoteSession, RowsAction, RowsChange},
     server_tools::server_tools,
+    structure_diff::Snapshot,
     *,
 };
 use serde_json::json;
@@ -75,6 +76,121 @@ async fn main() -> Result<(), String> {
             sqlite_session::SqliteExecution::Completed { .. }
         ));
         exercise_grid(Grid::Sqlite(&session), "main", "items").await?;
+        session
+            .execute(
+                session.ticket(),
+                "CREATE TABLE shape_target(id INTEGER PRIMARY KEY)".into(),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let sqlite_shape =
+            |table: &str| session.structure(session.ticket(), "main".into(), table.to_owned());
+        let ddl = migration(
+            Snapshot::sqlite(
+                "main",
+                "items",
+                &sqlite_shape("items").await.map_err(|e| e.to_string())?,
+            )?,
+            Snapshot::sqlite(
+                "main",
+                "shape_target",
+                &sqlite_shape("shape_target")
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )?,
+        )?;
+        session
+            .execute(session.ticket(), ddl, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            sqlite_shape("shape_target")
+                .await
+                .map_err(|e| e.to_string())?
+                .columns
+                .len(),
+            2
+        );
+        session.execute(session.ticket(),"WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001) INSERT INTO items SELECT i,hex(zeroblob(512)) FROM n".into(),true).await.map_err(|e|e.to_string())?;
+        let emit = |path: &std::path::Path, gzip| {
+            tokio::task::block_in_place(|| {
+                table_stream::export(
+                    &tokio::runtime::Handle::current(),
+                    path,
+                    table_stream::Format::Csv,
+                    gzip,
+                    &result_files::Cancellation::default(),
+                    |sink| async {
+                        session
+                            .export_table(session.ticket(), "main".into(), "items".into(), sink)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                )
+            })
+        };
+        let before = root.path().join("original.csv");
+        let after = root.path().join("edited.csv.gz");
+        let report = root.path().join("comparison.json");
+        let export = emit(&before, false)?;
+        assert_eq!(export.rows, 10001);
+        assert!(export.bytes > 8 * 1024 * 1024);
+        session.execute(session.ticket(),"DELETE FROM items WHERE id = 2; UPDATE items SET label=NULL WHERE id=9999; INSERT INTO items VALUES (50000,'new')".into(),true).await.map_err(|e|e.to_string())?;
+        assert_eq!(emit(&after, true)?.rows, 10001);
+        let diff = tokio::task::block_in_place(|| {
+            dataset::compare_files(
+                &before,
+                &after,
+                &["id".into()],
+                false,
+                &report,
+                &result_files::Cancellation::default(),
+            )
+        })?;
+        assert_eq!(
+            (diff.changed, diff.added, diff.missing, diff.unchanged),
+            (1, 1, 1, 9999)
+        );
+        let content: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(report).unwrap()).unwrap();
+        assert_eq!(content["differences"].as_array().unwrap().len(), 3);
+        let script = root.path().join("inserts.sql");
+        let written = tokio::task::block_in_place(|| {
+            dataset::file_insert_script(
+                &after,
+                false,
+                &dataset::Dataset {
+                    columns: vec!["id".into(), "label".into()],
+                    types: vec!["integer".into(), "text".into()],
+                    ..Default::default()
+                },
+                dataset::ScriptTarget {
+                    engine: "SQLite",
+                    namespace: "main",
+                    table: "imported",
+                },
+                &script,
+                &result_files::Cancellation::default(),
+            )
+        })?;
+        assert_eq!(written, 10001);
+        // Execute the fixture's generated statements only on a new private memory database.
+        use sqlx::Connection;
+        let mut copy = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("CREATE TABLE imported(id INTEGER PRIMARY KEY, label TEXT)")
+            .execute(&mut copy)
+            .await
+            .map_err(|e| e.to_string())?;
+        let script = std::fs::read_to_string(script).unwrap();
+        sqlx::raw_sql(&script)
+            .execute(&mut copy)
+            .await
+            .map_err(|e| e.to_string())?;
+        let summary:(i64,i64,i64,i64)=sqlx::query_as("SELECT count(*),count(label),sum(id=50000 AND label='new'),sum(id=9999 AND label IS NULL) FROM imported").fetch_one(&mut copy).await.map_err(|e|e.to_string())?;
+        assert_eq!(summary, (10001, 10000, 1, 1));
         session.close(std::time::Duration::from_secs(3)).await?;
         backend.shutdown().await?;
         return Ok(());
@@ -84,14 +200,15 @@ async fn main() -> Result<(), String> {
         "postgres" | "postgres-tls" | "postgres-alternate" | "postgres-unix" => {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
-        "mysql" | "mysql-tls" | "mysql-verified" | "mariadb" | "mysql-failover" => {
+        "mysql" | "mysql-socket" | "mysql-tls" | "mysql-verified" | "mariadb"
+        | "mysql-failover" => {
             json!({"engine":"MySQL","database":"dbunk","ssl":kind=="mysql-tls","options":{"mysqlTls":if kind=="mysql-tls" {"required"} else {"disabled"}}})
         }
-        "redis" | "redis-tls" | "redis-cluster" | "sentinel" => {
+        "redis" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster" | "sentinel" => {
             json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":true,"redisCluster":kind=="redis-cluster"}})
         }
         "clickhouse" | "clickhouse-tcp" | "clickhouse-tls" | "clickhouse-tcp-tls" => {
-            json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192"}})
+            json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192,join_algorithm='direct,hash',date_time_input_format=best_effort"}})
         }
         "sqlserver" | "sqlserver-tls" | "sqlserver-verified" => {
             json!({"engine":"SQL Server","database":"tempdb","user":"sa","useTls":kind=="sqlserver-tls","verifyTlsCert":false})
@@ -105,22 +222,35 @@ async fn main() -> Result<(), String> {
         extra["user"] = json!("dbunk");
     }
     #[cfg(unix)]
-    let _socket = if kind == "postgres-unix" {
+    let _socket = if matches!(
+        kind.as_str(),
+        "postgres-unix" | "redis-unix" | "mysql-socket"
+    ) {
         let directory = tempfile::Builder::new()
-            .prefix("pg-test-")
+            .prefix("dbunk-socket-")
             .tempdir_in("/tmp")
             .map_err(|e| e.to_string())?;
-        let socket =
-            tokio::net::UnixListener::bind(directory.path().join(format!(".s.PGSQL.{port}")))
-                .map_err(|e| e.to_string())?;
-        form["host"] = json!(directory.path());
+        let path = directory.path().join(if kind == "postgres-unix" {
+            format!(".s.PGSQL.{port}")
+        } else {
+            "db test.sock".into()
+        });
+        let socket = tokio::net::UnixListener::bind(&path).map_err(|e| e.to_string())?;
+        match kind.as_str() {
+            "postgres-unix" => form["host"] = json!(directory.path()),
+            "redis-unix" => form["host"] = json!(path),
+            _ => extra["options"]["mysqlSocket"] = json!(path),
+        }
         let bridge = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
             while let Ok((mut client, _)) = socket.accept().await {
-                let Ok(mut server) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await
-                else {
-                    break;
-                };
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                clients.spawn(async move {
+                    if let Ok(mut server) =
+                        tokio::net::TcpStream::connect(("127.0.0.1", port)).await
+                    {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
             }
         });
         Some((directory, bridge))
@@ -256,10 +386,48 @@ async fn main() -> Result<(), String> {
             let table = format!("items_{}", kind.replace('-', "_"));
             session.query(format!("CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(64)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
             exercise_grid(Grid::Mysql(&session), "dbunk", &table).await?;
+            let target = format!("{table}_target");
+            session
+                .query(
+                    format!("CREATE TABLE {target}(id INT PRIMARY KEY) ENGINE=InnoDB"),
+                    Some("dbunk".into()),
+                    true,
+                    session.request_id(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let mysql_shape = |table: &str| session.structure("dbunk".into(), table.to_owned());
+            let ddl = migration(
+                Snapshot::mysql(
+                    "dbunk",
+                    &table,
+                    &mysql_shape(&table).await.map_err(|e| e.to_string())?,
+                )?,
+                Snapshot::mysql(
+                    "dbunk",
+                    &target,
+                    &mysql_shape(&target).await.map_err(|e| e.to_string())?,
+                )?,
+            )?;
+            session
+                .query(ddl, Some("dbunk".into()), true, session.request_id())
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                mysql_shape(&target)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .columns
+                    .len(),
+                2
+            );
             session.close().await;
         }
         DevelopmentEngineConnection::Redis(_) => {
             let session = backend.open_redis_session(id_conn).await?;
+            if kind == "redis-json" {
+                exercise_redis_json(&session).await?;
+            }
             let _info = session.overview().await.map_err(|e| format!("{e:?}"))?;
             for key in ["alpha", "beta"] {
                 let result = session
@@ -479,6 +647,50 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| e.message)?;
             exercise_grid(Grid::ClickHouse(&session), "default", &table).await?;
+            let target = format!("{table}_target");
+            session
+                .query(
+                    &format!(
+                        "CREATE TABLE default.{target} (id UInt64) ENGINE=MergeTree ORDER BY id"
+                    ),
+                    true,
+                    &id(),
+                )
+                .await
+                .map_err(|e| e.message)?;
+            let ddl = migration(
+                Snapshot::tabular(
+                    "ClickHouse",
+                    "default",
+                    &table,
+                    &session
+                        .structure("default", &table, &id())
+                        .await
+                        .map_err(|e| e.message)?,
+                )?,
+                Snapshot::tabular(
+                    "ClickHouse",
+                    "default",
+                    &target,
+                    &session
+                        .structure("default", &target, &id())
+                        .await
+                        .map_err(|e| e.message)?,
+                )?,
+            )?;
+            session
+                .query(&ddl, true, &id())
+                .await
+                .map_err(|e| e.message)?;
+            assert_eq!(
+                session
+                    .structure("default", &target, &id())
+                    .await
+                    .map_err(|e| e.message)?
+                    .columns
+                    .len(),
+                2
+            );
             for (tool, sql) in server_tools("ClickHouse") {
                 session
                     .query(sql, true, &id())
@@ -551,6 +763,26 @@ async fn main() -> Result<(), String> {
                 .any(|d| d.name == db && d.tables.iter().any(|t| t.name == table)));
             let structure = session.structure(db, table, &id()).await?;
             assert_eq!(structure.columns.len(), 2);
+            let target = format!("{table}_target");
+            remote_ddl(
+                &session,
+                &format!("CREATE TABLE {db}.{target}(id int PRIMARY KEY)"),
+            )
+            .await?;
+            let ddl = migration(
+                Snapshot::tabular(engine, db, table, &structure)?,
+                Snapshot::tabular(
+                    engine,
+                    db,
+                    &target,
+                    &session.structure(db, &target, &id()).await?,
+                )?,
+            )?;
+            remote_ddl(&session, &ddl).await?;
+            assert_eq!(
+                session.structure(db, &target, &id()).await?.columns.len(),
+                2
+            );
             let page = session.browse(db, table, None, 0, 101, &id()).await?;
             let review = session
                 .review_cell(CellChange {
@@ -567,12 +799,51 @@ async fn main() -> Result<(), String> {
             let next = session.browse(db, table, None, 0, 101, &id()).await?;
             assert_eq!(next.rows[0][1].as_deref(), Some("after"));
             exercise_rows(&session, engine, db, table).await?;
+            let file = stream_fixture(|sink| session.export_table(db, table, sink))?;
+            assert_eq!(file.rows, 3);
             if engine == "Cassandra" {
                 exercise_collections(&session).await?;
             }
             session.close().await;
         }
         DevelopmentEngineConnection::PostgreSQL(_) => {
+            if kind == "postgres" || kind == "postgres-tls" {
+                let doc = backend
+                    .open_data_document("fixture", &id(), &id_conn)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                let capture = |table: &str| {
+                    backend.table_structure(
+                        &doc,
+                        table_structure::TableStructureRequest {
+                            schema: "public".into(),
+                            table: table.into(),
+                            expected: None,
+                        },
+                    )
+                };
+                let ddl = migration(
+                    Snapshot::postgres(
+                        "public",
+                        "shape_source",
+                        &capture("shape_source")
+                            .await
+                            .map_err(|e| format!("{e:?}"))?,
+                    )?,
+                    Snapshot::postgres(
+                        "public",
+                        "shape_target",
+                        &capture("shape_target")
+                            .await
+                            .map_err(|e| format!("{e:?}"))?,
+                    )?,
+                )?;
+                assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
+                backend
+                    .close_data_document(&doc)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+            }
             assert!(matches!(
                 backend.health_check_development_connection(id_conn).await?,
                 DevelopmentConnectionTest::Reachable { .. }
@@ -583,6 +854,133 @@ async fn main() -> Result<(), String> {
     backend.shutdown().await?;
     println!("{kind} passed");
     Ok(())
+}
+
+fn migration(source: Snapshot, target: Snapshot) -> Result<String, String> {
+    let diff = structure_diff::compare(&source, &target)?;
+    let script = diff
+        .migration
+        .ok_or("No migration drafted for the missing nullable column")?;
+    assert!(
+        script.contains("label")
+            && script.starts_with("ALTER TABLE ")
+            && script.matches(';').count() == 1
+    );
+    Ok(script)
+}
+
+async fn remote_ddl(session: &RemoteSession, sql: &str) -> Result<(), String> {
+    let QueryOutcome::NeedsConfirmation(_, review) = session.query(sql, None, &id()).await? else {
+        return Err("Missing DDL confirmation".into());
+    };
+    session.query(sql, Some(review), &id()).await?;
+    Ok(())
+}
+
+async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
+    async fn command(session: &RedisSession, args: &[&str]) -> Result<RedisValue, String> {
+        let result = session
+            .run(args.iter().map(|a| a.as_bytes().to_vec()).collect(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        match result {
+            RedisConsoleOutcome::Reply {
+                value,
+                truncated: false,
+                ..
+            } => Ok(value),
+            other => Err(format!("Unexpected RedisJSON fixture reply: {other:?}")),
+        }
+    }
+    async fn document(session: &RedisSession) -> Result<RedisJsonDocument, String> {
+        let inspection = session
+            .inspect(0, "profile".into())
+            .await
+            .map_err(|e| e.to_string())?;
+        match inspection.value {
+            RedisKeyValue::Json(doc) => Ok(doc),
+            value => Err(format!("Unexpected JSON key: {value:?}")),
+        }
+    }
+    command(session, &["JSON.SET", "profile", "$", r#"{"name":"one"}"#]).await?;
+    command(session, &["PEXPIRE", "profile", "120000"]).await?;
+    let expires = command(session, &["PEXPIRETIME", "profile"]).await?;
+    assert!(matches!(expires,RedisValue::Int(t) if t>0));
+    let before = document(session).await?;
+    let change = session
+        .review_json(&before, r#"{"name":"two"}"#.into())
+        .map_err(|e| e.to_string())?;
+    session
+        .apply_json(change)
+        .await
+        .map_err(|e| e.to_string())?;
+    let next = document(session).await?;
+    assert_eq!(next.text(), r#"{"name":"two"}"#);
+    assert_eq!(
+        command(session, &["PEXPIRETIME", "profile"]).await?,
+        expires
+    );
+    let stale = session
+        .review_json(&next, r#"{"name":"stale"}"#.into())
+        .map_err(|e| e.to_string())?;
+    command(
+        session,
+        &["JSON.SET", "profile", "$", r#"{"name":"three"}"#],
+    )
+    .await?;
+    assert!(session.apply_json(stale).await.is_err());
+    assert_eq!(document(session).await?.text(), r#"{"name":"three"}"#);
+    for args in [
+        &["TS.ADD", "metrics", "10", "2"][..],
+        &["TS.ADD", "metrics", "11", "3"],
+        &["BF.ADD", "seen", "alice"],
+        &["CMS.INITBYDIM", "hits", "100", "5"],
+        &["CMS.INCRBY", "hits", "alice", "2"],
+    ] {
+        let reply = command(session, args).await?;
+        assert!(!matches!(reply, RedisValue::Error(_)), "{reply:?}");
+    }
+    for key in ["metrics", "seen", "hits"] {
+        let inspection = session
+            .inspect(0, key.into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let RedisKeyValue::Module(fields) = inspection.value else {
+            return Err(format!("Missing module preview for {key}"));
+        };
+        assert!(!fields.is_empty());
+        match key {
+            "metrics" => assert_eq!(fields[0].0, RedisValue::Int(11)),
+            "hits" => assert!(fields.iter().any(|(_, v)| *v == RedisValue::Int(2))),
+            _ => assert!(fields.iter().any(|(_, v)| *v == RedisValue::Int(1))),
+        }
+    }
+    Ok(())
+}
+
+fn stream_fixture<F: std::future::Future<Output = Result<(), String>>>(
+    produce: impl FnOnce(table_stream::Sink) -> F,
+) -> Result<table_stream::Published, String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = root.path().join("export.csv");
+    let file = tokio::task::block_in_place(|| {
+        table_stream::export(
+            &tokio::runtime::Handle::current(),
+            &path,
+            table_stream::Format::Csv,
+            false,
+            &result_files::Cancellation::default(),
+            produce,
+        )
+    })?;
+    let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    assert_eq!(file.bytes, content.len() as u64);
+    assert_eq!(content.lines().next(), Some(r#""id","label""#));
+    assert_eq!(content.lines().count() as u64, file.rows + 1);
+    if file.rows == 2 {
+        assert!(content.contains("雪"));
+    }
+    Ok(file)
 }
 
 async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {
@@ -773,6 +1171,21 @@ enum Grid<'a> {
 }
 
 impl Grid<'_> {
+    fn export(&self, namespace: &str, table: &str) -> Result<table_stream::Published, String> {
+        stream_fixture(|sink| async move {
+            match self {
+                Self::Sqlite(s) => s
+                    .export_table(s.ticket(), namespace.into(), table.into(), sink)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Self::Mysql(s) => s
+                    .export_table(s.request_id(), namespace.into(), table.into(), sink)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Self::ClickHouse(s) => s.export_table(namespace, table, sink).await,
+            }
+        })
+    }
     async fn browse(
         &self,
         namespace: &str,
@@ -873,11 +1286,13 @@ async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(
         action,
     };
     assert!(grid.browse(namespace, table).await?.is_empty());
+    assert_eq!(grid.export(namespace, table)?.rows, 0);
     let input = delimited::parse("id,label\n1,one\n2,雪".as_bytes(), false)?;
     grid.apply(change(Action::Insert, input.rows.clone()))
         .await?;
     let original = grid.sorted(namespace, table, "id", 0, 100).await?;
     assert!(original.iter().eq(input.rows.iter().rev()));
+    assert_eq!(grid.export(namespace, table)?.rows, 2);
     grid.apply(change(
         Action::Update {
             values: vec![(1, Some("O'Brien".into()))],

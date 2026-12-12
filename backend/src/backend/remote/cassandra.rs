@@ -175,6 +175,42 @@ impl Client {
             .await
     }
 
+    pub(super) async fn export_table(
+        &self,
+        sql: &str,
+        sink: crate::backend::table_stream::Sink,
+    ) -> Result<(), String> {
+        let statement = Statement::new(sql).with_page_size(self.page_size.min(256) as i32);
+        let mut state = PagingState::start();
+        let mut page = Rows::default();
+        let limits = Limits {
+            max_rows: 256,
+            max_bytes: 32 * 1024 * 1024,
+        };
+        let mut next =
+            Self::fetch(&self.session, statement.clone(), state, &mut page, limits).await?;
+        let mut writer = sink.start(page.columns.iter().map(|(name, _)| name.clone()).collect())?;
+        let metadata = Rows::new(page.columns.clone()).bytes;
+        loop {
+            if page.truncated {
+                return Err("A Cassandra export page exceeded 32 MiB. Lower the page size".into());
+            }
+            for row in std::mem::take(&mut page.rows) {
+                writer.push(row).await?;
+            }
+            let Some(cursor) = next else {
+                break;
+            };
+            if writer.cancelled() {
+                return Err("Table export cancelled".into());
+            }
+            state = cursor;
+            page.bytes = metadata;
+            next = Self::fetch(&self.session, statement.clone(), state, &mut page, limits).await?;
+        }
+        writer.finish().await
+    }
+
     async fn execute(&self, mut statement: Statement, limits: Limits) -> Result<Rows, String> {
         statement.set_page_size(limits.max_rows.saturating_add(1).min(self.page_size) as i32);
         let mut state = PagingState::start();

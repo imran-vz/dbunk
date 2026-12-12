@@ -297,7 +297,11 @@ fn sql_page(
 
 // A paging token only applies to the exact original statement. Never
 // approximate cluster-wide sorting by reordering the visible rows.
-fn cql_page(database: &str, table: &str, order: Option<(&str, bool)>) -> Result<String, String> {
+pub(super) fn cql_page(
+    database: &str,
+    table: &str,
+    order: Option<(&str, bool)>,
+) -> Result<String, String> {
     if order.is_some() {
         return Err(
             "Cassandra sorting requires a partition key. Run a CQL query with WHERE and ORDER BY"

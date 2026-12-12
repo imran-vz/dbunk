@@ -250,6 +250,7 @@ pub(super) async fn query(
     id: Option<&str>,
     limits: Limits,
     user: bool,
+    output: &mut super::driver::Output,
 ) -> Result<ClickHouseRows, Error> {
     let mut zone = socket.zone;
     if user {
@@ -268,10 +269,15 @@ pub(super) async fn query(
     let mut result = ClickHouseRows::default();
     let mut remaining = limits.max_bytes;
     loop {
+        if output.streaming() {
+            input.set_limit(limits.max_bytes as u64);
+            remaining = limits.max_bytes;
+        }
         match var(&mut input).await? {
             1 => {
                 let _table = text(&mut input).await?;
                 columns::read(&mut input, &mut result, limits, &mut remaining, zone).await?;
+                output.flush(&mut result).await?;
                 if result.truncated.is_some() {
                     return Ok(result);
                 }
@@ -372,6 +378,7 @@ mod tests {
             Some("query-id"),
             limits,
             true,
+            &mut super::super::driver::Output::Grid,
         )
         .await
     }

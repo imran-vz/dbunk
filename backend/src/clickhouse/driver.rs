@@ -8,6 +8,56 @@ use crate::StoredConnection;
 use std::time::Instant;
 use tokio::sync::{watch, Mutex};
 
+/// The wire decoders keep their column metadata across flushes and move
+/// only complete rows out. Reaching a local limit is never successful EOF.
+pub(super) enum Output {
+    Grid,
+    #[cfg(feature = "isolated-profile")]
+    Table(crate::backend::table_stream::Sink),
+    #[cfg(feature = "isolated-profile")]
+    Rows(crate::backend::table_stream::RowWriter),
+}
+
+impl Output {
+    pub(super) fn streaming(&self) -> bool {
+        !matches!(self, Self::Grid)
+    }
+
+    pub(super) async fn flush(&mut self, rows: &mut ClickHouseRows) -> Result<(), Error> {
+        if !self.streaming() || rows.columns.is_empty() {
+            return Ok(());
+        }
+        if rows.truncated.is_some() {
+            return Err(Error::new(
+                Kind::Protocol,
+                "ClickHouse export block exceeds the size limit",
+            ));
+        }
+        #[cfg(feature = "isolated-profile")]
+        {
+            if matches!(self, Self::Table(_)) {
+                let Self::Table(sink) = std::mem::replace(self, Self::Grid) else {
+                    unreachable!()
+                };
+                let columns = rows.columns.iter().map(|c| c.name.clone()).collect();
+                *self = Self::Rows(
+                    sink.start(columns)
+                        .map_err(|e| Error::new(Kind::Protocol, e))?,
+                );
+            }
+            if let Self::Rows(writer) = self {
+                for row in std::mem::take(&mut rows.rows) {
+                    writer
+                        .push(row)
+                        .await
+                        .map_err(|e| Error::new(Kind::Protocol, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 enum State {
     Http { id: String, established: bool },
     Native(Option<native::Socket>),
@@ -64,6 +114,31 @@ impl Driver {
         limits: Limits,
         user: bool,
     ) -> Result<ClickHouseRows, Error> {
+        self.run_with_output(sql, id, limits, user, Output::Grid)
+            .await
+    }
+
+    #[cfg(feature = "isolated-profile")]
+    pub(crate) async fn export(
+        &self,
+        sql: &str,
+        id: &str,
+        limits: Limits,
+        sink: crate::backend::table_stream::Sink,
+    ) -> Result<(), Error> {
+        self.run_with_output(sql, Some(id), limits, false, Output::Table(sink))
+            .await
+            .map(|_| ())
+    }
+
+    async fn run_with_output(
+        &self,
+        sql: &str,
+        id: Option<&str>,
+        limits: Limits,
+        user: bool,
+        mut output: Output,
+    ) -> Result<ClickHouseRows, Error> {
         let started = Instant::now();
         let mut closed = self.closed.subscribe();
         if self.is_closed() {
@@ -75,9 +150,20 @@ impl Driver {
         let mut rows = tokio::select! {
             biased;
             _ = closed.changed() => return Err(Error::new(Kind::Lost, "ClickHouse session ended")),
-            result = tokio::time::timeout(limits.timeout, self.perform(sql, id, limits, user)) =>
+            result = tokio::time::timeout(limits.timeout, self.perform(sql, id, limits, user,&mut output)) =>
                 result.map_err(|_| Error::new(Kind::Timeout, "ClickHouse request timed out"))??,
         };
+        #[cfg(feature = "isolated-profile")]
+        match output {
+            Output::Table(_) => {
+                return Err(Error::new(
+                    Kind::Protocol,
+                    "ClickHouse export returned no metadata",
+                ))
+            }
+            Output::Rows(writer) => writer.finish().await.map_err(Error::refused)?,
+            Output::Grid => (),
+        }
         rows.runtime_ms = started.elapsed().as_millis() as u64;
         Ok(rows)
     }
@@ -88,9 +174,10 @@ impl Driver {
         id: Option<&str>,
         limits: Limits,
         user: bool,
+        output: &mut Output,
     ) -> Result<ClickHouseRows, Error> {
         let Some(lane) = &self.state else {
-            return bounded::http(&self.connection, sql, id, limits, user, None).await;
+            return bounded::http(&self.connection, sql, id, limits, user, None, output).await;
         };
         // Take exclusive ownership until an entire response settles. Aborting
         // mid-stream leaves the slot empty and drops any half-read TCP socket.
@@ -113,6 +200,7 @@ impl Driver {
                     limits,
                     user,
                     Some((session, *established)),
+                    output,
                 )
                 .await;
                 if result.is_ok() {
@@ -132,6 +220,7 @@ impl Driver {
                     id,
                     limits,
                     user,
+                    output,
                 )
                 .await
             }

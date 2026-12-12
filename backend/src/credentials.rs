@@ -651,11 +651,13 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.redis_sentinel_user != b.redis_sentinel_user
             || a.clickhouse_native != b.clickhouse_native
             || a.sqlcipher != b.sqlcipher
+            || a.cipher_raw_key != b.cipher_raw_key
             || a.mysql_socket != b.mysql_socket
             || a.mysql_tls != b.mysql_tls
             || a.aad_token != b.aad_token
             || a.sql_kerberos != b.sql_kerberos
             || a.sql_azure_cli != b.sql_azure_cli
+            || a.sql_managed_identity != b.sql_managed_identity
             || a.sql_azure_redirect != b.sql_azure_redirect
             || a.redis_sentinel != b.redis_sentinel
         {

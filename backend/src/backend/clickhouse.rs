@@ -653,6 +653,45 @@ impl ClickHouseSession {
         }
     }
 
+    /// One SELECT, consumed through the server's final response. No offset
+    /// scans or extra sessions, even when the table has no ordering key.
+    pub async fn export_table(
+        &self,
+        database: &str,
+        table: &str,
+        sink: super::table_stream::Sink,
+    ) -> Result<(), String> {
+        if table.is_empty()
+            || [database, table]
+                .iter()
+                .any(|name| name.len() > 4096 || name.contains('\0'))
+        {
+            return Err("Invalid ClickHouse table name".into());
+        }
+        let connection = self.admit().map_err(|e| e.message)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let sql = format!("SELECT * FROM {}", object_source(database, table));
+        let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
+        running
+            .wait(async {
+                let _guard = self.0.grid.read(BROWSE_TIMEOUT).await?;
+                connection
+                    .export(
+                        &sql,
+                        &id,
+                        Limits {
+                            max_rows: 1_000_000,
+                            max_bytes: 64 * 1024 * 1024,
+                            timeout: Duration::from_secs(3600),
+                        },
+                        sink,
+                    )
+                    .await
+            })
+            .await
+            .map_err(|e| e.message)
+    }
+
     /// One page of a table or view: `limit` rows after `offset`. Pages are
     /// ordered by the chosen column (if any), then by the table's sorting
     /// key, so offsets do not repeat or skip rows between pages. A table
