@@ -641,9 +641,6 @@ async fn connection_command(
             timeout.as_millis().div_ceil(1000).max(2).to_string(),
         );
     }
-    if let Some(binding) = driver.and_then(|options| options.channel_binding.as_deref()) {
-        command.env("PGCHANNELBINDING", binding);
-    }
     // Libpq expands --dbname values containing '=' or a URI as conninfo.
     // Quote the database name so it cannot redirect hydrated credentials.
     let mut conninfo = format!(
@@ -655,6 +652,11 @@ async fn connection_command(
     );
     // Use conninfo instead of the environment so an older libpq must
     // reject an unsupported target rather than silently ignore the policy.
+    if let Some(binding) = driver.and_then(|options| options.channel_binding.as_deref()) {
+        // ConnectSpec validates the three allowed libpq values.
+        conninfo.push_str(" channel_binding=");
+        conninfo.push_str(binding);
+    }
     if spec.direct_tls() {
         conninfo.push_str(" sslnegotiation=direct");
     }
@@ -1566,14 +1568,16 @@ mod tests {
         });
         pg.driver_options = Some(crate::PgDriverOptions {
             ssl_negotiation: Some("direct".into()),
+            channel_binding: Some("require".into()),
             ..Default::default()
         });
         let (command, _material) = connection_command(&pg, Path::new("pg_dump")).await.unwrap();
         let args = command.as_std().get_args().collect::<Vec<_>>();
-        assert!(args
-            .windows(2)
-            .any(|a| a[0] == "--dbname"
-                && a[1].to_str().unwrap().ends_with(" sslnegotiation=direct")));
+        assert!(args.windows(2).any(|a| a[0] == "--dbname"
+            && a[1]
+                .to_str()
+                .unwrap()
+                .ends_with(" channel_binding=require sslnegotiation=direct")));
         assert!(command
             .as_std()
             .get_envs()
