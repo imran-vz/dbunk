@@ -1788,8 +1788,7 @@ impl Workspace {
                             Operation::CloseDocument(id.clone()),
                             cx,
                         )
-                        .flex_none()
-                        .hover(|s| s.bg(style::hover()));
+                        .flex_none();
                     if active {
                         close.into_any_element()
                     } else {
