@@ -37,7 +37,7 @@ fn repertoires<'a>(
             set.include(text, &column.charset)?;
         }
     }
-    if let Action::Update { values } = &change.action {
+    for values in change.action.updates() {
         for (index, value) in values {
             let column = shape
                 .columns

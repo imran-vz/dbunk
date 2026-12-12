@@ -179,7 +179,7 @@ impl Table {
             if !all.iter().any(|c| c.key) {
                 return Err("Updates and deletes require a declared primary key".into());
             }
-            if let Action::Update { values } = &change.action {
+            for values in change.action.updates() {
                 if values.iter().any(|(i, _)| all[*i].key || all[*i].generated) {
                     return Err(LOCKED.into());
                 }
@@ -197,7 +197,7 @@ impl Table {
         let mut seen = HashSet::new();
         let mut bytes = 0;
         let mut statements = Vec::new();
-        for row in &change.rows {
+        for (index, row) in change.rows.iter().enumerate() {
             let kinds = if matches!(change.action, Action::Insert) {
                 &[][..]
             } else {
@@ -211,7 +211,7 @@ impl Table {
                     .ok_or(STALE)?
                     .as_slice()
             };
-            let Some(statement) = Statement::new(self, row, kinds, &change.action)? else {
+            let Some(statement) = Statement::new(self, row, kinds, &change.action, index)? else {
                 continue;
             };
             bytes += statement.preview.len() + 1;

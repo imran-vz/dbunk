@@ -39,7 +39,7 @@ impl<'a> Projection<'a> {
             indices.insert(name.as_str(), i);
             columns.push((quote_backtick(name), column));
         }
-        if let Action::Update { values } = &change.action {
+        for values in change.action.updates() {
             for (index, _) in values {
                 let (_, spec) = columns.get(*index).ok_or(STALE)?;
                 if spec.key.is_some() || spec.auto || spec.generated {
@@ -135,6 +135,7 @@ impl<'a> Projection<'a> {
         key: &str,
         row: &[Option<String>],
         values: &[(usize, Option<String>)],
+        guard_row: bool,
     ) -> Result<Option<(String, String)>, &'static str> {
         let mut assignments = Vec::new();
         let mut guards = Vec::new();
@@ -147,24 +148,34 @@ impl<'a> Projection<'a> {
             if spec.encode(old)? == new {
                 continue;
             }
-            let guard = spec.guard(name, old)?;
+            if !guard_row {
+                let guard = spec.guard(name, old)?;
+                bytes += guard.len();
+                guards.push(guard);
+            }
             expected.push(spec.guard(name, value.as_deref())?);
-            bytes += name.len() + new.len() + guard.len();
+            bytes += name.len() + new.len();
             if bytes > MAX_BYTES {
                 return Err(LIMIT);
             }
             assignments.push(format!("{name} = {new}"));
-            guards.push(guard);
         }
         if assignments.is_empty() {
             return Ok(None);
         }
-        let sql = format!(
-            "UPDATE {} SET {} WHERE {key} AND {} LIMIT 1;",
+        let mut sql = format!(
+            "UPDATE {} SET {} WHERE {key}",
             self.object,
-            assignments.join(", "),
-            guards.join(" AND ")
+            assignments.join(", ")
         );
+        // A pinned comparison can match on columns outside the primary key.
+        if guard_row {
+            self.guard_original(&mut sql, row)?;
+        } else {
+            sql.push_str(" AND ");
+            sql.push_str(&guards.join(" AND "));
+        }
+        sql.push_str(" LIMIT 1;");
         let check = format!(
             "SELECT 1 FROM {} WHERE {key} AND {} LIMIT 1",
             self.object,
@@ -173,8 +184,7 @@ impl<'a> Projection<'a> {
         Ok(Some((sql, check)))
     }
 
-    fn delete(&self, key: &str, row: &[Option<String>]) -> Result<String, &'static str> {
-        let mut sql = format!("DELETE FROM {} WHERE {key}", self.object);
+    fn guard_original(&self, sql: &mut String, row: &[Option<String>]) -> Result<(), &'static str> {
         for ((name, spec), cell) in self.columns.iter().zip(row) {
             if spec.key.is_none() {
                 sql.push_str(" AND ");
@@ -184,6 +194,12 @@ impl<'a> Projection<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn delete(&self, key: &str, row: &[Option<String>]) -> Result<String, &'static str> {
+        let mut sql = format!("DELETE FROM {} WHERE {key}", self.object);
+        self.guard_original(&mut sql, row)?;
         sql.push_str(" LIMIT 1;");
         Ok(sql)
     }
@@ -226,8 +242,13 @@ pub(super) fn build(change: &Change, shape: &Shape) -> Result<Plan, String> {
                     None,
                 )
             }
-            Action::Update { values } => {
-                let Some((sql, check)) = table.update(&key, row, values).map_err(error)? else {
+            Action::Update { .. } | Action::UpdateEach { .. } => {
+                let values = change.action.values_for(i).ok_or(STALE)?;
+                let guard_row = matches!(change.action, Action::UpdateEach { .. });
+                let Some((sql, check)) = table
+                    .update(&key, row, values, guard_row)
+                    .map_err(error)?
+                else {
                     continue;
                 };
                 (sql, Some(check))

@@ -951,6 +951,32 @@ async fn grid_writes_bound_literals_and_preserves_blob_null_and_empty_cells() {
 }
 
 #[tokio::test]
+async fn grid_matches_distinct_updates_to_original_rows_and_rolls_back_on_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(&path).await;
+    let other = open(&path).await;
+    let action = Action::UpdateEach {
+        rows: vec![vec![(1, Some("Amy".into()))], vec![(1, Some("Ben".into()))]],
+    };
+    let change = grid_change(&session, "authors", action.clone()).await;
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    completed(run(&other, "UPDATE authors SET name='Bob' WHERE id=2").await);
+    let result = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(result.applied, 0);
+    assert!(result.error.is_some() && !result.uncertain);
+    let change = grid_change(&session, "authors", action).await;
+    assert_eq!(change.rows[0][1].as_deref(), Some("Ann"));
+    assert_eq!(change.rows[1][1].as_deref(), Some("Bob"));
+    let review = session.review_rows(session.ticket(), change).await.unwrap();
+    let result = session.apply_rows(session.ticket(), review).await.unwrap();
+    assert_eq!(result.applied, 2, "{result:?}");
+    let rows = grid_change(&session, "authors", Action::Delete).await.rows;
+    assert_eq!(rows[0][1].as_deref(), Some("Amy"));
+    assert_eq!(rows[1][1].as_deref(), Some("Ben"));
+}
+
+#[tokio::test]
 async fn grid_rolls_back_all_rows_on_binary_collation_or_storage_class_drift() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(&dir).await;

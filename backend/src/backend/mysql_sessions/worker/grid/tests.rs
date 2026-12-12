@@ -84,6 +84,28 @@ fn mysql_guards_exact_original_values_and_uses_mode_independent_literals() {
 }
 
 #[test]
+fn per_row_updates_guard_matching_columns_and_check_each_new_value() {
+    let mut edit = change();
+    let mut second = edit.rows[0].clone();
+    second[0] = Some("5".into());
+    edit.rows.push(second);
+    edit.action = Action::UpdateEach {
+        rows: vec![vec![(1, None)], vec![(3, Some("7.50".into()))]],
+    };
+    let batch = plan::build(&edit, &shape()).unwrap();
+    assert_eq!(batch.counts, [1, 1]);
+    assert!(batch.statements[0].contains("SET `s``tr` = NULL WHERE"));
+    assert!(batch.statements[0].contains("AND `price` = -0.5"));
+    assert!(batch.statements[1].contains("SET `price` = 7.5 WHERE `tenant` = 7 AND `id` = 5"));
+    assert!(batch.statements[1].contains("O''Brien "));
+    assert!(batch.checks[0].as_ref().unwrap().contains("`s``tr` IS NULL"));
+    assert!(batch.checks[1].as_ref().unwrap().contains("`price` = 7.5"));
+    let mut layout = shape();
+    layout.columns.get_mut("price").unwrap().generated = true;
+    assert!(plan::build(&edit, &layout).is_err());
+}
+
+#[test]
 fn legacy_write_preflight_checks_new_values_and_only_their_column_encoding() {
     let mut target = shape();
     let mut edit = change();

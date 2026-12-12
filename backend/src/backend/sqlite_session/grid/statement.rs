@@ -240,6 +240,7 @@ impl Statement {
         row: &Cells,
         kinds: &[Kind],
         action: &Action,
+        index: usize,
     ) -> Result<Option<Self>, String> {
         let mut stmt = Self::default();
         let name = &table.name;
@@ -265,7 +266,8 @@ impl Statement {
                 stmt.push(")");
                 stmt.returned = returned.len();
             }
-            Action::Update { values } => {
+            Action::Update { .. } | Action::UpdateEach { .. } => {
+                let values = action.values_for(index).ok_or(STALE)?;
                 stmt.push(&format!("UPDATE OR ABORT {name} SET "));
                 for (i, cell) in values {
                     if cell == &row[*i] {
