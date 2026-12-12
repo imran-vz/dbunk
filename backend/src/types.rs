@@ -610,6 +610,8 @@ pub struct AdapterOptions {
     pub mysql_time_zone: Option<String>,
     pub sqlite_cache_kib: Option<u32>,
     pub sqlite_mmap_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlite_pragmas: Option<String>,
     pub max_threads: Option<u32>,
     pub max_execution_time: Option<u32>,
     pub max_memory_usage: Option<u64>,

@@ -511,7 +511,7 @@ pub(super) async fn sqlx_connect(connection: &StoredConnection) -> Result<AnyCon
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        for (name, value) in super::transport::sqlite_pragmas(&sqlite.options) {
+        for (name, value) in super::transport::sqlite::pragmas(&sqlite.options)? {
             conn.execute(format!("PRAGMA {name} = {value}").as_str())
                 .await
                 .map_err(|error| error.to_string())?;

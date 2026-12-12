@@ -347,9 +347,7 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
         options.foreign_keys = params.flag(&["foreignkeys"])?;
         options.sqlite_cache_kib = params.number("cachekib")?;
         options.sqlite_mmap_bytes = params.number("mmapsize")?;
-        if !params.0.is_empty() {
-            return Err(UNKNOWN.into());
-        }
+        options.sqlite_pragmas = crate::dispatch::transport::sqlite::import(params.0)?;
         let settings = Form::SQLite(DevelopmentSqliteConnection {
             name,
             path,
@@ -826,6 +824,18 @@ mod tests {
         assert!(c.read_only);
         assert!(parse("file:/tmp/a?mode=rwc").is_err());
         assert!(parse("jdbc:sqlite::memory:?mode=ro").is_err());
+        let Form::SQLite(s) =
+            parse("jdbc:sqlite:/tmp/rows.db?temp_store=memory&recursiveTriggers=1&threads=3")
+                .unwrap()
+                .settings
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            s.options.sqlite_pragmas.as_deref(),
+            Some("recursive_triggers=ON,temp_store=MEMORY,threads=3")
+        );
+        assert!(parse("sqlite:///tmp/rows.db?temp_store=memory%2Cthreads%3D4").is_err());
         assert_eq!(
             parse("Server=db;User ID=u;Password='my://local;pw';Trusted_Connection=no")
                 .unwrap()

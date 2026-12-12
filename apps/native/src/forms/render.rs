@@ -729,6 +729,7 @@ impl Form {
                 "busy-timeout",
                 "sqlite-cache",
                 "sqlite-mmap",
+                "sqlite-pragmas",
                 "cipher-compatibility",
                 "cipher-page",
                 "cipher-header",
@@ -795,6 +796,9 @@ impl Form {
                     false,
                     cx,
                 ));
+            }
+            if engine == Engine::Sqlite {
+                driver=driver.child(hint("Example: temp_store=memory,recursive_triggers=on. Setting synchronous=off risks data loss after a crash."));
             }
             if engine == Engine::MySql {
                 driver = driver

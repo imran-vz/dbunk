@@ -290,28 +290,14 @@ pub(crate) fn busy_timeout(options: &AdapterOptions) -> Result<std::time::Durati
     Ok(std::time::Duration::from_millis(u64::from(ms)))
 }
 
-/// A negative cache_size tells SQLite the requested size is in KiB, not pages.
-pub(crate) fn sqlite_pragmas(
-    options: &AdapterOptions,
-) -> impl Iterator<Item = (&'static str, String)> {
-    [
-        options
-            .sqlite_cache_kib
-            .map(|kib| ("cache_size", format!("-{kib}"))),
-        options
-            .sqlite_mmap_bytes
-            .map(|bytes| ("mmap_size", bytes.to_string())),
-    ]
-    .into_iter()
-    .flatten()
-}
+pub(crate) mod sqlite;
 
 pub(crate) fn sqlite_options(
     mut config: sqlx::sqlite::SqliteConnectOptions,
     options: &AdapterOptions,
 ) -> Result<sqlx::sqlite::SqliteConnectOptions, String> {
     config = config.busy_timeout(busy_timeout(options)?);
-    for (name, value) in sqlite_pragmas(options) {
+    for (name, value) in sqlite::pragmas(options)? {
         config = config.pragma(name, value);
     }
     Ok(config)

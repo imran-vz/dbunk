@@ -478,6 +478,7 @@ impl Form {
             ("mysql-time-zone", "Time zone", String::new()),
             ("sqlite-cache", "Cache size (KiB)", String::new()),
             ("sqlite-mmap", "Memory map (bytes)", String::new()),
+            ("sqlite-pragmas", "Pragmas (name=value, …)", String::new()),
             ("ch-threads", "Max threads", String::new()),
             ("ch-time", "Max execution time (s)", String::new()),
             ("ch-memory", "Max memory (bytes)", String::new()),

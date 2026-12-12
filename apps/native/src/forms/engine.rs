@@ -497,7 +497,9 @@ impl Engine {
             "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
-            "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" => self == Self::Sqlite,
+            "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" | "sqlite-pragmas" => {
+                self == Self::Sqlite
+            }
             "mysql-socket" | "mysql-charset" | "mysql-collation" | "mysql-time-zone" => {
                 self == Self::MySql
             }
@@ -605,6 +607,9 @@ pub(super) fn initial_values(
                     serde_json::to_string(&c.options.sqlite_attachments)
                         .expect("string fields serialize"),
                 ));
+            }
+            if let Some(settings) = &c.options.sqlite_pragmas {
+                values.push(("sqlite-pragmas", settings.clone()));
             }
             for (key, number) in [
                 ("cipher-page", c.options.cipher_page_size),
@@ -910,6 +915,7 @@ pub(super) fn input(
         mysql_charset: optional("mysql-charset"),
         mysql_collation: optional("mysql-collation"),
         mysql_time_zone: optional("mysql-time-zone"),
+        sqlite_pragmas: optional("sqlite-pragmas"),
         sqlite_cache_kib: number("sqlite-cache")?,
         sqlite_mmap_bytes: number("sqlite-mmap")?,
         max_threads: number("ch-threads")?,
@@ -1252,6 +1258,7 @@ mod tests {
             ("compression", "lz4"),
             ("busy-timeout", "0"),
             ("sqlite-cache", "16384"),
+            ("sqlite-pragmas", "recursive_triggers=on"),
             ("sqlite-mmap", "0"),
             ("ch-time", "10"),
             ("ch-memory", "8589934592"),
@@ -1311,6 +1318,7 @@ mod tests {
                 options.sqlite_mmap_bytes.is_some(),
                 engine == Engine::Sqlite
             );
+            assert_eq!(options.sqlite_pragmas.is_some(), engine == Engine::Sqlite);
             assert_eq!(options.redis_sentinel.is_some(), engine == Engine::Redis);
             assert_eq!(
                 options.client_key.is_some(),

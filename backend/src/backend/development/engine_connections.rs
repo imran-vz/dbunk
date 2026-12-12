@@ -538,6 +538,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || !o.sqlite_extensions.is_empty()
                 || o.busy_timeout_ms.is_some()
                 || o.foreign_keys.is_some()
+                || o.sqlite_pragmas.is_some()
                 || o.sqlite_cache_kib.is_some()
                 || o.sqlite_mmap_bytes.is_some()))
         || (engine != E::ClickHouse

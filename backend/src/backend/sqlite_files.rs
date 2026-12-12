@@ -93,6 +93,7 @@ pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
         validate_sqlite_path(&attachment.path)?;
         attachment::validate_options(attachment)?;
     }
+    crate::dispatch::transport::sqlite::pragmas(options)?;
     crate::dispatch::transport::busy_timeout(options).map(|_| ())
 }
 

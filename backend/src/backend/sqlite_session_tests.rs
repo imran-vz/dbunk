@@ -573,6 +573,7 @@ async fn saved_pragmas_apply_before_the_first_statement() {
     let settings = crate::AdapterOptions {
         busy_timeout_ms: Some(37),
         sqlite_cache_kib: Some(384),
+        sqlite_pragmas:Some("temp_store=memory,recursive_triggers=on,automatic_index=off,wal_autocheckpoint=750,synchronous=full,analysis_limit=250".into()),
         sqlite_mmap_bytes: Some(65536),
         foreign_keys: Some(true),
         ..Default::default()
@@ -601,6 +602,17 @@ async fn saved_pragmas_apply_before_the_first_statement() {
     assert_eq!(sets[0].rows[0][0].as_deref(), Some("-384"));
     let (sets, _) = completed(run(&session, "PRAGMA mmap_size").await);
     assert_eq!(sets[0].rows[0][0].as_deref(), Some("65536"));
+    for (name, expected) in [
+        ("temp_store", "2"),
+        ("recursive_triggers", "1"),
+        ("automatic_index", "0"),
+        ("wal_autocheckpoint", "750"),
+        ("synchronous", "2"),
+        ("analysis_limit", "250"),
+    ] {
+        let (sets, _) = completed(run(&session, &format!("PRAGMA {name}")).await);
+        assert_eq!(sets[0].rows[0][0].as_deref(), Some(expected), "{name}");
+    }
     session.close(DEADLINE).await.unwrap();
 }
 
