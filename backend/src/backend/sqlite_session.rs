@@ -1107,6 +1107,42 @@ async fn total_changes(connection: &mut SqliteConnection) -> Result<i64, String>
         .map_err(database_error)
 }
 
+/// SQLite can notice external DDL on the first step and automatically
+/// reprepare a statement. SQLx 0.8 has already captured the result columns
+/// by then, even for nonpersistent statements. Step a fixed projection
+/// first so the schema cookie is checked before expanding a user's `*`.
+/// Reading PRAGMA schema_version alone does not refresh the parsed schema.
+async fn refresh_catalog(
+    connection: &mut SqliteConnection,
+    schema: Option<&str>,
+) -> Result<(), String> {
+    let names = match schema {
+        Some(name) => vec![name.to_owned()],
+        None => sqlx::query("PRAGMA database_list")
+            .persistent(false)
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(database_error)?
+            .iter()
+            .map(|row| row.try_get::<String, _>(1))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?,
+    };
+    // Read all attached schema cookies in a single statement. EXISTS
+    // touches at most one catalog entry per file, including empty files.
+    let probes = names
+        .iter()
+        .map(|name| format!("EXISTS(SELECT 1 FROM {}.sqlite_master)", quote_double(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sqlx::query(&format!("SELECT {probes}"))
+        .persistent(false)
+        .execute(connection)
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
 /// Policy first (nothing runs on a refusal), then every statement in order.
 pub(crate) async fn execute(
     connection: &mut SqliteConnection,
@@ -1129,6 +1165,12 @@ pub(crate) async fn execute(
         }
     };
     let started = Instant::now();
+    // A fixed projection cannot gain or lose columns on reprepare. Avoid
+    // acquiring read locks on other attachments for ordinary writes or
+    // transaction control. A '*' inside a comment only adds a harmless probe.
+    if sql.contains('*') {
+        refresh_catalog(connection, None).await?;
+    }
     let before = total_changes(connection).await?;
     let mut collector = Collector::new(SQLITE_MAX_ROWS_PER_SET);
     let mut failure = None;
@@ -1213,6 +1255,7 @@ async fn browse(
 ) -> Result<SqlitePage, String> {
     let limit = limit.clamp(1, SQLITE_MAX_PAGE_ROWS);
     let started = Instant::now();
+    refresh_catalog(connection, Some(schema)).await?;
     // One extra row tells whether a next page exists. Natural order: rowid
     // order for rowid tables, key order for WITHOUT ROWID tables.
     let sql = format!(

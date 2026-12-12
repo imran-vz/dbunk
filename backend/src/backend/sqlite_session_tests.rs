@@ -1032,13 +1032,43 @@ async fn grid_rejects_stale_foreign_and_changed_schema_reviews() {
     let result = session.apply_rows(session.ticket(), current).await.unwrap();
     assert_eq!(result.applied, 0);
     assert!(!result.uncertain && result.error.is_some());
-    assert_eq!(
-        grid_change(&session, "authors", Action::Delete)
-            .await
-            .rows
-            .len(),
-        2
+    let refreshed = grid_change(&session, "authors", Action::Delete).await;
+    assert_eq!(refreshed.columns, ["id", "name", "extra"]);
+    assert_eq!(refreshed.rows.len(), 2);
+    assert!(refreshed
+        .rows
+        .iter()
+        .all(|row| row.len() == 3 && row[2].is_none()));
+}
+
+#[tokio::test]
+async fn sqlite_queries_refresh_wildcards_after_external_ddl_in_attached_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let session = open(":memory:").await;
+    let other = open(&path).await;
+    let attach = format!(
+        r#"ATTACH DATABASE '{}' AS "external ""db""#,
+        path.replace('\'', "''")
     );
+    completed(run(&session, &attach).await);
+    let sql = r#"SELECT * FROM "external ""db".authors ORDER BY id"#;
+    let (old, _) = completed(run(&session, sql).await);
+    assert_eq!(old[0].columns, ["id", "name"]);
+    completed(
+        run(
+            &other,
+            "ALTER TABLE authors ADD COLUMN extra TEXT DEFAULT 'new'",
+        )
+        .await,
+    );
+    let (grown, _) = completed(run(&session, sql).await);
+    assert_eq!(grown[0].columns, ["id", "name", "extra"]);
+    assert_eq!(grown[0].rows[0][2].as_deref(), Some("new"));
+    completed(run(&other, "ALTER TABLE authors DROP COLUMN extra; ALTER TABLE authors RENAME COLUMN name TO display_name").await);
+    let (shrunk, _) = completed(run(&session, sql).await);
+    assert_eq!(shrunk[0].columns, ["id", "display_name"]);
+    assert_eq!(shrunk[0].rows[0].len(), 2);
 }
 
 #[tokio::test]
