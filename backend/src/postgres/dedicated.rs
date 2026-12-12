@@ -317,7 +317,7 @@ async fn open<'a>(
     ),
     DedicatedError,
 > {
-    let tls_config = tls::client_config(&spec.tls)
+    let tls_config = tls::postgres_config(&spec.tls, &spec.driver_options)
         .map(|config| config.map(|c| spec.configure_tls(c)))
         .map_err(|error| DedicatedError::Tls {
             kind: TlsFailureKind::InvalidLocalMaterial,

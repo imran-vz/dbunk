@@ -664,6 +664,25 @@ async fn connection_command(
     );
     // Use conninfo instead of the environment so an older libpq must
     // reject an unsupported target rather than silently ignore the policy.
+    // An old libpq must reject an unknown option rather than silently
+    // negotiate a wider range. Child reconnects inherit identical limits.
+    for (option, variable, version) in [
+        (
+            "ssl_min_protocol_version",
+            "PGSSLMINPROTOCOLVERSION",
+            spec.driver_options.ssl_min_protocol_version.as_deref(),
+        ),
+        (
+            "ssl_max_protocol_version",
+            "PGSSLMAXPROTOCOLVERSION",
+            spec.driver_options.ssl_max_protocol_version.as_deref(),
+        ),
+    ] {
+        if let Some(version) = version.filter(|v| !v.is_empty()) {
+            command.env(variable, version);
+            conninfo.push_str(&format!(" {option}={version}"));
+        }
+    }
     if let Some(service) = spec.driver_options.kerberos_service.as_deref() {
         // Require an actual GSS exchange. In particular, neither trust nor
         // a password challenge can substitute for the requested ticket.
@@ -1637,6 +1656,38 @@ mod tests {
             .any(|arg| arg.ends_with(" target_session_attrs=standby")));
         server_one.await.unwrap();
         server_two.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_reconnects_cannot_drop_the_configured_tls_version() {
+        let StoredConnection::PostgreSQL(mut pg) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        pg.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Require,
+            ..Default::default()
+        });
+        pg.driver_options = Some(crate::PgDriverOptions {
+            ssl_min_protocol_version: Some("TLSv1.3".into()),
+            ssl_max_protocol_version: Some("TLSv1.3".into()),
+            ..Default::default()
+        });
+        for binary in ["pg_dump", "pg_restore", "psql"] {
+            let (command, _material) = connection_command(&pg, Path::new(binary)).await.unwrap();
+            let config = command.as_std();
+            assert!(config
+                .get_args()
+                .any(|arg| arg.to_str().unwrap().contains(
+                    " ssl_min_protocol_version=TLSv1.3 ssl_max_protocol_version=TLSv1.3"
+                )));
+            for variable in ["PGSSLMINPROTOCOLVERSION", "PGSSLMAXPROTOCOLVERSION"] {
+                assert!(config
+                    .get_envs()
+                    .any(|(k, v)| k == variable && v == Some(OsStr::new("TLSv1.3"))));
+            }
+        }
     }
 
     #[tokio::test]

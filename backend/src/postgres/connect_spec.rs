@@ -55,6 +55,38 @@ pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u1
     Ok(hosts)
 }
 
+/// A version bound is a transport requirement. Allow and Prefer can both
+/// finish without TLS, so neither may carry a requested bound.
+pub(crate) fn validate_protocol_versions(
+    min: Option<&str>,
+    max: Option<&str>,
+    mode: crate::PgTlsMode,
+) -> Result<(), String> {
+    let max = max.filter(|v| !v.is_empty());
+    if min.is_none() && max.is_none() {
+        return Ok(());
+    }
+    if [min, max]
+        .into_iter()
+        .flatten()
+        .any(|v| !matches!(v, "TLSv1.2" | "TLSv1.3"))
+    {
+        return Err("Use TLSv1.2 or TLSv1.3 for PostgreSQL protocol bounds".into());
+    }
+    if min == Some("TLSv1.3") && max == Some("TLSv1.2") {
+        return Err("PostgreSQL minimum TLS version exceeds the maximum".into());
+    }
+    if !matches!(
+        mode,
+        crate::PgTlsMode::Require | crate::PgTlsMode::VerifyCa | crate::PgTlsMode::VerifyFull
+    ) {
+        return Err(
+            "PostgreSQL TLS version bounds require Require, Verify CA or Verify full".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
     if let Some(path) = options.passfile.as_deref() {
         validate_passfile_path(path)?;
@@ -155,6 +187,11 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
+        validate_protocol_versions(
+            options.ssl_min_protocol_version.as_deref(),
+            options.ssl_max_protocol_version.as_deref(),
+            pg.resolved_tls_mode(),
+        )?;
         if options.passfile.is_some() {
             if pg.ssh_tunnel.enabled {
                 return Err(
@@ -254,6 +291,14 @@ pub(super) fn validate_pool(pg: &PgStoredConnection) -> Result<(), String> {
         return Err("The SQLx metadata driver cannot verify a separate PostgreSQL TLS name".into());
     }
     if let Some(options) = &pg.driver_options {
+        if options.ssl_min_protocol_version.is_some()
+            || options
+                .ssl_max_protocol_version
+                .as_deref()
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Err("PostgreSQL TLS version bounds require the dedicated driver".into());
+        }
         if options.channel_binding.as_deref() == Some("require") {
             return Err(
                 "Required PostgreSQL channel binding needs the dedicated query driver".into(),
@@ -596,6 +641,45 @@ mod tests {
         assert!(validate_connection(&pg).is_err());
         pg.driver_options = None;
         pg.host = "/tmp".into();
+        assert!(validate_connection(&pg).is_err());
+    }
+
+    #[test]
+    fn protocol_bounds_cannot_downgrade_via_plaintext_or_sqlx() {
+        let mut pg = connection(Some(PgDriverOptions {
+            ssl_min_protocol_version: Some("TLSv1.3".into()),
+            ssl_max_protocol_version: Some(String::new()),
+            ..Default::default()
+        }));
+        for mode in [
+            PgTlsMode::Disable,
+            PgTlsMode::Allow,
+            PgTlsMode::Prefer,
+            PgTlsMode::Require,
+            PgTlsMode::VerifyCa,
+            PgTlsMode::VerifyFull,
+        ] {
+            pg.tls_options = Some(PgTlsOptions {
+                mode,
+                ..Default::default()
+            });
+            assert_eq!(
+                validate_connection(&pg).is_ok(),
+                matches!(
+                    mode,
+                    PgTlsMode::Require | PgTlsMode::VerifyCa | PgTlsMode::VerifyFull
+                )
+            );
+            assert!(validate_pool(&pg).is_err());
+            assert!(validate_sqlx(&pg).is_err());
+        }
+        pg.driver_options.as_mut().unwrap().ssl_max_protocol_version = Some("TLSv1.2".into());
+        assert!(validate_connection(&pg).is_err());
+        pg.driver_options.as_mut().unwrap().ssl_min_protocol_version = None;
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        pg.driver_options.as_mut().unwrap().ssl_max_protocol_version =
+            Some("TLSv1.2 sslmode=disable".into());
         assert!(validate_connection(&pg).is_err());
     }
 

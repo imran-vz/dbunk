@@ -335,6 +335,12 @@ async fn session_option_failure_is_database_failure_and_never_reachable() {
 }
 
 fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    versioned_acceptor(rustls::DEFAULT_VERSIONS)
+}
+
+fn versioned_acceptor(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsAcceptor {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use std::sync::Arc;
     let cert = CertificateDer::from_pem_file(tls::testdata("db-example.pem")).unwrap();
@@ -342,12 +348,31 @@ fn test_tls_acceptor() -> tokio_rustls::TlsAcceptor {
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(versions)
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(vec![cert], key)
     .unwrap();
     tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
+}
+
+#[tokio::test]
+async fn dedicated_tls_floor_rejects_a_tls12_only_server() {
+    let mut options = crate::PgDriverOptions::default();
+    let transport = tls::ResolvedTls::with_mode("db.example", PgTlsMode::Require);
+    for (minimum, accepted) in [("TLSv1.2", true), ("TLSv1.3", false)] {
+        options.ssl_min_protocol_version = Some(minimum.into());
+        let config = tls::postgres_config(&transport, &options).unwrap().unwrap();
+        let client = tokio_rustls::TlsConnector::from(config);
+        let server = versioned_acceptor(&[&rustls::version::TLS12]);
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let (client, server) = tokio::join!(
+            client.connect("db.example".try_into().unwrap(), a),
+            server.accept(b)
+        );
+        assert_eq!(client.is_ok(), accepted);
+        assert_eq!(server.is_ok(), accepted);
+    }
 }
 
 #[tokio::test]
@@ -401,6 +426,10 @@ async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
         assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
         stream.write_all(b"S").await.unwrap();
         let mut tls = test_tls_acceptor().accept(stream).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_2)
+        );
         let len = tls.read_u32().await.unwrap() as usize;
         assert!((8..8192).contains(&len));
         tls.read_exact(&mut vec![0; len - 4]).await.unwrap();
@@ -427,6 +456,7 @@ async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
     tls.server_name = Some("db.example".into());
     let driver = settings.driver_options.as_mut().unwrap();
     driver.channel_binding = Some("require".into());
+    driver.ssl_max_protocol_version = Some("TLSv1.2".into());
     driver.alternate_hosts = Some(format!("{standby_addr},{}", next.local_addr().unwrap()));
     let (_cancel, receiver) = watch::channel(false);
     let report = run(&settings, &DriverJoins::default(), receiver)

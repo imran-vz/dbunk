@@ -33,11 +33,19 @@ pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, TlsMaterialError> {
 pub(crate) fn client_config(
     tls: &ResolvedTls,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
+    postgres_config(tls, &crate::PgDriverOptions::default())
+}
+
+pub(crate) fn postgres_config(
+    tls: &ResolvedTls,
+    options: &crate::PgDriverOptions,
+) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
+    let versions = protocols(tls, options)?;
     if tls.mode == PgTlsMode::Disable {
         return Ok(None);
     }
     let (auth, roots) = material(tls)?;
-    config_from_parts(tls, auth, roots)
+    config_from_parts(tls, auth, roots, versions)
 }
 
 type Material = (Option<ClientAuth>, Option<Arc<RootCertStore>>);

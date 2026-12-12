@@ -127,6 +127,7 @@ fn path_of(raw: Option<&str>) -> Option<PathBuf> {
 /// Every variant names the offending path so the message is actionable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TlsMaterialError {
+    Protocol(String),
     PlainFirstMaterial {
         path: String,
     },
@@ -151,6 +152,7 @@ pub(crate) enum TlsMaterialError {
 impl std::fmt::Display for TlsMaterialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Protocol(message)=>f.write_str(message),
             Self::PlainFirstMaterial { path } => write!(
                 f,
                 "PostgreSQL sslmode=allow starts in plaintext. Remove the root certificate ({path}) or choose a verifying TLS mode."
@@ -213,11 +215,35 @@ pub(crate) fn sqlx_ssl_mode(mode: PgTlsMode) -> PgSslMode {
 // Renderer A — rustls client config for the dedicated driver
 // ---------------------------------------------------------------------------
 
-/// Build the rustls config for `tls`. `Ok(None)` for `disable` (use
-/// `NoTls`). Material errors surface here, before any socket opens.
-pub(crate) fn client_config(
+/// Validate before opening any socket or loading credentials. Both diagnosis
+/// paths and the dedicated driver use this same rustls version list.
+fn protocols(
     tls: &ResolvedTls,
+    options: &crate::PgDriverOptions,
+) -> Result<&'static [&'static rustls::SupportedProtocolVersion], TlsMaterialError> {
+    let min = options.ssl_min_protocol_version.as_deref();
+    let max = options.ssl_max_protocol_version.as_deref();
+    super::connect_spec::validate_protocol_versions(min, max, tls.mode)
+        .map_err(TlsMaterialError::Protocol)?;
+    static V12: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS12];
+    static V13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    match (min, max) {
+        (Some("TLSv1.3"), _) => Ok(&V13),
+        (_, Some("TLSv1.2")) => Ok(&V12),
+        _ => Ok(rustls::DEFAULT_VERSIONS),
+    }
+}
+
+#[cfg(test)]
+fn client_config(tls: &ResolvedTls) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
+    postgres_config(tls, &crate::PgDriverOptions::default())
+}
+
+pub(crate) fn postgres_config(
+    tls: &ResolvedTls,
+    options: &crate::PgDriverOptions,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
+    let versions = protocols(tls, options)?;
     if tls.mode == PgTlsMode::Disable {
         return Ok(None);
     }
@@ -227,18 +253,23 @@ pub(crate) fn client_config(
     } else {
         None
     };
-    config_from_parts(tls, client_auth, roots)
+    config_from_parts(tls, client_auth, roots, versions)
 }
 
 fn config_from_parts(
     tls: &ResolvedTls,
     client_auth: Option<ClientAuth>,
     roots: Option<Arc<RootCertStore>>,
+    versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
     validate_plain_first_material(tls)?;
     let builder = rustls::ClientConfig::builder_with_provider(ring_provider())
-        .with_safe_default_protocol_versions()
-        .expect("ring protocol versions");
+        .with_protocol_versions(versions)
+        .map_err(|_| {
+            TlsMaterialError::Protocol(
+                "The TLS provider does not support the requested version range".into(),
+            )
+        })?;
 
     let verifier: Arc<dyn ServerCertVerifier> = if tls.mode.verifies_chain() {
         let roots = roots.expect("verifying TLS mode supplies roots");

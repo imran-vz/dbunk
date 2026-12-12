@@ -793,7 +793,7 @@ async fn diagnose_startup(
     let pool_hostname_verification = tls::pool_hostname_verification(&transport, &spec.host);
     // tls ------------------------------------------------------------------
     let tls_started = Instant::now();
-    let tls_config = match tls::client_config(&transport) {
+    let tls_config = match tls::postgres_config(&transport, &spec.driver_options) {
         Ok(config) => config,
         Err(error) => {
             report.fail(
