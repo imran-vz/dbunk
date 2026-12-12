@@ -20,6 +20,10 @@ pub struct ParsedPostgresUri {
     pub password: Option<String>,
     /// None preserves the form's current TLS mode.
     pub tls_mode: Option<DevelopmentTlsMode>,
+    pub alternate_hosts: Option<String>,
+    pub channel_binding: Option<String>,
+    pub application_name: Option<String>,
+    pub connect_timeout_ms: Option<u32>,
     /// Ordered unique decoded names only. Ignored values are never returned.
     pub ignored_params: Vec<String>,
 }
@@ -67,6 +71,9 @@ pub enum UriError {
     ExtraPath,
     Fragment,
     ConflictingTlsModes,
+    UnsupportedTlsMode,
+    InvalidDriverOption,
+    InvalidChannelBinding,
 }
 
 impl fmt::Display for UriError {
@@ -78,7 +85,7 @@ impl fmt::Display for UriError {
             Self::Malformed => "Malformed PostgreSQL connection URI",
             Self::MissingHost => "Add a host to apply the URI",
             Self::UnsupportedHost => {
-                "Use one hostname or IPv6 address; socket and multiple-host URIs are unsupported"
+                "Use hostnames or IP addresses, with brackets around IPv6 addresses"
             }
             Self::InvalidPort => "PostgreSQL port must be between 1 and 65535",
             Self::InvalidEncoding => "URI percent escapes must encode valid UTF-8",
@@ -90,6 +97,13 @@ impl fmt::Display for UriError {
             Self::ExtraPath => "Use one database path segment; encode a database slash as %2F",
             Self::Fragment => "Connection URI fragments are unsupported",
             Self::ConflictingTlsModes => "Connection URI contains conflicting sslmode values",
+            Self::UnsupportedTlsMode => {
+                "Unsupported sslmode. Use disable, prefer, require, verify-ca or verify-full"
+            }
+            Self::InvalidDriverOption => "Invalid or conflicting PostgreSQL URI driver settings",
+            Self::InvalidChannelBinding => {
+                "Use channel_binding=disable, prefer or require. Required channel binding needs TLS"
+            }
         })
     }
 }
@@ -126,8 +140,27 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let (host, port) = parse_authority(host_port)?;
-    let url = reqwest::Url::parse(input).map_err(|_| UriError::Malformed)?;
+    let mut endpoints = host_port.split(',');
+    let primary = endpoints.next().ok_or(UriError::MissingHost)?;
+    let (host, port) = parse_authority(primary)?;
+    let mut alternates = String::new();
+    for endpoint in endpoints {
+        let (host, port) = parse_authority(endpoint)?;
+        if !alternates.is_empty() {
+            alternates.push(',');
+        }
+        append_endpoint(&mut alternates, host, port);
+    }
+    let alternate_hosts = (!alternates.is_empty()).then_some(alternates);
+    if let Some(value) = &alternate_hosts {
+        crate::postgres::connect_spec::alternates(value, port)
+            .map_err(|_| UriError::UnsupportedHost)?;
+    }
+    // URL accepts only one authority host. Parse userinfo and the query
+    // against the primary, preserving the original raw database path.
+    let prefix = &authority[..authority.len() - host_port.len()];
+    let url = reqwest::Url::parse(&format!("{scheme}://{prefix}{primary}/{path}?{query}"))
+        .map_err(|_| UriError::Malformed)?;
     // Non-special URL hosts can be percent-encoded by the parser. Decode its
     // representation only to check equivalence; retain the selected host.
     if !host.contains(':')
@@ -150,8 +183,10 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     {
         return Err(UriError::PasswordTooLong);
     }
-    let mut tls_mode = None;
     let mut first_sslmode = None;
+    let mut channel_binding = None;
+    let mut application_name = None;
+    let mut connect_timeout_ms = None;
     let mut ignored_params = Vec::new();
     for (name, value) in url.query_pairs() {
         if name.len() > MAX_QUERY_KEY_BYTES {
@@ -164,17 +199,54 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
             {
                 return Err(UriError::ConflictingTlsModes);
             }
-            tls_mode = parse_tls(&value);
             first_sslmode = Some(value);
-            if tls_mode.is_some() {
+            continue;
+        }
+        match name.as_ref() {
+            "channel_binding" => {
+                if !matches!(value.as_ref(), "disable" | "prefer" | "require") {
+                    return Err(UriError::InvalidChannelBinding);
+                }
+                set_unique(&mut channel_binding, value.into_owned())?;
                 continue;
             }
+            "application_name" => {
+                if value.len() > 63 || !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+                    return Err(UriError::InvalidDriverOption);
+                }
+                set_unique(&mut application_name, value.into_owned())?;
+                continue;
+            }
+            "connect_timeout" => {
+                let ms = value
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|s| s.checked_mul(1000))
+                    .filter(|ms| *ms > 0)
+                    .ok_or(UriError::InvalidDriverOption)?;
+                set_unique(&mut connect_timeout_ms, ms)?;
+                continue;
+            }
+            _ => {}
         }
         if !ignored_params.iter().any(|previous| previous == &name) {
             ignored_params.push(name.into_owned());
         }
     }
+    let tls_mode = first_sslmode
+        .as_deref()
+        .map(|mode| parse_tls(mode).ok_or(UriError::UnsupportedTlsMode))
+        .transpose()?;
+    if tls_mode == Some(DevelopmentTlsMode::Disable)
+        && channel_binding.as_deref() == Some("require")
+    {
+        return Err(UriError::InvalidChannelBinding);
+    }
     Ok(ParsedPostgresUri {
+        alternate_hosts,
+        channel_binding,
+        application_name,
+        connect_timeout_ms,
         host: host.into(),
         port,
         user,
@@ -185,8 +257,28 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     })
 }
 
-/// No password parameter exists. TLS files, alternate server name and driver
-/// settings are disclosed as omissions, never silently encoded or hydrated.
+fn set_unique<T: Eq>(slot: &mut Option<T>, value: T) -> Result<(), UriError> {
+    if slot.as_ref().is_some_and(|previous| previous != &value) {
+        return Err(UriError::InvalidDriverOption);
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn append_endpoint(output: &mut String, host: &str, port: u16) {
+    if host.contains(':') {
+        output.push('[');
+        output.push_str(host);
+        output.push(']');
+    } else {
+        output.push_str(host);
+    }
+    output.push(':');
+    output.push_str(&port.to_string());
+}
+
+/// No password parameter exists. TLS files, alternate server name and
+/// nonportable driver settings are disclosed as omissions.
 pub fn build_postgres_uri(
     input: &DevelopmentPostgresConnection,
 ) -> Result<ExportedPostgresUri, UriError> {
@@ -206,59 +298,62 @@ pub fn build_postgres_uri(
         raw_host
     };
     validate_host(host)?;
-    let ipv6 = host.contains(':');
     let port = if input.port == 0 { 5432 } else { input.port };
-    let port = port.to_string();
-    let tls = tls_name(input.tls.mode);
-    let query = input.tls.mode != DevelopmentTlsMode::Prefer;
-    let size = "postgres://".len()
-        + host.len()
-        + usize::from(ipv6) * 2
-        + 1
-        + port.len()
-        + if input.user.is_empty() {
-            0
-        } else {
-            encoded_len(&input.user) + 1
-        }
-        + if input.database.is_empty() {
-            0
-        } else {
-            encoded_len(&input.database) + 1
-        }
-        + if query {
-            "?sslmode=".len() + tls.len()
-        } else {
-            0
-        };
-    if size > MAX_EXPORT_URI_BYTES {
-        return Err(UriError::TooLarge);
-    }
-    let mut uri = String::with_capacity(size);
-    uri.push_str("postgres://");
+    let tls = &input.tls;
+    let options = &input.driver_options;
+    let mut uri = String::from("postgres://");
     if !input.user.is_empty() {
         encode_component(&input.user, &mut uri);
         uri.push('@');
     }
-    if ipv6 {
-        uri.push('[');
+    append_endpoint(&mut uri, host, port);
+    if let Some(value) = &options.alternate_hosts {
+        for (host, port) in crate::postgres::connect_spec::alternates(value, port)
+            .map_err(|_| UriError::UnsupportedHost)?
+        {
+            uri.push(',');
+            append_endpoint(&mut uri, host, port);
+        }
     }
-    uri.push_str(host);
-    if ipv6 {
-        uri.push(']');
-    }
-    uri.push(':');
-    uri.push_str(&port);
     if !input.database.is_empty() {
         uri.push('/');
         encode_component(&input.database, &mut uri);
     }
-    if query {
-        uri.push_str("?sslmode=");
-        uri.push_str(tls);
+    let mut separator = '?';
+    let mut option = |key: &str, value: &str| {
+        uri.push(separator);
+        uri.push_str(key);
+        uri.push('=');
+        encode_component(value, &mut uri);
+        separator = '&';
+    };
+    if tls.mode != DevelopmentTlsMode::Prefer {
+        option("sslmode", tls_name(tls.mode));
     }
-    let tls = &input.tls;
-    let options = &input.driver_options;
+    if let Some(binding) = options.channel_binding.as_deref() {
+        if !matches!(binding, "disable" | "prefer" | "require")
+            || (binding == "require" && tls.mode == DevelopmentTlsMode::Disable)
+        {
+            return Err(UriError::InvalidChannelBinding);
+        }
+        option("channel_binding", binding);
+    }
+    if let Some(name) = &options.application_name {
+        if name.len() > 63 || !name.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(UriError::InvalidDriverOption);
+        }
+        option("application_name", name);
+    }
+    let seconds = options
+        .connect_timeout_ms
+        .filter(|ms| *ms > 0 && ms.is_multiple_of(1000))
+        .map(|ms| ms / 1000);
+    if let Some(seconds) = seconds {
+        option("connect_timeout", &seconds.to_string());
+    }
+    if uri.len() > MAX_EXPORT_URI_BYTES {
+        return Err(UriError::TooLarge);
+    }
     Ok(ExportedPostgresUri {
         uri,
         omissions: UriOmissions {
@@ -273,12 +368,11 @@ pub fn build_postgres_uri(
                 .server_name
                 .as_ref()
                 .is_some_and(|name| !name.is_empty()),
-            driver_options: options.application_name.is_some()
-                || options.time_zone.is_some()
+            driver_options: options.time_zone.is_some()
                 || options.lock_timeout_ms.is_some()
                 || options.statement_timeout_ms.is_some()
                 || options.idle_in_transaction_timeout_ms.is_some()
-                || options.connect_timeout_ms.is_some()
+                || (options.connect_timeout_ms.is_some() && seconds.is_none())
                 || options.keepalive_seconds.is_some()
                 || options
                     .default_role
@@ -391,13 +485,6 @@ fn hex(byte: u8) -> Option<u8> {
 
 fn unescaped(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte)
-}
-
-fn encoded_len(value: &str) -> usize {
-    value
-        .bytes()
-        .map(|byte| if unescaped(byte) { 1 } else { 3 })
-        .sum()
 }
 
 fn encode_component(value: &str, output: &mut String) {

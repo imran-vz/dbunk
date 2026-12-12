@@ -1,7 +1,7 @@
 //! Canonical dedicated tokio-postgres socket used by Query Session, Table
 //! Browse, and Result Mutation. TLS comes from `super::tls` (ADR-0006).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,8 +94,7 @@ pub(crate) struct DedicatedConnection {
 #[derive(Clone)]
 pub(crate) struct CancelHandle {
     token: tokio_postgres::CancelToken,
-    host: String,
-    port: u16,
+    peer: SocketAddr,
     server_name: String,
 }
 
@@ -270,8 +269,8 @@ pub(crate) async fn connect_tracked(
     notices: NoticeSink,
     tracked: Option<&DriverJoins>,
 ) -> Result<DedicatedConnection, DedicatedError> {
-    let mut connection = open(spec, notices, tracked).await?;
-    connection.pooling = detect_pooling(spec, &connection.client, &connection.wire).await;
+    let (mut connection, selected) = open(spec, notices, tracked).await?;
+    connection.pooling = detect_pooling(&selected, &connection.client, &connection.wire).await;
     // Behind a transaction pooler a session SET lands on whichever server
     // process ran it and stays there for other clients, so none is sent.
     let statements = if connection.pooling.pools_transactions() {
@@ -300,44 +299,82 @@ pub(crate) async fn detect_pooling(
 
 /// A started session with no settings applied. The socket is dbunk's own so
 /// the protocol can be observed under any TLS mode.
-async fn open(
-    spec: &ResolvedPostgresConnectSpec,
+async fn open<'a>(
+    spec: &'a ResolvedPostgresConnectSpec,
     notices: NoticeSink,
     tracked: Option<&DriverJoins>,
-) -> Result<DedicatedConnection, DedicatedError> {
+) -> Result<
+    (
+        DedicatedConnection,
+        std::borrow::Cow<'a, ResolvedPostgresConnectSpec>,
+    ),
+    DedicatedError,
+> {
     let tls_config = tls::client_config(&spec.tls).map_err(|error| DedicatedError::Tls {
         kind: TlsFailureKind::InvalidLocalMaterial,
         message: error.to_string(),
     })?;
-    let mut config = spec.tokio_config();
-    config.ssl_mode(tls::tokio_ssl_mode(spec.tls.mode));
     let client_cert = spec.tls.client_auth_configured();
     let reported = ReportedParameters::new();
     let wire = WireState::new();
-    let (client, driver) = with_deadline(spec, async {
-        // `host` is the endpoint (possibly a tunnel); the TLS server name is
-        // the certificate name.
-        let socket = open_socket(&spec.host, spec.port, spec.keepalive).await?;
+    let (client, driver, selected, peer) = with_deadline(spec, async {
+        let mut progress = super::connect_spec::DialProgress::default();
+        let (socket, selected) = super::connect_spec::dial(spec, &mut progress)
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    DedicatedError::Timeout {
+                        operation: "connect".into(),
+                    }
+                } else {
+                    DedicatedError::ConnectionLost
+                }
+            })?;
+        let peer = socket
+            .peer_addr()
+            .map_err(|_| DedicatedError::ConnectionLost)?;
+        socket
+            .set_nodelay(true)
+            .map_err(|_| DedicatedError::ConnectionLost)?;
+        if let Some(idle) = selected.keepalive {
+            socket2::SockRef::from(&socket)
+                .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))
+                .map_err(|_| DedicatedError::ConnectionLost)?;
+        }
+        // Only TCP establishment can select another host. Never repeat
+        // startup, authentication, session setup or a statement.
+        let mut config = selected.tokio_config();
+        config.ssl_mode(tls::tokio_ssl_mode(selected.tls.mode));
         let socket = Observed::socket(socket, wire.clone());
         match &tls_config {
             Some(tls_config) => {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
                 let Ok(connector) = MakeTlsConnect::<Observed<TcpStream>>::make_tls_connect(
                     &mut make,
-                    &spec.tls.server_name,
+                    &selected.tls.server_name,
                 );
                 let (client, connection) = config
                     .connect_raw(socket, ObservedTls::new(connector, wire.clone()))
                     .await
                     .map_err(|error| classify(&error, client_cert))?;
-                Ok((client, spawn_driver(connection, notices, reported.clone())))
+                Ok((
+                    client,
+                    spawn_driver(connection, notices, reported.clone()),
+                    selected,
+                    peer,
+                ))
             }
             None => {
                 let (client, connection) = config
                     .connect_raw(socket, NoTls)
                     .await
                     .map_err(|error| classify(&error, client_cert))?;
-                Ok((client, spawn_driver(connection, notices, reported.clone())))
+                Ok((
+                    client,
+                    spawn_driver(connection, notices, reported.clone()),
+                    selected,
+                    peer,
+                ))
             }
         }
     })
@@ -346,49 +383,21 @@ async fn open(
     let driver = DriverTask::new(driver, tracked);
     let cancel = CancelHandle {
         token: client.cancel_token(),
-        host: spec.host.clone(),
-        port: spec.port,
-        server_name: spec.tls.server_name.clone(),
+        peer,
+        server_name: selected.tls.server_name.clone(),
     };
-    Ok(DedicatedConnection {
-        client: Arc::new(client),
-        cancel,
-        tls: tls_config,
-        reported,
-        wire,
-        pooling: ConnectionPooling::Direct,
-        _driver: driver,
-    })
-}
-
-/// Tries each resolved address in order, as tokio-postgres does.
-async fn open_socket(
-    host: &str,
-    port: u16,
-    keepalive: Option<Duration>,
-) -> Result<TcpStream, DedicatedError> {
-    let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| DedicatedError::ConnectionLost)?
-            .collect(),
-    };
-    for address in addresses {
-        let Ok(socket) = TcpStream::connect(address).await else {
-            continue;
-        };
-        socket
-            .set_nodelay(true)
-            .map_err(|_| DedicatedError::ConnectionLost)?;
-        if let Some(idle) = keepalive {
-            socket2::SockRef::from(&socket)
-                .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))
-                .map_err(|_| DedicatedError::ConnectionLost)?;
-        }
-        return Ok(socket);
-    }
-    Err(DedicatedError::ConnectionLost)
+    Ok((
+        DedicatedConnection {
+            client: Arc::new(client),
+            cancel,
+            tls: tls_config,
+            reported,
+            wire,
+            pooling: ConnectionPooling::Direct,
+            _driver: driver,
+        },
+        selected,
+    ))
 }
 
 /// Map a tokio-postgres connect error onto the dedicated error space.
@@ -535,7 +544,7 @@ async fn with_deadline<T>(
 
 pub(crate) async fn cancel(cancel: CancelHandle, tls: TlsConfig) -> bool {
     let future = async move {
-        let socket = open_socket(&cancel.host, cancel.port, None).await.ok()?;
+        let socket = TcpStream::connect(cancel.peer).await.ok()?;
         match tls {
             Some(config) => {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&config));
@@ -565,6 +574,57 @@ pub(crate) fn database_error(error: tokio_postgres::Error) -> DedicatedError {
     } else {
         DedicatedError::ConnectionLost
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancellation_returns_to_the_selected_tcp_peer_after_failover() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpSocket};
+
+    let unused = TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let standby = listener.local_addr().unwrap();
+    let crate::StoredConnection::PostgreSQL(mut pg) =
+        crate::app::test_postgres_connection("cancel", crate::SafeMode::Protected, false)
+    else {
+        unreachable!()
+    };
+    pg.ssl = false;
+    pg.port = unused.local_addr().unwrap().port();
+    pg.driver_options = Some(crate::PgDriverOptions {
+        alternate_hosts: Some(standby.to_string()),
+        connect_timeout_ms: Some(3000),
+        ..Default::default()
+    });
+    let spec = ResolvedPostgresConnectSpec::from_postgres(&pg);
+    let server = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let len = client.read_u32().await.unwrap() as usize;
+        assert!((8..8192).contains(&len));
+        client.read_exact(&mut vec![0; len - 4]).await.unwrap();
+        client
+            .write_all(&[
+                b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'K', 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 42, b'Z', 0,
+                0, 0, 5, b'I',
+            ])
+            .await
+            .unwrap();
+        let (mut cancel, _) = listener.accept().await.unwrap();
+        assert_eq!(cancel.read_u32().await.unwrap(), 16);
+        assert_eq!(cancel.read_u32().await.unwrap(), 80877102);
+        assert_eq!(cancel.read_u32().await.unwrap(), 7);
+        assert_eq!(cancel.read_u32().await.unwrap(), 42);
+    });
+    let (connection, selected) = open(&spec, NoticeSink::Ignore, None).await.unwrap();
+    assert_eq!(selected.port, standby.port());
+    assert!(cancel(connection.cancel.clone(), connection.tls.clone()).await);
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    connection.close().await;
 }
 
 #[cfg(test)]

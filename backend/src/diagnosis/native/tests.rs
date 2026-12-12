@@ -294,3 +294,86 @@ async fn session_option_failure_is_database_failure_and_never_reachable() {
         matches!(&report.stages[5].result, NativeStageResult::Failed { message, .. } if message == "Configured PostgreSQL session options could not be applied")
     );
 }
+
+/// A synthetic TLS peer advertises both SCRAM mechanisms, then stops at the
+/// first SASL packet. This exercises the binding decision without a database.
+#[tokio::test]
+async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpSocket};
+    use tokio_rustls::TlsAcceptor;
+
+    let unavailable = TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let standby = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let standby_addr = standby.local_addr().unwrap();
+    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cert_path = tls::testdata("db-example.pem");
+    let cert = CertificateDer::from_pem_file(&cert_path).unwrap();
+    let key = PrivateKeyDer::from_pem_file(tls::testdata("client-key.pem")).unwrap();
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = standby.accept().await.unwrap();
+        let mut request = [0; 8];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+        stream.write_all(b"S").await.unwrap();
+        let mut tls = TlsAcceptor::from(Arc::new(server_config))
+            .accept(stream)
+            .await
+            .unwrap();
+        let len = tls.read_u32().await.unwrap() as usize;
+        assert!((8..8192).contains(&len));
+        tls.read_exact(&mut vec![0; len - 4]).await.unwrap();
+        let mechanisms = b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0";
+        tls.write_u8(b'R').await.unwrap();
+        tls.write_u32((8 + mechanisms.len()) as u32).await.unwrap();
+        tls.write_u32(10).await.unwrap();
+        tls.write_all(mechanisms).await.unwrap();
+        tls.flush().await.unwrap();
+        assert_eq!(tls.read_u8().await.unwrap(), b'p');
+        let len = tls.read_u32().await.unwrap() as usize;
+        assert!((8..8192).contains(&len));
+        let mut response = vec![0; len - 4];
+        tls.read_exact(&mut response).await.unwrap();
+        assert!(response.starts_with(b"SCRAM-SHA-256-PLUS\0"));
+    });
+    let mut settings = pg(
+        unavailable.local_addr().unwrap().port(),
+        PgTlsMode::VerifyFull,
+        5000,
+    );
+    let tls = settings.tls_options.as_mut().unwrap();
+    tls.root_cert_path = Some(cert_path.to_string_lossy().into_owned());
+    tls.server_name = Some("db.example".into());
+    let driver = settings.driver_options.as_mut().unwrap();
+    driver.channel_binding = Some("require".into());
+    driver.alternate_hosts = Some(format!("{standby_addr},{}", next.local_addr().unwrap()));
+    let (_cancel, receiver) = watch::channel(false);
+    let report = run(&settings, &DriverJoins::default(), receiver)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        NativeDiagnosisOutcome::Failed {
+            stage: NativeStageKind::Authentication
+        }
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), next.accept())
+            .await
+            .is_err()
+    );
+}

@@ -16,9 +16,8 @@ pub use types::*;
 #[cfg(test)]
 mod tests;
 
-const MAX_ADDRESSES: usize = 32;
 const MAX_DURATION: Duration = Duration::from_secs(10);
-pub const CHANNEL_BINDING_LIMITATION: &str = "This staged probe does not use SCRAM channel binding; a server requiring it can reject this probe even when the regular query driver connects.";
+pub const CHANNEL_BINDING_LIMITATION: &str = "The probe and query sessions use the same SCRAM settings. SQLx metadata operations cannot require channel binding or use alternate hosts.";
 
 struct Probe<'a> {
     deadline: tokio::time::Instant,
@@ -116,6 +115,7 @@ pub(crate) async fn run_routed(
             return Ok(report);
         }
     }
+    connect_spec::validate_connection(pg)?;
     let spec = ResolvedPostgresConnectSpec::from_postgres(pg);
     let duration = spec
         .connect_timeout
@@ -180,84 +180,16 @@ async fn diagnose(
     if pg.environment == Environment::Production && !mode.verifies_chain() {
         report.warn(DiagnosisWarning::ProductionWithoutVerification);
     }
-    let started = Instant::now();
-    let addresses = match probe
-        .wait(tokio::net::lookup_host((spec.host.as_str(), spec.port)))
-        .await
-    {
-        Err(stop) => return stopped(stop, report, DiagnosisStageKind::Dns, started),
-        Ok(Err(_)) => {
-            fail(
-                report,
-                DiagnosisStageKind::Dns,
-                started,
-                FailureKind::DnsUnresolvable,
-                "The host name could not be resolved",
-            );
-            return Ok(());
-        }
-        Ok(Ok(addresses)) => addresses.take(MAX_ADDRESSES + 1).collect::<Vec<_>>(),
+    let mut progress = connect_spec::DialProgress::default();
+    let result = match probe.wait(connect_spec::dial(spec, &mut progress)).await {
+        Ok(result) => result,
+        Err(Stop::Deadline) => Err(io::ErrorKind::TimedOut.into()),
+        Err(Stop::Cancelled) => return Err("Connection diagnosis cancelled".into()),
     };
-    if addresses.is_empty() || addresses.len() > MAX_ADDRESSES {
-        fail(
-            report,
-            DiagnosisStageKind::Dns,
-            started,
-            FailureKind::DnsUnresolvable,
-            if addresses.is_empty() {
-                "The host resolved to no addresses"
-            } else {
-                "The host resolved to more than 32 addresses; diagnosis refused the oversized result"
-            },
-        );
+    let Some((mut stream, selected)) = report_dial(report, overall, progress, result) else {
         return Ok(());
-    }
-    report.pass(
-        DiagnosisStageKind::Dns,
-        started,
-        Some(StageDetail::Dns {
-            addresses: addresses
-                .iter()
-                .map(|address| address.ip().to_string())
-                .collect(),
-        }),
-    );
-    let started = Instant::now();
-    let mut stream = None;
-    let mut last_kind = FailureKind::Other;
-    for address in addresses {
-        match probe.wait(TcpStream::connect(address)).await {
-            Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tcp, started),
-            Ok(Ok(socket)) => {
-                stream = Some(socket);
-                break;
-            }
-            Ok(Err(error)) => {
-                last_kind = match error.kind() {
-                    io::ErrorKind::ConnectionRefused => FailureKind::ConnectionRefused,
-                    io::ErrorKind::TimedOut => FailureKind::TimedOut,
-                    io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-                    | io::ErrorKind::NetworkDown => FailureKind::Unreachable,
-                    _ => FailureKind::Other,
-                }
-            }
-        }
-    }
-    let mut stream = match stream {
-        Some(stream) => stream,
-        None => {
-            fail(
-                report,
-                DiagnosisStageKind::Tcp,
-                started,
-                last_kind,
-                "None of the resolved addresses accepted the connection",
-            );
-            return Ok(());
-        }
     };
-    report.pass(DiagnosisStageKind::Tcp, started, None);
+    let spec = selected.as_ref();
     let tls_started = Instant::now();
     let tls_config = match tls::native::client_config(&spec.tls) {
         Ok(config) => config,
@@ -310,7 +242,7 @@ async fn diagnose(
                 Some(tls_detail(false, None, None, false, mode, verification)),
             );
             auth_started = Instant::now();
-            startup(&config, stream, probe).await
+            startup(&config, stream, NoTls, probe).await
         } else {
             let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
             let connector = match <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
@@ -353,12 +285,13 @@ async fn diagnose(
                 tls_detail(true, None, None, false, mode, verification),
             ));
             auth_started = Instant::now();
-            startup(&config, stream, probe).await
+            let tls = established_tls(&mut config);
+            startup(&config, stream, tls, probe).await
         }
     } else {
         report.skip(DiagnosisStageKind::Tls, SkipReason::TlsDisabled);
         auth_started = Instant::now();
-        startup(&config, stream, probe).await
+        startup(&config, stream, NoTls, probe).await
     };
     let client = match startup {
         Err(stop) => {
@@ -437,20 +370,24 @@ type Started = (tokio_postgres::Client, std::sync::Arc<WireState>);
 
 /// TLS, if any, is already established on `stream`; the startup exchange is
 /// observed so pooling can be classified.
-async fn startup<S>(
+async fn startup<S, T>(
     config: &tokio_postgres::Config,
     stream: S,
+    tls: T,
     probe: &mut Probe<'_>,
 ) -> Result<Result<Started, tokio_postgres::Error>, Stop>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: TlsConnect<Observed<S>> + Send,
+    T::Stream: Send + 'static,
+    T::Future: Send,
 {
     let drivers = probe.drivers;
     let wire = WireState::new();
     probe
         .wait(async move {
             let stream = Observed::socket(stream, wire.clone());
-            let (client, connection) = config.connect_raw(stream, NoTls).await?;
+            let (client, connection) = config.connect_raw(stream, tls).await?;
             drivers.track_task(tokio::spawn(async move {
                 let _ = connection.await;
             }));

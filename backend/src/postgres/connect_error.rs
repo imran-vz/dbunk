@@ -142,6 +142,11 @@ pub(crate) fn classify(view: &ConnectErrorView, client_cert_configured: bool) ->
             },
         };
     }
+    if view.message.contains("server did not use channel binding") {
+        return ConnectFailure::Authentication {
+            message: "The server did not negotiate SCRAM channel binding".into(),
+        };
+    }
     if let Some(rustls_error) = &view.rustls {
         use rustls::CertificateError as CE;
         return ConnectFailure::Tls(match rustls_error {

@@ -176,17 +176,14 @@ pub(crate) fn tokio_ssl_mode(mode: PgTlsMode) -> SslMode {
     }
 }
 
-/// SQLx has no `hostaddr`: it verifies against the socket host. When
-/// `verify-full` must match a different name (SSH tunnel), the pool path
-/// can only verify the chain — it downgrades to `VerifyCa` and the
-/// caller discloses it (see `PoolHostnameVerification`).
-pub(crate) fn sqlx_ssl_mode(mode: PgTlsMode, server_name_differs: bool) -> PgSslMode {
+/// SQLx verifies only the socket hostname. The caller rejects a distinct
+/// name before opening a pooled or Any connection.
+pub(crate) fn sqlx_ssl_mode(mode: PgTlsMode) -> PgSslMode {
     match mode {
         PgTlsMode::Disable => PgSslMode::Disable,
         PgTlsMode::Prefer => PgSslMode::Prefer,
         PgTlsMode::Require => PgSslMode::Require,
         PgTlsMode::VerifyCa => PgSslMode::VerifyCa,
-        PgTlsMode::VerifyFull if server_name_differs => PgSslMode::VerifyCa,
         PgTlsMode::VerifyFull => PgSslMode::VerifyFull,
     }
 }
@@ -502,40 +499,18 @@ pub(crate) fn pool_hostname_verification(
     tls: &ResolvedTls,
     host: &str,
 ) -> PoolHostnameVerification {
-    if !tls.mode.verifies_hostname() {
+    if !tls.mode.verifies_hostname() || tls.server_name_differs_from(host) {
         PoolHostnameVerification::NotApplicable
-    } else if tls.server_name_differs_from(host) {
-        PoolHostnameVerification::CaOnly
     } else {
         PoolHostnameVerification::Full
     }
 }
 
-/// SQLx has no `hostaddr`, so a tunneled `verify-full` can only verify the
-/// CA chain on the SQLx paths (ADR-0006 §5). Each renderer that downgrades
-/// discloses it here, with the same wording.
-pub(crate) fn log_sqlx_verify_full_downgrade(
-    tls: &ResolvedTls,
-    host: &str,
-    connection_id: &str,
-    path: &str,
-) {
-    if tls.mode == PgTlsMode::VerifyFull && tls.server_name_differs_from(host) {
-        log::warn!(
-            "connection {connection_id}: verify-full over a tunnel verifies the CA chain only on the {path} (SQLx has no hostaddr); query sessions verify the host name"
-        );
-    }
-}
-
 pub(crate) fn apply_to_pg_options(
     tls: &ResolvedTls,
-    host: &str,
-    connection_id: &str,
     mut options: PgConnectOptions,
 ) -> PgConnectOptions {
-    let differs = tls.server_name_differs_from(host);
-    log_sqlx_verify_full_downgrade(tls, host, connection_id, "metadata pool");
-    options = options.ssl_mode(sqlx_ssl_mode(tls.mode, differs));
+    options = options.ssl_mode(sqlx_ssl_mode(tls.mode));
     if let Some(path) = &tls.root_cert_path {
         options = options.ssl_root_cert(path);
     }
@@ -555,12 +530,8 @@ pub(crate) fn apply_to_pg_options(
 /// `sslmode=…` plus the certificate parameters SQLx's URL parser accepts.
 /// Percent-encoding is the caller's helper so this module stays free of
 /// the dispatch layer.
-pub(crate) fn dsn_query(tls: &ResolvedTls, host: &str, encode: impl Fn(&str) -> String) -> String {
-    let mode = match tls.mode {
-        PgTlsMode::VerifyFull if tls.server_name_differs_from(host) => PgTlsMode::VerifyCa,
-        mode => mode,
-    };
-    let mut query = format!("sslmode={}", mode.as_str());
+pub(crate) fn dsn_query(tls: &ResolvedTls, _host: &str, encode: impl Fn(&str) -> String) -> String {
+    let mut query = format!("sslmode={}", tls.mode.as_str());
     for (key, path) in [
         ("sslrootcert", &tls.root_cert_path),
         ("sslcert", &tls.client_cert_path),
@@ -844,23 +815,23 @@ mod tests {
             SslMode::Require
         ));
         assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::Disable, false),
+            sqlx_ssl_mode(PgTlsMode::Disable),
             PgSslMode::Disable
         ));
         assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::Prefer, true),
+            sqlx_ssl_mode(PgTlsMode::Prefer),
             PgSslMode::Prefer
         ));
         assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::Require, true),
+            sqlx_ssl_mode(PgTlsMode::Require),
             PgSslMode::Require
         ));
         assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::VerifyCa, true),
+            sqlx_ssl_mode(PgTlsMode::VerifyCa),
             PgSslMode::VerifyCa
         ));
         assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::VerifyFull, false),
+            sqlx_ssl_mode(PgTlsMode::VerifyFull),
             PgSslMode::VerifyFull
         ));
         assert_eq!(PgTlsMode::VerifyCa.as_str(), "verify-ca");
@@ -868,24 +839,22 @@ mod tests {
     }
 
     #[test]
-    fn sqlx_downgrades_verify_full_only_when_the_server_name_differs() {
-        assert!(matches!(
-            sqlx_ssl_mode(PgTlsMode::VerifyFull, true),
-            PgSslMode::VerifyCa
-        ));
-        let full = ResolvedTls::with_mode("db.internal", PgTlsMode::VerifyFull);
+    fn sqlx_refuses_a_distinct_name_instead_of_weakening_verify_full() {
+        let mut connection = pg(
+            true,
+            Some(PgTlsOptions {
+                mode: PgTlsMode::VerifyFull,
+                server_name: Some("db.internal".into()),
+                ..Default::default()
+            }),
+        );
+        connection.host = "127.0.0.1".into();
+        assert!(crate::postgres::connect_spec::validate_sqlx(&connection).is_err());
+        connection.host = "db.internal".into();
+        assert!(crate::postgres::connect_spec::validate_sqlx(&connection).is_ok());
         assert_eq!(
-            pool_hostname_verification(&full, "db.internal"),
+            pool_hostname_verification(&ResolvedTls::from_postgres(&connection), "db.internal"),
             PoolHostnameVerification::Full
-        );
-        assert_eq!(
-            pool_hostname_verification(&full, "127.0.0.1"),
-            PoolHostnameVerification::CaOnly
-        );
-        let ca = ResolvedTls::with_mode("db.internal", PgTlsMode::VerifyCa);
-        assert_eq!(
-            pool_hostname_verification(&ca, "127.0.0.1"),
-            PoolHostnameVerification::NotApplicable
         );
     }
 
@@ -903,14 +872,10 @@ mod tests {
     }
 
     #[test]
-    fn dsn_downgrades_tunneled_verify_full_like_pg_options() {
+    fn dsn_preserves_verify_full() {
         let tls = ResolvedTls::with_mode("db.internal", PgTlsMode::VerifyFull);
         assert_eq!(
             dsn_query(&tls, "127.0.0.1", |s| s.to_string()),
-            "sslmode=verify-ca"
-        );
-        assert_eq!(
-            dsn_query(&tls, "db.internal", |s| s.to_string()),
             "sslmode=verify-full"
         );
     }

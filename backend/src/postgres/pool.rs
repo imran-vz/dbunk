@@ -30,9 +30,8 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 ///
 /// Two knobs the dedicated driver honours are *not* applied here because
 /// SQLx 0.8 has no setter for them: TCP keepalive (`keepalive_seconds`)
-/// and a TLS server name distinct from the socket host (so `verify-full`
-/// over an SSH tunnel verifies the chain only on this path — disclosed
-/// by the diagnosis).
+/// and a distinct TLS name. Unsupported identity settings are refused
+/// before consulting the pool cache.
 fn build_connect_options(spec: &ResolvedPostgresConnectSpec) -> PgConnectOptions {
     let mut options = PgConnectOptions::new_without_pgpass()
         .host(&spec.host)
@@ -45,7 +44,7 @@ fn build_connect_options(spec: &ResolvedPostgresConnectSpec) -> PgConnectOptions
     if let Some(name) = &spec.driver_options.application_name {
         options = options.application_name(name);
     }
-    options = super::tls::apply_to_pg_options(&spec.tls, &spec.host, &spec.connection_id, options);
+    options = super::tls::apply_to_pg_options(&spec.tls, options);
     options
 }
 
@@ -59,6 +58,7 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
         );
     };
 
+    super::connect_spec::validate_sqlx(pg)?;
     let id = pg.id.clone();
 
     // Fast path: pool already exists. Connection saves run through the socket

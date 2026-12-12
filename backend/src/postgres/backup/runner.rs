@@ -471,9 +471,22 @@ fn connection_command(
     binary: &Path,
 ) -> Result<(Command, tls::LibpqTlsMaterial), PgToolJobError> {
     let mut command = std::process::Command::new(binary);
-    let resolved = tls::ResolvedTls::from_postgres(connection);
+    crate::postgres::connect_spec::validate_connection(connection)
+        .map_err(|_| PgToolJobError::invalid("driver", "Invalid PostgreSQL connection policy"))?;
+    let driver = connection.driver_options.as_ref();
+    if driver.is_some_and(|options| options.alternate_hosts.is_some()) {
+        return Err(PgToolJobError::invalid(
+            "host",
+            "Select one host for PostgreSQL backup or restore",
+        ));
+    }
+    let resolved =
+        crate::postgres::connect_spec::ResolvedPostgresConnectSpec::from_postgres(connection).tls;
     let material = tls::apply_to_command(&resolved, &connection.host, &mut command)
         .map_err(|_| PgToolJobError::invalid("tls", "Unable to prepare TLS material"))?;
+    if let Some(binding) = driver.and_then(|options| options.channel_binding.as_deref()) {
+        command.env("PGCHANNELBINDING", binding);
+    }
     command
         .arg("--port")
         .arg(connection.effective_port().to_string())

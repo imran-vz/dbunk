@@ -114,27 +114,26 @@ fn only_exact_sslmode_applies_and_ignored_keys_are_ordered_and_unique() {
             assert!(exported.uri.ends_with(&format!("?sslmode={name}")));
         }
     }
-    let parsed = parse_postgres_uri("postgres://u@h/db?sslmode=allow&sslrootcert=/private/ca&sslcert=cert&sslkey=key&connect_timeout=5&sslrootcert=again&password=not-applied&search+path=secret").unwrap();
+    let parsed = parse_postgres_uri("postgres://u@h/db?sslrootcert=/private/ca&sslcert=cert&sslkey=key&connect_timeout=5&sslrootcert=again&password=not-applied&search+path=secret").unwrap();
     assert_eq!(parsed.tls_mode, None);
     assert!(parsed.password.is_none());
     assert_eq!(
         parsed.ignored_params,
         [
-            "sslmode",
             "sslrootcert",
             "sslcert",
             "sslkey",
-            "connect_timeout",
             "password",
             "search path"
         ]
     );
-    assert_eq!(
-        parse_postgres_uri("postgres://u@h/db?sslmode=REQUIRE")
-            .unwrap()
-            .ignored_params,
-        ["sslmode"]
-    );
+    assert_eq!(parsed.connect_timeout_ms, Some(5000));
+    for mode in ["allow", "REQUIRE", "other", ""] {
+        assert_eq!(
+            parse_postgres_uri(&format!("postgres://u@h/db?sslmode={mode}")).unwrap_err(),
+            UriError::UnsupportedTlsMode
+        );
+    }
     for modes in [
         "require&sslmode=disable",
         "require&sslmode=unknown",
@@ -145,12 +144,39 @@ fn only_exact_sslmode_applies_and_ignored_keys_are_ordered_and_unique() {
             UriError::ConflictingTlsModes
         );
     }
+}
+
+#[test]
+fn multi_host_and_binding_round_trip_without_credentials() {
+    let mut saved = input();
+    saved.driver_options.alternate_hosts = Some("backup, [2001:db8::5]:6543".into());
+    saved.driver_options.channel_binding = Some("require".into());
+    saved.driver_options.application_name = Some("Orders + Sales".into());
+    saved.driver_options.connect_timeout_ms = Some(5_000);
+    let exported = build_postgres_uri(&saved).unwrap();
+    assert_eq!(exported.omissions, UriOmissions::default());
+    let parsed = parse_postgres_uri(&exported.uri).unwrap();
+    assert_eq!(parsed.host, "db.internal");
+    assert_eq!(parsed.port, 5433);
     assert_eq!(
-        parse_postgres_uri("postgres://h/db?sslmode=unknown&sslmode=unknown")
-            .unwrap()
-            .ignored_params,
-        ["sslmode"]
+        parsed.alternate_hosts.as_deref(),
+        Some("backup:5433,[2001:db8::5]:6543")
     );
+    assert_eq!(parsed.channel_binding.as_deref(), Some("require"));
+    assert_eq!(parsed.application_name.as_deref(), Some("Orders + Sales"));
+    assert_eq!(parsed.connect_timeout_ms, Some(5000));
+    assert!(parsed.password.is_none());
+    assert!(parsed.ignored_params.is_empty());
+
+    let uri =
+        parse_postgres_uri("postgres://user:p%2Cass@first:5444,secondary,third:5544/db").unwrap();
+    assert_eq!(
+        uri.alternate_hosts.as_deref(),
+        Some("secondary:5432,third:5544")
+    );
+    assert_eq!(uri.password.as_deref(), Some("p,ass"));
+    saved.driver_options.connect_timeout_ms = Some(5100);
+    assert!(build_postgres_uri(&saved).unwrap().omissions.driver_options);
 }
 
 #[test]
@@ -159,8 +185,15 @@ fn ambiguous_or_unsupported_uri_shapes_refuse_without_endpoint_normalization() {
         assert_eq!(parse_postgres_uri(uri).unwrap_err(), UriError::MissingHost);
     }
     for uri in [
-        "postgres://a,b/db",
-        "postgres://h:5432,h2:5433/db",
+        "postgres://a,,b/db",
+        "postgres://h:5432,h2:0/db",
+        "postgres://h:5432,%2Ftmp/db",
+        "postgres://h,a,b,c,d,e,f,g,h,i/db",
+        "postgres://h/db?sslmode=disable&channel_binding=require",
+        "postgres://h/db?channel_binding=invalid",
+        "postgres://h/db?channel_binding=disable&channel_binding=require",
+        "postgres://h/db?connect_timeout=-1",
+        "postgres://h/db?connect_timeout=4294968",
         "postgres://%2Ftmp/db",
         "postgres://[::1%25eth0]/db",
         "postgres://h:0/db",

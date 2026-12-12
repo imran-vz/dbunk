@@ -15,7 +15,6 @@ pub(crate) mod native;
 
 use std::borrow::Cow;
 use std::io;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -26,14 +25,12 @@ use tokio_postgres::NoTls;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::postgres::connect_error::{self, ConnectFailure};
-use crate::postgres::connect_spec::ResolvedPostgresConnectSpec;
+use crate::postgres::connect_spec::{self, ResolvedPostgresConnectSpec};
 use crate::postgres::tls::{self, PoolHostnameVerification};
 use crate::{
     dispatch, postgres::connect_spec::DEFAULT_CONNECT_TIMEOUT, tunnel, CredentialStorageMode,
     DatabaseEngine, Environment, PgTlsMode, StoredConnection, TlsFailureKind,
 };
-
-const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -388,105 +385,52 @@ async fn diagnose_generic(connection: &StoredConnection, report: &mut Report) {
     }
 }
 
-async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) {
-    let spec = ResolvedPostgresConnectSpec::from_postgres(pg);
-    let connect_timeout = spec.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-    let mode = spec.tls.mode;
-    let pool_hostname_verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
-    record_known_transport_warnings(report, mode, pool_hostname_verification);
-    if pg.environment == Environment::Production && !mode.verifies_chain() {
-        report.warn(DiagnosisWarning::ProductionWithoutVerification);
-    }
-
-    // dns ------------------------------------------------------------------
-    let started = Instant::now();
-    let addresses: Vec<SocketAddr> = match tokio::time::timeout(
-        DNS_TIMEOUT,
-        tokio::net::lookup_host((spec.host.as_str(), spec.port)),
-    )
-    .await
-    {
-        Ok(Ok(addresses)) => addresses.collect(),
-        Ok(Err(error)) => {
-            report.fail(
-                DiagnosisStageKind::Dns,
-                started,
-                FailureKind::DnsUnresolvable,
-                format!("Could not resolve \"{}\": {error}", spec.host),
-            );
-            return;
-        }
-        Err(_) => {
-            report.fail(
-                DiagnosisStageKind::Dns,
-                started,
-                FailureKind::TimedOut,
-                format!(
-                    "Resolving \"{}\" timed out after {} s",
-                    spec.host,
-                    DNS_TIMEOUT.as_secs()
-                ),
-            );
-            return;
-        }
-    };
-    if addresses.is_empty() {
+/// Keep stage attribution for all endpoints while using exactly the same
+/// DNS/TCP selection and time budget as the query session.
+fn report_dial<T>(
+    report: &mut Report,
+    started: Instant,
+    progress: connect_spec::DialProgress,
+    result: io::Result<T>,
+) -> Option<T> {
+    let Some(tcp_started) = progress.tcp_started else {
+        let timeout = result.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut);
         report.fail(
             DiagnosisStageKind::Dns,
             started,
-            FailureKind::DnsUnresolvable,
-            format!("\"{}\" resolved to no addresses", spec.host),
-        );
-        return;
-    }
-    report.pass(
-        DiagnosisStageKind::Dns,
-        started,
-        Some(StageDetail::Dns {
-            addresses: addresses.iter().map(|a| a.ip().to_string()).collect(),
-        }),
-    );
-
-    // tcp ------------------------------------------------------------------
-    let overall = Instant::now();
-    let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + connect_timeout;
-    let mut connected = None;
-    let mut last_error = None;
-    for address in &addresses {
-        match tokio::time::timeout_at(deadline, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => {
-                connected = Some(stream);
-                break;
+            if timeout {
+                FailureKind::TimedOut
+            } else {
+                FailureKind::DnsUnresolvable
+            },
+            if timeout {
+                "PostgreSQL host lookup timed out"
+            } else {
+                "No PostgreSQL endpoint resolved to 1–32 addresses"
             }
-            Ok(Err(error)) => last_error = Some((*address, error)),
-            Err(_) => break,
+            .into(),
+        );
+        return None;
+    };
+    report.record(
+        DiagnosisStageKind::Dns,
+        StageResult::Passed {
+            elapsed_ms: tcp_started.saturating_duration_since(started).as_millis() as u64,
+            detail: Some(StageDetail::Dns {
+                addresses: progress
+                    .addresses
+                    .iter()
+                    .map(|address| address.ip().to_string())
+                    .collect(),
+            }),
+        },
+    );
+    match result {
+        Ok(socket) => {
+            report.pass(DiagnosisStageKind::Tcp, tcp_started, None);
+            Some(socket)
         }
-    }
-    let stream = match connected {
-        Some(stream) => stream,
-        None if tokio::time::Instant::now() >= deadline => {
-            report.fail(
-                DiagnosisStageKind::Tcp,
-                started,
-                FailureKind::TimedOut,
-                format!(
-                    "Connecting to the resolved addresses timed out after {} ms",
-                    connect_timeout.as_millis()
-                ),
-            );
-            return;
-        }
-        None => {
-            let Some((address, error)) = last_error else {
-                report.fail(
-                    DiagnosisStageKind::Tcp,
-                    started,
-                    FailureKind::Other,
-                    "Could not connect to any resolved address".into(),
-                );
-                return;
-            };
+        Err(error) => {
             let kind = match error.kind() {
                 io::ErrorKind::ConnectionRefused => FailureKind::ConnectionRefused,
                 io::ErrorKind::TimedOut => FailureKind::TimedOut,
@@ -497,16 +441,62 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
             };
             report.fail(
                 DiagnosisStageKind::Tcp,
-                started,
+                tcp_started,
                 kind,
-                format!(
-                    "Could not connect to any resolved address; last attempt {address}: {error}"
-                ),
+                "No PostgreSQL endpoint accepted the connection".into(),
             );
-            return;
+            None
         }
+    }
+}
+
+/// Hand off a stream already negotiated by the TLS stage. Direct mode tells
+/// tokio-postgres to skip SSLRequest, but still use the real TLS channel
+/// binding data for SCRAM-SHA-256-PLUS.
+struct EstablishedTls;
+impl<S: tokio_postgres::tls::TlsStream + Unpin> TlsConnect<S> for EstablishedTls {
+    type Stream = S;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<S, Self::Error>>;
+    fn connect(self, stream: S) -> Self::Future {
+        std::future::ready(Ok(stream))
+    }
+}
+
+fn established_tls(config: &mut tokio_postgres::Config) -> EstablishedTls {
+    use tokio_postgres::config::{SslMode, SslNegotiation};
+    config
+        .ssl_mode(SslMode::Require)
+        .ssl_negotiation(SslNegotiation::Direct);
+    EstablishedTls
+}
+
+async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) {
+    if let Err(message) = connect_spec::validate_connection(pg) {
+        report.fail(
+            DiagnosisStageKind::Dns,
+            Instant::now(),
+            FailureKind::Other,
+            message,
+        );
+        return;
+    }
+    let spec = ResolvedPostgresConnectSpec::from_postgres(pg);
+    let connect_timeout = spec.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+    let mode = spec.tls.mode;
+    let pool_hostname_verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
+    record_known_transport_warnings(report, mode, pool_hostname_verification);
+    if pg.environment == Environment::Production && !mode.verifies_chain() {
+        report.warn(DiagnosisWarning::ProductionWithoutVerification);
+    }
+    let overall = Instant::now();
+    let mut progress = connect_spec::DialProgress::default();
+    let result = tokio::time::timeout(connect_timeout, connect_spec::dial(&spec, &mut progress))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+    let Some((stream, spec)) = report_dial(report, overall, progress, result) else {
+        return;
     };
-    report.pass(DiagnosisStageKind::Tcp, started, None);
 
     // tls ------------------------------------------------------------------
     let tls_started = Instant::now();
@@ -537,7 +527,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
     let startup = match tls_config {
         None => {
             report.skip(DiagnosisStageKind::Tls, SkipReason::TlsDisabled);
-            connect_startup(&config, stream, connect_timeout).await
+            connect_startup(&config, stream, NoTls, connect_timeout).await
         }
         Some(tls_config) => {
             let mut stream = stream;
@@ -579,7 +569,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             pool_hostname_verification,
                         )),
                     );
-                    connect_startup(&config, stream, connect_timeout).await
+                    connect_startup(&config, stream, NoTls, connect_timeout).await
                 } else {
                     report.fail(
                         DiagnosisStageKind::Tls,
@@ -616,7 +606,8 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             elapsed_ms(tls_started),
                             tls_detail(true, None, None, false, mode, pool_hostname_verification),
                         ));
-                        connect_startup(&config, tls_stream, connect_timeout).await
+                        let tls = established_tls(&mut config);
+                        connect_startup(&config, tls_stream, tls, connect_timeout).await
                     }
                     Ok(Err(error)) => {
                         let view = connect_error::view_of_io(&error);
@@ -856,15 +847,19 @@ enum StartupError {
     Postgres(tokio_postgres::Error),
 }
 
-async fn connect_startup<S>(
+async fn connect_startup<S, T>(
     config: &tokio_postgres::Config,
     stream: S,
+    tls: T,
     timeout: Duration,
 ) -> Result<tokio_postgres::Client, StartupError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: TlsConnect<S> + Send,
+    T::Stream: Send + 'static,
+    T::Future: Send,
 {
-    match tokio::time::timeout(timeout, config.connect_raw(stream, NoTls)).await {
+    match tokio::time::timeout(timeout, config.connect_raw(stream, tls)).await {
         Ok(Ok((client, connection))) => {
             tokio::spawn(async move {
                 let _ = connection.await;

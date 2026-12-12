@@ -7,6 +7,158 @@ use std::time::Duration;
 /// unreachable host cannot hold the caller until the OS TCP timeout.
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Parse the saved comma-separated fallback list. A missing port inherits
+/// the primary endpoint's port. Brackets disambiguate IPv6 with a port.
+pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u16)>, String> {
+    let mut hosts = Vec::new();
+    if value.len() > 4096 || value.split(',').count() > 8 {
+        return Err("Use up to eight PostgreSQL alternate hosts".into());
+    }
+    for entry in value.split(',').map(str::trim) {
+        let (host, port) = if entry.parse::<std::net::Ipv6Addr>().is_ok() || entry.ends_with(']') {
+            (entry, default_port)
+        } else if let Some((host, port)) = entry.rsplit_once(':') {
+            let port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or("PostgreSQL alternate port must be between 1 and 65535")?;
+            (host, port)
+        } else {
+            (entry, default_port)
+        };
+        let name = host
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(host);
+        if name.is_empty()
+            || name.len() > 253
+            || rustls_pki_types::ServerName::try_from(name).is_err()
+        {
+            return Err("Enter a valid PostgreSQL alternate hostname or IP address".into());
+        }
+        if !hosts.contains(&(name, port)) {
+            hosts.push((name, port));
+        }
+    }
+    Ok(hosts)
+}
+
+pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
+    if let Some(hosts) = &options.alternate_hosts {
+        alternates(hosts, 5432)?;
+    }
+    if !matches!(
+        options.channel_binding.as_deref(),
+        None | Some("disable" | "prefer" | "require")
+    ) {
+        return Err("PostgreSQL channel binding must be disable, prefer or require".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String> {
+    if let Some(options) = &pg.driver_options {
+        validate_driver_options(options)?;
+        if pg.ssh_tunnel.enabled && options.alternate_hosts.is_some() {
+            return Err("PostgreSQL alternate hosts require a direct connection".into());
+        }
+        if options.channel_binding.as_deref() == Some("require")
+            && pg.resolved_tls_mode() == crate::PgTlsMode::Disable
+        {
+            return Err("Required PostgreSQL channel binding needs TLS".into());
+        }
+    }
+    Ok(())
+}
+
+/// SQLx 0.8 has no hostaddr, host selection or required channel binding.
+/// Do not open a weaker or different connection for legacy pool operations.
+pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
+    validate_connection(pg)?;
+    let tls = ResolvedTls::from_postgres(pg);
+    if tls.mode.verifies_hostname() && tls.server_name_differs_from(&pg.host) {
+        return Err("The SQLx metadata driver cannot verify a separate PostgreSQL TLS name".into());
+    }
+    if let Some(options) = &pg.driver_options {
+        if options.alternate_hosts.is_some()
+            || options.channel_binding.as_deref() == Some("require")
+        {
+            return Err("PostgreSQL alternate hosts and required channel binding need the dedicated query driver".into());
+        }
+    }
+    Ok(())
+}
+
+/// The staged diagnosis and actual driver share the same DNS/TCP selection.
+/// Keep the last resolved host's addresses so a refused socket is reported
+/// separately from an unresolvable host, even on a cancelled probe.
+#[derive(Default)]
+pub(crate) struct DialProgress {
+    pub addresses: Vec<std::net::SocketAddr>,
+    pub tcp_started: Option<std::time::Instant>,
+}
+
+pub(crate) async fn dial<'a>(
+    spec: &'a ResolvedPostgresConnectSpec,
+    progress: &mut DialProgress,
+) -> std::io::Result<(
+    tokio::net::TcpStream,
+    std::borrow::Cow<'a, ResolvedPostgresConnectSpec>,
+)> {
+    use std::borrow::Cow;
+    use std::io::{Error, ErrorKind};
+    let mut hosts = vec![(spec.host.as_str(), spec.port)];
+    if let Some(value) = &spec.driver_options.alternate_hosts {
+        hosts.extend(
+            alternates(value, spec.port)
+                .map_err(|message| Error::new(ErrorKind::InvalidInput, message))?,
+        );
+    }
+    let budget = spec.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT) / hosts.len() as u32;
+    let multiple = hosts.len() > 1;
+    let mut last = ErrorKind::NotFound;
+    for (host, port) in hosts {
+        let attempt = async {
+            let addresses = tokio::net::lookup_host((host, port))
+                .await?
+                .take(33)
+                .collect::<Vec<_>>();
+            if addresses.is_empty() || addresses.len() > 32 {
+                return Err(Error::from(ErrorKind::InvalidData));
+            }
+            progress.addresses = addresses;
+            progress.tcp_started = Some(std::time::Instant::now());
+            tokio::net::TcpStream::connect(progress.addresses.as_slice()).await
+        };
+        let result = if multiple {
+            tokio::time::timeout(budget, attempt)
+                .await
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        } else {
+            attempt.await
+        };
+        match result {
+            Ok(stream) => {
+                let selected = if host == spec.host && port == spec.port {
+                    Cow::Borrowed(spec)
+                } else {
+                    let mut selected = spec.clone();
+                    selected.host = host.to_owned();
+                    selected.port = port;
+                    if !spec.driver_options.tls_name_override {
+                        selected.tls.server_name = host.to_owned();
+                    }
+                    Cow::Owned(selected)
+                };
+                return Ok((stream, selected));
+            }
+            Err(error) => last = error.kind(),
+        }
+    }
+    Err(last.into())
+}
+
 #[derive(Clone)]
 pub(crate) struct ResolvedPostgresConnectSpec {
     pub connection_id: String,
@@ -30,10 +182,22 @@ impl ResolvedPostgresConnectSpec {
         let StoredConnection::PostgreSQL(pg) = connection else {
             return Err(());
         };
+        validate_connection(pg).map_err(|_| ())?;
         Ok(Self::from_postgres(pg))
     }
     pub(crate) fn from_postgres(pg: &PgStoredConnection) -> Self {
-        let driver_options = pg.driver_options.clone().unwrap_or_default();
+        let mut driver_options = pg.driver_options.clone().unwrap_or_default();
+        driver_options.tls_name_override = pg
+            .tls_options
+            .as_ref()
+            .and_then(|tls| tls.server_name.as_deref())
+            .is_some_and(|name| !name.trim().is_empty());
+        let mut tls = ResolvedTls::from_postgres(pg);
+        if driver_options.channel_binding.as_deref() == Some("require")
+            && tls.mode == crate::PgTlsMode::Prefer
+        {
+            tls.mode = crate::PgTlsMode::Require;
+        }
         Self {
             connection_id: pg.id.clone(),
             host: pg.host.clone(),
@@ -41,7 +205,7 @@ impl ResolvedPostgresConnectSpec {
             database: pg.database.clone(),
             user: pg.user.clone(),
             password: pg.password.clone(),
-            tls: ResolvedTls::from_postgres(pg),
+            tls,
             connect_timeout: driver_options
                 .connect_timeout_ms
                 .map(|ms| Duration::from_millis(ms.into())),
@@ -57,17 +221,21 @@ impl ResolvedPostgresConnectSpec {
             }),
         }
     }
-    /// tokio-postgres config. `host` is the TLS server name; when it
-    /// differs from the socket host (SSH tunnel, IP literal override)
-    /// `dedicated::connect` adds a `hostaddr` so the socket goes to the
-    /// real endpoint while the certificate is matched against the name.
+    /// The caller dials TCP first. The selected endpoint's logical name
+    /// remains available to TLS for SNI and certificate verification.
     pub(crate) fn tokio_config(&self) -> tokio_postgres::Config {
+        use tokio_postgres::config::ChannelBinding;
         let mut config = tokio_postgres::Config::new();
         config
             .host(&self.tls.server_name)
             .port(self.port)
             .dbname(&self.database)
             .user(&self.user);
+        config.channel_binding(match self.driver_options.channel_binding.as_deref() {
+            Some("disable") => ChannelBinding::Disable,
+            None | Some("prefer") => ChannelBinding::Prefer,
+            _ => ChannelBinding::Require,
+        });
         if let Some(name) = &self.driver_options.application_name {
             config.application_name(name);
         }
@@ -165,6 +333,57 @@ mod tests {
         assert!(spec.tls.server_name_differs_from(&spec.host));
         let hosts = spec.tokio_config().get_hosts().to_vec();
         assert!(matches!(&hosts[..], [tokio_postgres::config::Host::Tcp(h)] if h == "db.example"));
+    }
+
+    #[test]
+    fn channel_binding_never_falls_back_to_unencrypted_startup() {
+        use tokio_postgres::config::ChannelBinding;
+        let mut pg = connection(Some(PgDriverOptions {
+            channel_binding: Some("require".into()),
+            ..Default::default()
+        }));
+        assert!(validate_connection(&pg).is_err());
+        pg.ssl = true;
+        assert!(validate_connection(&pg).is_ok());
+        let spec = ResolvedPostgresConnectSpec::from_postgres(&pg);
+        assert_eq!(spec.tls.mode, PgTlsMode::Require);
+        assert_eq!(
+            spec.tokio_config().get_channel_binding(),
+            ChannelBinding::Require
+        );
+        assert!(validate_sqlx(&pg).is_err());
+        pg.driver_options.as_mut().unwrap().channel_binding = Some("disable".into());
+        let spec = ResolvedPostgresConnectSpec::from_postgres(&pg);
+        assert_eq!(
+            spec.tokio_config().get_channel_binding(),
+            ChannelBinding::Disable
+        );
+        assert!(validate_sqlx(&pg).is_ok());
+    }
+
+    #[test]
+    fn alternate_hosts_are_bounded_and_never_bypass_an_ssh_route() {
+        assert_eq!(
+            alternates("second, third:5433, [::1]:5544", 6000).unwrap(),
+            [("second", 6000), ("third", 5433), ("::1", 5544)]
+        );
+        for bad in [
+            "db,,db",
+            "host:0",
+            "a,b,c,d,e,f,g,h,i",
+            "u:p@host",
+            "host/path",
+        ] {
+            assert!(alternates(bad, 5432).is_err());
+        }
+        let mut pg = connection(Some(PgDriverOptions {
+            alternate_hosts: Some("standby:5432".into()),
+            ..Default::default()
+        }));
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        pg.ssh_tunnel.enabled = true;
+        assert!(validate_connection(&pg).is_err());
     }
 
     #[test]
