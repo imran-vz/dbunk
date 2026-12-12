@@ -47,7 +47,7 @@ impl Client {
                 .filter(|name| !name.is_empty())
                 .ok_or("Choose the trusted Always Encrypted key alias")?
         };
-        let mut command = process::launcher(endpoint.sql_kerberos).await?;
+        let mut command = process::launcher(endpoint).await?;
         let workspace = process::Workspace::prepare(endpoint).await?;
         // Resolve the grant only after validating the destination and
         // snapshotting the pinned key. Never add credentials to a launch argument.

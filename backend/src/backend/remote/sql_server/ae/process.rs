@@ -182,26 +182,41 @@ async fn java_home() -> Result<std::path::PathBuf, String> {
         .map_err(str::to_owned)
 }
 
-pub(super) async fn launcher(kerberos: bool) -> Result<Command, String> {
+pub(super) async fn launcher(endpoint: &Endpoint) -> Result<Command, String> {
     #[cfg(target_os = "macos")]
     {
-        let mut command = runtime(kerberos);
+        let mut command = runtime(endpoint);
         command.env("JAVA_HOME", java_home().await?);
         Ok(command)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if kerberos {
+        if endpoint.sql_kerberos {
             return Err("SQL Server Kerberos requires macOS".into());
         }
-        Ok(runtime(false))
+        Ok(runtime(endpoint))
     }
 }
 
-pub(super) fn runtime(kerberos: bool) -> Command {
+pub(super) fn runtime(endpoint: &Endpoint) -> Command {
+    use crate::TlsVersion::{V12, V13};
     let mut command = Command::new("/usr/bin/java");
     command.env_clear();
-    if kerberos {
+    // Each connection has a separate JVM. Set the exact JSSE offer before
+    // class loading, since a version-specific SSLContext can allow older TLS.
+    match (endpoint.tls_min_version, endpoint.tls_max_version) {
+        (None, None) => {}
+        (Some(V13), _) => {
+            command.arg("-Djdk.tls.client.protocols=TLSv1.3");
+        }
+        (_, Some(V12)) => {
+            command.arg("-Djdk.tls.client.protocols=TLSv1.2");
+        }
+        _ => {
+            command.arg("-Djdk.tls.client.protocols=TLSv1.3,TLSv1.2");
+        }
+    }
+    if endpoint.sql_kerberos {
         // OpenJDK consults the system GSS provider, never a profile-provided
         // library or ticket cache. Keep the JVM's interactive login disabled.
         command.args([
@@ -212,7 +227,7 @@ pub(super) fn runtime(kerberos: bool) -> Command {
         ]);
     }
     // Restrict class loading and prevent diagnostic files containing query
-    // or key material. No shell, profile-derived arguments or inherited JVM options.
+    // or key material. No shell, user-supplied strings or inherited JVM options.
     command
         .args([
             "-Xmx256m",

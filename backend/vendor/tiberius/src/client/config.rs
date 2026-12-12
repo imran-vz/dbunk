@@ -32,6 +32,8 @@ pub struct Config {
     pub(crate) packet_size: Option<u32>,
     pub(crate) encryption: EncryptionLevel,
     pub(crate) strict: bool,
+    #[cfg(feature = "rustls")]
+    pub(crate) tls_versions: &'static [&'static tokio_rustls::rustls::SupportedProtocolVersion],
     pub(crate) trust: TrustConfig,
     pub(crate) auth: AuthMethod,
     pub(crate) readonly: bool,
@@ -58,6 +60,8 @@ impl Default for Config {
             workstation_id: None,
             packet_size: None,
             strict: false,
+            #[cfg(feature = "rustls")]
+            tls_versions: tokio_rustls::rustls::DEFAULT_VERSIONS,
             #[cfg(any(
                 feature = "rustls",
                 feature = "native-tls",
@@ -148,6 +152,16 @@ impl Config {
     pub fn strict_encryption(&mut self) {
         self.strict = true;
         self.encryption = EncryptionLevel::Required;
+    }
+
+    /// Set the rustls protocols offered on every encrypted connection,
+    /// including TLS-first TDS 8.0 and TLS encapsulated in TDS 7.x.
+    #[cfg(feature = "rustls")]
+    pub fn tls_protocol_versions(
+        &mut self,
+        versions: &'static [&'static tokio_rustls::rustls::SupportedProtocolVersion],
+    ) {
+        self.tls_versions = versions;
     }
 
     /// Use a caller-validated snapshot of the trusted server certificates

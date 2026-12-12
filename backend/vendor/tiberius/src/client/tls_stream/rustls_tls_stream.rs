@@ -140,7 +140,7 @@ fn roots(trust: &TrustConfig) -> crate::Result<Arc<RootCertStore>> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
     pub(super) async fn new(config: &Config, stream: S) -> crate::Result<Self> {
         let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()?;
+            .with_protocol_versions(config.tls_versions)?;
         let mut client_config = match &config.trust {
             TrustConfig::TrustAll if !config.strict => builder
                 .dangerous()

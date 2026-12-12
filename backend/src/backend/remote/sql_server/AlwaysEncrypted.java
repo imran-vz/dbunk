@@ -16,6 +16,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.LogManager;
 import javax.net.SocketFactory;
+import javax.net.ssl.SSLContext;
 import org.ietf.jgss.GSSCredential;
 import org.ietf.jgss.GSSManager;
 import org.ietf.jgss.Oid;
@@ -130,6 +131,7 @@ public final class AlwaysEncrypted {
         p.setProperty("applicationName", app.isEmpty() ? "dbunk" : app);
         p.setProperty("applicationIntent", intent);
         p.setProperty("encrypt", strict.equals("1") ? "strict" : "true");
+        p.setProperty("sslProtocol", "TLS");
         p.setProperty("trustServerCertificate", "false");
         p.setProperty("hostNameInCertificate", name);
         p.setProperty("columnEncryptionSetting", "Enabled");
@@ -256,6 +258,18 @@ public final class AlwaysEncrypted {
         Path roots = null;
         GSSCredential ticket = null;
         try {
+            String protocols = System.getProperty("jdk.tls.client.protocols");
+            if (protocols != null) {
+                // The pinned JDBC driver uses SSLContext.getInstance("TLS").
+                // Refuse a provider that ignores the isolated JVM's limit.
+                failure = "TLS";
+                Set<String> allowed = Set.of(protocols.split(","));
+                SSLContext context = SSLContext.getInstance("TLS");
+                context.init(null, null, null);
+                String[] enabled = context.getDefaultSSLParameters().getProtocols();
+                check(enabled.length > 0 && allowed.containsAll(Arrays.asList(enabled)));
+                failure = "CONFIG";
+            }
             if (!workstation.isEmpty()) {
                 check(!workstation.isBlank() && workstation.length() <= 128
                     && workstation.chars().noneMatch(Character::isISOControl));

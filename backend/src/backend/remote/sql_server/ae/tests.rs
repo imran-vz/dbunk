@@ -48,7 +48,7 @@ fn snapshot_is_private_pinned_and_removed_on_drop() {
 
 #[test]
 fn launcher_uses_bundled_code_and_an_owned_child() {
-    let command = process::runtime(false);
+    let command = process::runtime(&super::super::tests::azure_endpoint());
     assert!(command.get_kill_on_drop());
     let java = command.as_std();
     assert_eq!(java.get_program(), "/usr/bin/java");
@@ -62,6 +62,28 @@ fn launcher_uses_bundled_code_and_an_owned_child() {
         "17",
         "AlwaysEncrypted.java"
     ]));
+}
+
+#[test]
+fn jdbc_restricts_the_jsse_client_offer_in_the_private_jvm() {
+    use crate::TlsVersion::{V12, V13};
+    let mut endpoint = super::super::tests::azure_endpoint();
+    for (min, max, offer) in [
+        (None, None, None),
+        (Some(V13), None, Some("TLSv1.3")),
+        (Some(V12), Some(V12), Some("TLSv1.2")),
+        (None, Some(V12), Some("TLSv1.2")),
+        (Some(V12), Some(V13), Some("TLSv1.3,TLSv1.2")),
+    ] {
+        endpoint.tls_min_version = min;
+        endpoint.tls_max_version = max;
+        let command = process::runtime(&endpoint);
+        let configured = command
+            .as_std()
+            .get_args()
+            .find_map(|arg| arg.to_str()?.strip_prefix("-Djdk.tls.client.protocols="));
+        assert_eq!(configured, offer);
+    }
 }
 
 #[test]
@@ -97,7 +119,9 @@ fn encrypted_kerberos_binds_the_verified_tcp_identity_before_requesting_a_ticket
 
 #[tokio::test]
 async fn ticket_login_sends_no_database_secret_and_rejects_ambiguous_principals() {
-    let command = process::runtime(true);
+    let mut endpoint = super::super::tests::azure_endpoint();
+    endpoint.sql_kerberos = true;
+    let command = process::runtime(&endpoint);
     let java = command.as_std();
     assert_eq!(java.get_envs().count(), 0);
     assert!(java

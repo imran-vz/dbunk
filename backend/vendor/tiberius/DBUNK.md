@@ -9,7 +9,8 @@ through a Cargo patch because the published driver always performs PRELOGIN
 before TLS and cannot decode a TDS 8.0 login acknowledgement.
 
 The local rustls transport uses tokio-rustls 0.26 and accepts an in-memory
-root store. Strict mode starts verified TLS before sending PRELOGIN, offers
+root store and an explicit list of TLS protocol versions. Both forms of TLS
+negotiation use that list. Strict mode starts verified TLS before sending PRELOGIN, offers
 only tds/8.0 and requires a matching LOGINACK. TDS 8.0 retains 64-bit row
 counts and 32-bit error lines despite its smaller numeric version field.
 The SQL Server adapter tests cover these changes with an in-memory TLS peer.

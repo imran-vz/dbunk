@@ -12,6 +12,8 @@ pub(super) fn azure_endpoint() -> Endpoint {
         password: String::new(),
         database: String::new(),
         tls: true,
+        tls_min_version: None,
+        tls_max_version: None,
         verify: true,
         ca_path: None,
         client_cert: None,
@@ -266,7 +268,9 @@ fn strict_needs_tls_verification_and_a_valid_identity_before_any_io() {
     assert!(validate(&profile).is_err());
 }
 
-fn strict_acceptor() -> tokio_rustls::TlsAcceptor {
+fn strict_acceptor(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsAcceptor {
     use crate::postgres::tls::testdata;
     use rustls_pki_types::PrivateKeyDer;
     let leaf = CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap();
@@ -274,7 +278,7 @@ fn strict_acceptor() -> tokio_rustls::TlsAcceptor {
     let mut config = rustls::ServerConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
-    .with_safe_default_protocol_versions()
+    .with_protocol_versions(versions)
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(vec![leaf], key)
@@ -299,14 +303,26 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
     profile.ca_path = Some(path.into());
     profile.sql_workstation_id = Some("client-雪".into());
     profile.sql_packet_size = Some(8192);
-    let snapshot = config(&profile, &profile.host).await.unwrap();
+    profile.tls_max_version = Some(crate::TlsVersion::V12);
+    let tls12 = config(&profile, &profile.host).await.unwrap();
+    profile.tls_max_version = None;
+    profile.tls_min_version = Some(crate::TlsVersion::V13);
+    let tls13 = config(&profile, &profile.host).await.unwrap();
     // A later replacement cannot affect login or a permitted redirect.
     drop(bundle);
 
-    for strict_ack in [true, false] {
+    for (snapshot, expected, strict_ack) in [
+        (&tls12, rustls::ProtocolVersion::TLSv1_2, true),
+        (&tls13, rustls::ProtocolVersion::TLSv1_3, true),
+        (&tls13, rustls::ProtocolVersion::TLSv1_3, false),
+    ] {
         let (socket, server) = tokio::io::duplex(65536);
         let peer = async move {
-            let mut tls = strict_acceptor().accept(server).await.unwrap();
+            let mut tls = strict_acceptor(rustls::DEFAULT_VERSIONS)
+                .accept(server)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.protocol_version(), Some(expected));
             assert_eq!(tls.get_ref().1.server_name(), Some("db.example"));
             assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"tds/8.0".as_slice()));
             // The old encryption field must have no effect inside TLS.
@@ -376,6 +392,25 @@ async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renego
 }
 
 #[tokio::test]
+async fn incompatible_tls_version_stops_before_tds_prelogin() {
+    use crate::TlsVersion::{V12, V13};
+    for (min, max, server_only) in [
+        (Some(V13), None, &rustls::version::TLS12),
+        (None, Some(V12), &rustls::version::TLS13),
+    ] {
+        let mut profile = strict_profile();
+        profile.tls_min_version = min;
+        profile.tls_max_version = max;
+        profile.ca_path = Some(
+            crate::postgres::tls::testdata("db-example.pem")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        reject_before_prelogin(&profile, strict_acceptor(&[server_only])).await;
+    }
+}
+
+#[tokio::test]
 async fn strict_checks_both_server_name_and_trust_before_prelogin() {
     use crate::postgres::tls::testdata;
     for (name, root) in [
@@ -385,19 +420,21 @@ async fn strict_checks_both_server_name_and_trust_before_prelogin() {
         let mut profile = strict_profile();
         profile.server_name = Some(name.into());
         profile.ca_path = Some(testdata(root).to_string_lossy().into_owned());
-        let config = config(&profile, &profile.host).await.unwrap();
-        let (socket, server) = tokio::io::duplex(65536);
-        let acceptor = strict_acceptor();
-        let (connected, accepted) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(
-                    tiberius::Client::connect(config, socket.compat_write()),
-                    acceptor.accept(server)
-                )
-            })
-            .await
-            .unwrap();
-        assert!(matches!(connected, Err(Error::Tls(_))));
-        assert!(accepted.is_err());
+        reject_before_prelogin(&profile, strict_acceptor(rustls::DEFAULT_VERSIONS)).await;
     }
+}
+
+async fn reject_before_prelogin(profile: &Endpoint, acceptor: tokio_rustls::TlsAcceptor) {
+    let config = config(profile, &profile.host).await.unwrap();
+    let (socket, server) = tokio::io::duplex(65536);
+    let (connected, accepted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            tiberius::Client::connect(config, socket.compat_write()),
+            acceptor.accept(server)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(connected, Err(Error::Tls(_))));
+    assert!(accepted.is_err());
 }

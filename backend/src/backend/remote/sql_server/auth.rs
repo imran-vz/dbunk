@@ -102,7 +102,7 @@ async fn login(config: Config, tcp: TcpStream) -> Result<Socket, Error> {
 
 /// A routing token is an instruction from the authenticated gateway during
 /// login, never from an executing query. Permit exactly one worker hop and
-/// verify its own DNS identity with the original root configuration.
+/// verify its own DNS identity with the original roots and protocol bounds.
 pub(super) async fn connect(
     endpoint: &Endpoint,
     host: &str,

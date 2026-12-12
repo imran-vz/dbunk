@@ -115,6 +115,15 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
 }
 
 fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String> {
+    if endpoint.tls_min_version.is_some() || endpoint.tls_max_version.is_some() {
+        if !endpoint.tls || !endpoint.verify {
+            return Err("SQL Server protocol bounds require verified TLS".into());
+        }
+        crate::dispatch::transport::tls_versions(
+            endpoint.tls_min_version,
+            endpoint.tls_max_version,
+        )?;
+    }
     if endpoint.sql_strict && !(endpoint.tls && endpoint.verify) {
         return Err(
             "SQL Server strict encryption requires TLS with certificate verification".into(),
@@ -174,6 +183,10 @@ async fn access_token(endpoint: &Endpoint) -> Result<Option<zeroize::Zeroizing<S
 
 async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     let mut config = Config::new();
+    config.tls_protocol_versions(crate::dispatch::transport::tls_versions(
+        endpoint.tls_min_version,
+        endpoint.tls_max_version,
+    )?);
     // The socket can be a local SSH forward. TDS login and TLS verification
     // must still use the logical server name.
     config.host(endpoint.server_name.as_deref().unwrap_or(host));
