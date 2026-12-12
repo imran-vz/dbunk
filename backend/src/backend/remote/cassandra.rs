@@ -2,12 +2,12 @@
 //! Fetch one page at a time so stopping a query also stops page requests.
 mod paging;
 mod tls;
+mod topology;
 mod values;
 
 use super::{Endpoint, Limits, Rows};
 use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
-use scylla::client::session_builder::SessionBuilder;
 use scylla::client::PoolSize;
 use scylla::deserialize::row::ColumnIterator;
 use scylla::errors::{ExecutionError, NewSessionError, RequestAttemptError};
@@ -23,6 +23,7 @@ use std::sync::Arc;
 pub(super) struct Client {
     session: Session,
     pages: paging::Cache,
+    page_size: usize,
 }
 
 fn consistency(value: Option<&str>) -> Result<Consistency, String> {
@@ -67,6 +68,10 @@ fn compression(value: Option<&str>) -> Result<Option<Compression>, String> {
 }
 
 pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
+    configuration(endpoint).map(drop)
+}
+
+fn configuration(endpoint: &Endpoint) -> Result<topology::Routing, String> {
     tls::contact_points(&endpoint.host, endpoint.port)?;
     tls::validate(endpoint)?;
     consistency(endpoint.consistency.as_deref())?;
@@ -83,12 +88,12 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
     if endpoint.user.is_empty() && !endpoint.password.is_empty() {
         return Err("A Cassandra password requires a username".into());
     }
-    Ok(())
+    topology::Routing::from_endpoint(endpoint)
 }
 
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        validate(endpoint)?;
+        let routing = configuration(endpoint)?;
         let (addresses, config) = tls::resolve(endpoint).await?;
         let profile = ExecutionProfile::builder()
             .consistency(consistency(endpoint.consistency.as_deref())?)
@@ -98,8 +103,8 @@ impl Client {
             .retry_policy(Arc::new(FallthroughRetryPolicy))
             .request_timeout(None)
             .build();
-        let mut builder = SessionBuilder::new()
-            .known_nodes_addr(addresses)
+        let mut builder = routing
+            .builder(endpoint, &addresses)?
             .default_execution_profile_handle(profile.into_handle())
             .driver_config_reporting(false)
             .pool_size(PoolSize::PerHost(NonZeroUsize::MIN))
@@ -108,9 +113,6 @@ impl Client {
             .compression(compression(endpoint.compression.as_deref())?);
         if !endpoint.user.is_empty() {
             builder = builder.user(&endpoint.user, &endpoint.password);
-        }
-        if let Some(dc) = &endpoint.local_dc {
-            builder = builder.prefer_datacenter(dc.clone());
         }
         if !endpoint.database.is_empty() {
             builder = builder.use_keyspace(endpoint.database.clone(), true);
@@ -122,6 +124,7 @@ impl Client {
         Ok(Self {
             session,
             pages: paging::Cache::default(),
+            page_size: endpoint.cassandra_page_size.unwrap_or(128) as usize,
         })
     }
 
@@ -138,7 +141,13 @@ impl Client {
         // USE can change the session's keyspace even when the server returns
         // an error. DDL and non-row writes can also invalidate older cursors.
         if self.session.get_keyspace() != keyspace
-            || result.as_ref().is_ok_and(|rows| rows.columns.is_empty())
+            || result.as_ref().is_ok_and(|rows| {
+                rows.columns.is_empty()
+                    || rows
+                        .columns
+                        .first()
+                        .is_some_and(|(name, _)| name == "[applied]")
+            })
         {
             self.pages = paging::Cache::default();
         }
@@ -152,13 +161,14 @@ impl Client {
         limit: usize,
     ) -> Result<Rows, String> {
         let session = &self.session;
+        let page_size = self.page_size as i32;
         let limits = Limits {
             max_rows: limit,
             max_bytes: super::catalog::BROWSE_BYTES,
         };
         self.pages
             .read(sql, offset, limit, |state, size, mut rows| async move {
-                let statement = Statement::new(sql).with_page_size(size);
+                let statement = Statement::new(sql).with_page_size(size.min(page_size));
                 let next = Self::fetch(session, statement, state, &mut rows, limits).await?;
                 Ok((rows, next))
             })
@@ -166,7 +176,7 @@ impl Client {
     }
 
     async fn execute(&self, mut statement: Statement, limits: Limits) -> Result<Rows, String> {
-        statement.set_page_size(limits.max_rows.saturating_add(1).min(128) as i32);
+        statement.set_page_size(limits.max_rows.saturating_add(1).min(self.page_size) as i32);
         let mut state = PagingState::start();
         let mut rows = Rows::new(Vec::new());
         while let Some(next) =
@@ -248,7 +258,7 @@ fn query_error(error: ExecutionError) -> String {
             format!("Cassandra: {kind}")
         }
         ExecutionError::EmptyPlan => {
-            "No Cassandra nodes available. Check the local datacenter".into()
+            "No Cassandra nodes available. Check the local datacenter and peer mappings".into()
         }
         ExecutionError::UseKeyspaceError(_) => {
             "Failed to switch Cassandra keyspace. Reconnect before continuing".into()
