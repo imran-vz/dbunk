@@ -676,31 +676,15 @@ fn build(
             check: None,
         });
     }
-    let mut sql = format!("ALTER TABLE {source} ");
-    if let Action::Update { values } = &change.action {
-        append(&mut sql, "UPDATE ")?;
-        for (i, (index, value)) in values.iter().enumerate() {
-            let column = &columns[*index];
-            if column.key {
-                return Err(
-                    "ClickHouse sorting, partition, primary and sampling keys cannot be updated"
-                        .into(),
-                );
-            }
-            if i > 0 {
-                append(&mut sql, ", ")?;
-            }
-            append(
-                &mut sql,
-                &format!(
-                    "{} = {}",
-                    names[*index],
-                    typed(column, value.as_deref(), false, native)?
-                ),
-            )?;
-        }
-    } else {
-        append(&mut sql, "DELETE")?;
+    if change
+        .action
+        .updates()
+        .flatten()
+        .any(|(i, _)| columns[*i].key)
+    {
+        return Err(
+            "ClickHouse sorting, partition, primary and sampling keys cannot be updated".into(),
+        );
     }
     let db = literal(&change.namespace);
     let table = literal(&change.table);
@@ -708,7 +692,7 @@ fn build(
         "SELECT (SELECT count() FROM system.row_policies WHERE database IN ('', {db}) AND table IN ('', {table})) AS policy_count, \
           (SELECT count() FROM system.mutations WHERE database = {db} AND table = {table} AND is_done = 0) AS pending_count, count() AS matched_count"
     );
-    let mut filter = String::new();
+    let mut predicates = Vec::with_capacity(change.rows.len());
     for (row_index, row) in change.rows.iter().enumerate() {
         let mut predicate = String::from("(");
         for (i, (column, value)) in columns.iter().zip(row).enumerate() {
@@ -728,15 +712,54 @@ fn build(
             &mut check,
             &format!(", countIf({predicate}) AS matched_{row_index}"),
         )?;
-        if row_index > 0 {
-            append(&mut filter, " OR ")?;
-        }
-        append(&mut filter, &predicate)?;
+        predicates.push(predicate);
     }
+    let filter = predicates.join(" OR ");
     append(
         &mut check,
         &format!(" FROM {source} WHERE {filter}{CHECK_SETTINGS}"),
     )?;
+    let mut sql = format!("ALTER TABLE {source} ");
+    match &change.action {
+        Action::Update { values } => {
+            append(&mut sql, "UPDATE ")?;
+            for (i, (index, value)) in values.iter().enumerate() {
+                if i > 0 {
+                    append(&mut sql, ", ")?;
+                }
+                let scalar = typed(&columns[*index], value.as_deref(), false, native)?;
+                append(&mut sql, &format!("{} = {scalar}", names[*index]))?;
+            }
+        }
+        Action::UpdateEach { rows } => {
+            // A single mutation evaluates every branch against the same original
+            // row. Keep columns absent from a particular row's patch unchanged.
+            let mut targets = vec![Vec::new(); columns.len()];
+            for (predicate, values) in predicates.iter().zip(rows) {
+                for (index, value) in values {
+                    targets[*index].push((predicate, value.as_deref()));
+                }
+            }
+            let mut separator = "UPDATE ";
+            for (i, branches) in targets.into_iter().enumerate() {
+                if branches.is_empty() {
+                    continue;
+                }
+                let name = &names[i];
+                append(&mut sql, &format!("{separator}{name} = multiIf("))?;
+                for (predicate, value) in branches {
+                    append(&mut sql, predicate)?;
+                    append(&mut sql, ", ")?;
+                    append(&mut sql, &typed(&columns[i], value, false, native)?)?;
+                    append(&mut sql, ", ")?;
+                }
+                append(&mut sql, &format!("{name})"))?;
+                separator = ", ";
+            }
+        }
+        Action::Delete => append(&mut sql, "DELETE")?,
+        Action::Insert => unreachable!("inserts return before the mutation checks"),
+    }
     append(
         &mut sql,
         &format!(" WHERE {filter} SETTINGS mutations_sync = 2"),
@@ -744,7 +767,11 @@ fn build(
     Ok(Plan {
         schema,
         statements: vec![sql],
-        counts: vec![1],
+        counts: vec![if matches!(change.action, Action::UpdateEach { .. }) {
+            change.rows.len()
+        } else {
+            1
+        }],
         check: Some(check),
     })
 }
@@ -852,6 +879,61 @@ mod tests {
                 .unwrap()
                 .0
         ));
+    }
+
+    #[test]
+    fn per_row_changes_guard_each_branch_and_leave_other_columns_untouched() {
+        let mut edit = change(Action::UpdateEach {
+            rows: vec![
+                vec![(1, Some("first".into())), (2, Some("7".into()))],
+                vec![(1, None)],
+            ],
+        });
+        let mut cols = columns(&edit, &metadata()).unwrap();
+        cols.push(Column {
+            ty: "UInt8".into(),
+            key: false,
+        });
+        edit.columns.push("qty".into());
+        edit.rows[0].push(Some("4".into()));
+        edit.rows[1].push(Some("8".into()));
+        edit.validate().unwrap();
+        let plan = build(&edit, &cols, String::new(), true).unwrap();
+        assert_eq!(plan.counts, [2]);
+        assert_eq!(plan.statements.len(), 1);
+        let (update, filter) = plan.statements[0].split_once(" WHERE ").unwrap();
+        let filter = filter.split_once(" SETTINGS ").unwrap().0;
+        let (first, second) = filter.split_once(" OR ").unwrap();
+        let check = plan.check.unwrap();
+        for predicate in [first, second] {
+            assert!(check.contains(&format!("countIf({predicate})")));
+        }
+        assert!(update.ends_with(&format!(
+            "`label` = multiIf({first}, CAST('first', 'Nullable(String)'), {second}, CAST(NULL, 'Nullable(String)'), `label`), `qty` = multiIf({first}, CAST('7', 'UInt8'), `qty`)"
+        )));
+        cols[2].key = true;
+        assert!(build(&edit, &cols, String::new(), true).is_err());
+    }
+
+    #[test]
+    fn per_row_mutation_budget_includes_every_repeated_predicate() {
+        let mut edit = change(Action::UpdateEach {
+            rows: vec![vec![(1, Some("new".into())), (2, Some("0".into()))]; 6],
+        });
+        let mut cols = columns(&edit, &metadata()).unwrap();
+        cols.push(Column {
+            ty: "UInt8".into(),
+            key: false,
+        });
+        edit.columns.push("qty".into());
+        edit.rows = (1..=6)
+            .map(|i| vec![Some(i.to_string()), Some("a".repeat(65536)), Some("1".into())])
+            .collect();
+        edit.validate().unwrap();
+        assert_eq!(
+            build(&edit, &cols, String::new(), false).err().as_deref(),
+            Some(LARGE)
+        );
     }
 
     #[test]
