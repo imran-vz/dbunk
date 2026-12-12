@@ -184,6 +184,16 @@ fn whole_value_reads_are_measured_and_bounded_forms_are_not() {
     assert_eq!(probe("ZRANGEBYLEX z - + LIMIT 0 10"), None);
     assert_eq!(probe("XRANGE s - +"), Some(("XLEN", Window::All)));
     assert_eq!(probe("XRANGE s - + COUNT 10"), None);
+    assert_eq!(probe("XREAD COUNT 20 STREAMS a b 0 0"), None);
+    let streams = preflight(&tokens("XREAD STREAMS count other 0 0")).unwrap();
+    assert_eq!(streams.probe, "XLEN");
+    assert_eq!(streams.keys, tokens("count other"));
+    assert_eq!(
+        probe("GEORADIUSBYMEMBER k STORE 10 km"),
+        Some(("ZCARD", Window::All))
+    );
+    assert_eq!(probe("GEORADIUS k 1 2 10 km STORE dst"), None);
+    assert_eq!(probe("GEORADIUS k 1 2 10 km COUNT 2"), None);
     assert_eq!(probe("KEYS user:*"), Some(("DBSIZE", Window::All)));
     assert_eq!(probe("HGET h f"), None);
     assert_eq!(probe("GETRANGE k 0 10"), None);
@@ -635,9 +645,24 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
                         "*1\r\n+OK\r\n".into()
                     }
                     "SET" if multi => "+QUEUED\r\n".into(),
-                    "STRLEN" if index == 0 => "-ASK 5061 two:6379\r\n".into(),
+                    "STRLEN" if args[1] == "hash{foo}" => "-WRONGTYPE not a string\r\n".into(),
+                    "STRLEN" if args[1] == "huge{foo}" => ":1048577\r\n".into(),
+                    "STRLEN" if index == 0 && args[1] == "bar" => "-ASK 5061 two:6379\r\n".into(),
                     "STRLEN" => ":3\r\n".into(),
                     "GET" => "$3\r\nabc\r\n".into(),
+                    "MGET" if args[1] == "denied{foo}" => "-NOPERM denied\r\n".into(),
+                    "MGET" => {
+                        let mut output = format!("*{}\r\n", args.len() - 1);
+                        for key in &args[1..] {
+                            if key == "hash{foo}" {
+                                output.push_str("$-1\r\n");
+                            } else {
+                                output.push_str(&format!("${}\r\n{key}\r\n", key.len()));
+                            }
+                        }
+                        output
+                    }
+                    "EXISTS" => format!(":{}\r\n", args.len() - 1),
                     "SET" if args[2] == "ask" && index == 1 => "-ASK 12182 one:6379\r\n".into(),
                     "SET" if args[2] == "move" && index == 1 => {
                         moved.store(true, Ordering::SeqCst);
@@ -770,6 +795,84 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         session.scan(0, Some(cursor), "*").await,
         Err(RedisSessionError::Failed(_))
     ));
+    log.lock().unwrap().clear();
+    assert!(matches!(
+        session.run(tokens("MGET foo bar"), false).await.unwrap(),
+        RedisConsoleOutcome::NeedsConfirmation { .. }
+    ));
+    run("MULTI").await.unwrap();
+    for command in ["EXISTS foo bar", "EXEC"] {
+        assert!(matches!(
+            run(command).await.unwrap(),
+            RedisConsoleOutcome::Refused { .. }
+        ));
+    }
+    run("DISCARD").await.unwrap();
+    assert!(log.lock().unwrap().is_empty());
+    assert!(matches!(
+        run("MGET hash{foo} huge{foo}").await.unwrap(),
+        RedisConsoleOutcome::Refused { .. }
+    ));
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (1, "STRLEN hash{foo}".into()),
+            (1, "STRLEN huge{foo}".into())
+        ]
+    );
+    log.lock().unwrap().clear();
+    let reply = run("MGET foo bar hash{foo} foo").await.unwrap();
+    let RedisConsoleOutcome::Reply {
+        value: RedisValue::Array(values),
+        truncated: false,
+        ..
+    } = reply
+    else {
+        panic!("expected a complete MGET reply")
+    };
+    assert_eq!(
+        values,
+        [
+            RedisValue::Text("foo".into()),
+            RedisValue::Text("bar".into()),
+            RedisValue::Nil,
+            RedisValue::Text("foo".into())
+        ]
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (0, "STRLEN bar".into()),
+            (1, "ASKING".into()),
+            (1, "STRLEN bar".into()),
+            (1, "STRLEN foo".into()),
+            (1, "STRLEN hash{foo}".into()),
+            (1, "STRLEN foo".into()),
+            (1, "ASKING".into()),
+            (1, "MGET bar".into()),
+            (1, "MGET foo hash{foo} foo".into()),
+            (0, "CLUSTER SLOTS".into())
+        ]
+    );
+    assert!(matches!(
+        run("EXISTS foo bar foo").await.unwrap(),
+        RedisConsoleOutcome::Reply {
+            value: RedisValue::Int(3),
+            ..
+        }
+    ));
+    // A successful first slot must not be returned as partial data if
+    // the second primary rejects the command.
+    assert!(matches!(
+        run("MGET k{bar} denied{foo}").await.unwrap(),
+        RedisConsoleOutcome::Refused { .. }
+    ));
+    run("WATCH foo").await.unwrap();
+    assert!(matches!(
+        run("MGET foo bar").await.unwrap(),
+        RedisConsoleOutcome::Refused { .. }
+    ));
+    run("UNWATCH").await.unwrap();
     let old_cursor = session
         .scan(0, None, "*")
         .await

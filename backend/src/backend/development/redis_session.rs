@@ -17,6 +17,8 @@ use crate::redis::topology::{
 };
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
+#[path = "redis_session_scatter.rs"]
+mod scatter;
 #[path = "redis_session_sentinel.rs"]
 mod sentinel_session;
 use crate::redis::value::SerializedValue;
@@ -442,8 +444,8 @@ impl Connections {
     /// Measures a whole-value read on the browse lane, in the console's
     /// database, and returns a refusal when it is over its limit. The browse
     /// lane is never inside `MULTI`, so the probe runs now even when the
-    /// console command is only queued. A probe the server rejects (wrong
-    /// type, unknown database) lets the command run: it meets the same error.
+    /// console command is only queued. Multi-key reads check the aggregate
+    /// size, including all duplicate arguments.
     async fn measure(
         &self,
         check: &Preflight,
@@ -452,6 +454,16 @@ impl Connections {
         attempt: &mut Attempt,
     ) -> Result<Option<String>, RedisSessionError> {
         let mut lane = self.browse[node].lock().await;
+        if check.head == "MGET" {
+            self.switch_db(&mut lane, db).await?;
+            let keys = check.keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let bytes = self.mget_size(&mut lane.connection, &keys, attempt).await?;
+            return Ok(judge(check, bytes));
+        }
+        let require_size = matches!(
+            check.head.as_str(),
+            "XREAD" | "GEORADIUS" | "GEORADIUSBYMEMBER"
+        );
         let mut pipe = redis::pipe();
         if check.keys.is_empty() {
             pipe.cmd(check.probe);
@@ -477,6 +489,11 @@ impl Connections {
                         return Err(self.lose(redis_connection::redis_err(error)))
                     }
                     Ok(Err(_)) if attempt.asking.is_some() => return Err(attempt.interrupted()),
+                    Ok(Err(error)) if require_size => {
+                        return Err(RedisSessionError::Failed(redis_connection::redis_err(
+                            error,
+                        )))
+                    }
                     Ok(Err(_)) => return Ok(None),
                     Ok(Ok(sizes)) => Ok(sizes),
                 }
@@ -492,7 +509,7 @@ impl Connections {
                     .map(|size| size.max(0) as u64)
                     .fold(0, u64::saturating_add),
             )),
-            Err(RedisSessionError::Failed(_)) => Ok(None),
+            Err(RedisSessionError::Failed(_)) if !require_size => Ok(None),
             Err(lost) => Err(lost),
         }
     }
@@ -942,6 +959,46 @@ pub(crate) fn preflight(tokens: &[Vec<u8>]) -> Option<Preflight> {
                 return None;
             }
             elements("XLEN", key, Window::All, "Add COUNT 100".into())
+        }
+        "XREAD" => {
+            let at = tokens
+                .iter()
+                .position(|v| v.eq_ignore_ascii_case(b"STREAMS"))?;
+            let rest = &tokens[at + 1..];
+            let n = rest.len() / 2;
+            if n == 0 || n * 2 != rest.len() {
+                return None;
+            }
+            if tokens[..at].windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case(b"COUNT")
+                    && integer(Some(&pair[1])).is_some_and(|count| {
+                        count > 0 && count as u64 <= REDIS_CONSOLE_ELEMENTS / n as u64
+                    })
+            }) {
+                return None;
+            }
+            Preflight {
+                head: head.clone(),
+                probe: "XLEN",
+                keys: rest[..n].to_vec(),
+                window: Window::All,
+                limit: REDIS_CONSOLE_ELEMENTS,
+                unit: "stream entries",
+                hint: "Add COUNT before STREAMS to limit each stream".into(),
+            }
+        }
+        "GEORADIUS" | "GEORADIUSBYMEMBER" => {
+            let start = if head == "GEORADIUS" { 6 } else { 5 };
+            if tokens.get(start..)?.windows(2).any(|pair| {
+                pair[0].eq_ignore_ascii_case(b"STORE")
+                    || pair[0].eq_ignore_ascii_case(b"STOREDIST")
+                    || (pair[0].eq_ignore_ascii_case(b"COUNT")
+                        && integer(Some(&pair[1]))
+                            .is_some_and(|n| n > 0 && n as u64 <= REDIS_CONSOLE_ELEMENTS))
+            }) {
+                return None;
+            }
+            elements("ZCARD", key?, Window::All, "Add COUNT 100".into())
         }
         "KEYS" => Preflight {
             head: head.clone(),

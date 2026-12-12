@@ -18,7 +18,10 @@ impl Connections {
             )
     }
 
-    async fn verify_slots(&self, routes: &cluster::Routes) -> Result<(), RedisSessionError> {
+    pub(super) async fn verify_slots(
+        &self,
+        routes: &cluster::Routes,
+    ) -> Result<(), RedisSessionError> {
         let mut lane = self.browse[0].lock().await;
         let slots = self
             .query::<redis::Value>(&mut lane.connection, redis::cmd("CLUSTER").arg("SLOTS"))
@@ -291,6 +294,41 @@ impl Console {
                 Ok(target) => target,
                 Err(reason) => return Ok(self.reject(reason)),
             };
+            if let Target::Scatter(read) = target {
+                if self.in_multi
+                    || self.watching
+                    || self.pin.is_some()
+                    || !tokens[0].eq_ignore_ascii_case(read.command().as_bytes())
+                {
+                    return Ok(self.reject(routing::CROSS_SLOT));
+                }
+                if let Some(outcome) = confirmation {
+                    return Ok(outcome);
+                }
+                let plan = match scatter::Plan::new(read, &tokens[1..]) {
+                    Ok(plan) => plan,
+                    Err(reason) => return Ok(self.reject(reason)),
+                };
+                if !confirmed {
+                    return Ok(RedisConsoleOutcome::NeedsConfirmation {
+                        command: read.command().into(),
+                        reason: "This read spans multiple Redis slots. Values may come from different points in time".into(),
+                    });
+                }
+                let mut guard = InFlight(Some(session));
+                let result = tokio::time::timeout(
+                    REDIS_COMMAND_TIMEOUT,
+                    plan.execute(session, routes, attempt),
+                )
+                .await;
+                guard.0 = None;
+                return match result {
+                    Ok(Ok(value)) => Ok(self.reply(value, started)),
+                    Ok(Err(RedisSessionError::Failed(reason))) => Ok(self.reject(reason)),
+                    Ok(Err(lost)) => Err(lost),
+                    Err(_) => Err(session.lose(timeout_message())),
+                };
+            }
             // Scripts and modules can manufacture MOVED-like errors after
             // changing data. A watched or transactional socket cannot move.
             if !self.in_multi
@@ -373,11 +411,15 @@ impl Console {
                 .unwrap_or_else(|| self.pin.or(slot).map_or(0, |key| routes.owner(key)));
         }
         if let Some(check) = preflight(tokens) {
-            if let Some(reason) = session
+            match session
                 .measure(&check, self.lanes[node].db, node, attempt)
-                .await?
+                .await
             {
-                return Ok(self.reject(reason));
+                Ok(Some(reason)) | Err(RedisSessionError::Failed(reason)) => {
+                    return Ok(self.reject(reason))
+                }
+                Err(lost) => return Err(lost),
+                Ok(None) => {}
             }
         }
         if let Some(outcome) = confirmation {
@@ -641,6 +683,7 @@ impl Connections {
             // Existing cursors no longer describe a complete traversal.
             self.epoch = uuid::Uuid::new_v4();
             retry.asking = Some(node);
+            retry.slot = Some(redirect.slot);
         } else {
             self.refresh(seed, Some(redirect)).await?;
         }
