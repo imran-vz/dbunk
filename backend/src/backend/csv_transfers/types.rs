@@ -168,6 +168,13 @@ impl CsvInspectionIntent {
         intent.xlsx = true;
         Ok(intent)
     }
+    pub(super) fn structured(&self) -> bool {
+        !self.xlsx
+            && self
+                .source
+                .as_deref()
+                .is_some_and(crate::backend::dataset::structured_file)
+    }
     pub fn is_xlsx(&self) -> bool {
         self.xlsx
     }
@@ -371,6 +378,7 @@ impl CsvDiagnostic {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum CsvError {
+    InvalidTableFile,
     InvalidWorkbook,
     UnsupportedWorkbook,
     MissingFormulaCache,
@@ -403,6 +411,7 @@ pub enum CsvError {
 impl fmt::Display for CsvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidTableFile => "Check the JSON, JSON Lines, XML or Parquet file for invalid rows or unsupported column types",
             Self::InvalidWorkbook => "Invalid XLSX workbook; repair or resave the workbook and inspect again",
             Self::UnsupportedWorkbook => "Unsupported XLSX workbook or cell value; use an unencrypted UTF-8 XLSX workbook with supported cached values",
             Self::MissingFormulaCache => "XLSX formula has no cached value; recalculate and save the workbook, then inspect again",

@@ -178,8 +178,7 @@ impl Registry {
         state.inspections.insert(
             id,
             InspectionEntry {
-                source: intent
-                    .xlsx
+                source: (intent.xlsx || intent.structured())
                     .then(|| artifacts::Artifacts::new(self.owner.child())),
                 workbook: None,
                 workbook_permit: None,

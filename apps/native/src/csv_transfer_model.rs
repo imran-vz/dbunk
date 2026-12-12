@@ -231,7 +231,7 @@ impl Setup {
                 self.options.null_token.clone(),
             ),
             CsvDirection::Import => CsvInspectionIntent::import(
-                self.path.clone().ok_or("Select a CSV source first")?,
+                self.path.clone().ok_or("Select a source file first")?,
                 target,
                 self.options.clone(),
             ),

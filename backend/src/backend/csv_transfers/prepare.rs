@@ -79,6 +79,12 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
         )
     };
     let (intent, connection, mut cancel, mut lifecycle, io, source, workbook, selected) = setup;
+    let original_name = intent
+        .source
+        .as_ref()
+        .filter(|_| intent.structured())
+        .and_then(|path| path.file_name()?.to_str())
+        .map(str::to_owned);
     let mut failure_detail = None;
     let operation = async {
         let (hydrated, target, requires_confirmation) = {
@@ -115,6 +121,7 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
             };
             (hydrated, target, requires)
         };
+        let structured = intent.structured();
         let mut path = intent.source;
         let mut provenance = None;
         if intent.xlsx {
@@ -140,6 +147,24 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
                 .await?;
             path = Some(canonical);
             provenance = Some(metadata);
+        } else if structured {
+            let permit = inner
+                .csv_transfers
+                .parsers
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CsvError::WorkBudget)?;
+            path = Some(
+                source
+                    .as_ref()
+                    .ok_or(CsvError::StaleReview)?
+                    .convert_table(
+                        path.take().ok_or(CsvError::InvalidRequest)?,
+                        intent.options.legacy(),
+                        permit,
+                    )
+                    .await?,
+            );
         }
         let payload = legacy::InspectPayload {
             connection_id: connection.clone(),
@@ -244,7 +269,9 @@ pub(super) async fn inspect(inner: Arc<Inner>, id: CsvInspectionId) {
                 requires,
                 entry.permit.take().unwrap(),
                 provenance,
-                entry.workbook.as_ref().map(|w| w.file_name.as_str()),
+                original_name
+                    .as_deref()
+                    .or_else(|| entry.workbook.as_ref().map(|w| w.file_name.as_str())),
             );
             match ready.and_then(|ready| {
                 let token = inner

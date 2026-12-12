@@ -24,6 +24,7 @@ pub(super) struct Artifacts {
     files: Mutex<Files>,
     owner: Ownership,
     cancellation: source::Cancellation,
+    table_cancel: crate::backend::result_files::Cancellation,
     cancelled: AtomicBool,
     cleaned: AtomicBool,
     cleanup_gate: AsyncMutex<()>,
@@ -34,6 +35,7 @@ impl Artifacts {
             files: Mutex::new(Files::default()),
             owner,
             cancellation: Default::default(),
+            table_cancel: Default::default(),
             cancelled: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             cleanup_gate: AsyncMutex::new(()),
@@ -51,7 +53,53 @@ impl Artifacts {
     }
     pub fn cancel(&self) {
         self.cancellation.cancel();
+        self.table_cancel.cancel();
         self.cancelled.store(true, Ordering::Release);
+    }
+    /// Use the same private ownership and cleanup as XLSX. Inspection, review
+    /// and execution all see exactly the bytes produced before inspection.
+    pub async fn convert_table(
+        self: &Arc<Self>,
+        path: PathBuf,
+        options: crate::postgres::transfer::csv::CsvOptions,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<PathBuf, CsvError> {
+        let this = self.clone();
+        let task = self
+            .owner
+            .spawn_blocking(move || {
+                let _permit = permit;
+                let mut files = this.files.lock().map_err(|_| CsvError::Cleanup)?;
+                if this.table_cancel.is_cancelled() {
+                    return Err(CsvError::Cancelled);
+                }
+                files.canonical = Some(
+                    tempfile::Builder::new()
+                        .prefix("dbunk-native-table-")
+                        .tempfile()
+                        .map_err(|_| CsvError::FileIo)?,
+                );
+                let output = files.canonical.as_mut().unwrap();
+                let mut bounded = LimitedWriter {
+                    file: output.as_file_mut(),
+                    written: 0,
+                    exceeded: false,
+                };
+                let result = canonicalize(&path, &options, &this.table_cancel, &mut bounded);
+                if bounded.exceeded {
+                    return Err(CsvError::Limit);
+                }
+                if this.table_cancel.is_cancelled() {
+                    return Err(CsvError::Cancelled);
+                }
+                result?;
+                output.as_file().sync_all().map_err(|_| CsvError::FileIo)?;
+                Ok(output.path().to_owned())
+            })
+            .map_err(|_| CsvError::Busy)?;
+        task.await
+            .map_err(|_| CsvError::Cleanup)?
+            .map_err(|_| CsvError::Cleanup)?
     }
     pub async fn snapshot(
         self: &Arc<Self>,
@@ -271,6 +319,50 @@ fn parser_error(error: crate::xlsx_native::XlsxError) -> CsvError {
         | XlsxError::InvalidWorkbook
         | XlsxError::InvalidSheet => CsvError::InvalidWorkbook,
     }
+}
+
+fn canonicalize(
+    path: &std::path::Path,
+    options: &crate::postgres::transfer::csv::CsvOptions,
+    cancel: &crate::backend::result_files::Cancellation,
+    output: impl Write,
+) -> Result<(), CsvError> {
+    use crate::postgres::transfer::csv::{encode_cell, MAX_COLUMNS};
+    let mut output = std::io::BufWriter::new(output);
+    let mut failure = CsvError::InvalidTableFile;
+    let mut row = |values: &[Option<String>]| -> Result<(), CsvError> {
+        if values.len() > MAX_COLUMNS {
+            return Err(CsvError::Limit);
+        }
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 {
+                output
+                    .write_all(options.delimiter.as_bytes())
+                    .map_err(|_| CsvError::FileIo)?;
+            }
+            if value.as_deref().is_some_and(|v| v.contains('\0')) {
+                return Err(CsvError::InvalidTableFile);
+            }
+            for part in encode_cell(value.as_deref(), options).map_err(|_| CsvError::Limit)? {
+                output.write_all(&part).map_err(|_| CsvError::FileIo)?;
+            }
+        }
+        output.write_all(b"\n").map_err(|_| CsvError::FileIo)
+    };
+    crate::backend::dataset::visit_import(path, false, None, cancel, |names, n, values| {
+        let mut write = || {
+            if n == 1 && options.header {
+                row(&names.iter().cloned().map(Some).collect::<Vec<_>>())?;
+            }
+            row(&values)
+        };
+        write().map_err(|error| {
+            failure = error;
+            String::new()
+        })
+    })
+    .map_err(|_| failure)?;
+    output.flush().map_err(|_| CsvError::FileIo)
 }
 
 #[cfg(test)]

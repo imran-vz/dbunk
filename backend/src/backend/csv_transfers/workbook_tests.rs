@@ -217,3 +217,48 @@ async fn cancelled_inspection_retains_artifacts_until_its_file_reader_has_joined
         CsvCleanup::Failed
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn structured_inspection_uses_the_selected_dialect_and_releases_its_private_copy() {
+    let (dir, backend) = super::super::tests::backend().await;
+    let path = dir.path().canonicalize().unwrap().join("incoming.jsonl");
+    std::fs::write(
+        &path,
+        r#"{"id":1,"name":"NULL"}
+{"name":null,"id":2}"#,
+    )
+    .unwrap();
+    let id = CsvInspectionId::new();
+    let options = CsvOptions {
+        delimiter: "|".into(),
+        null_token: "NULL".into(),
+        ..Default::default()
+    };
+    let intent =
+        CsvInspectionIntent::import(path.clone(), super::super::tests::target(), options).unwrap();
+    backend
+        .begin_csv_inspection(id, profile::CONNECTION_ID.into(), intent)
+        .unwrap();
+    wait(&backend, id, CsvInspectionPhase::Ready).await;
+    let inspection = backend.csv_inspection(id).unwrap();
+    assert_eq!(
+        inspection.data().file_name.as_deref(),
+        Some("incoming.jsonl")
+    );
+    let source = backend.0.csv_transfers.state.lock().unwrap().inspections[&id]
+        .source
+        .clone()
+        .unwrap();
+    let paths = source.paths();
+    assert_eq!(paths.len(), 1);
+    std::fs::write(&path, b"changed after inspection").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&paths[0]).unwrap(),
+        "\"id\"|\"name\"\n\"1\"|\"NULL\"\n\"2\"|NULL\n"
+    );
+    backend.cancel_csv_inspection(id).unwrap();
+    wait(&backend, id, CsvInspectionPhase::Cancelled).await;
+    backend.release_csv_inspection(id).unwrap();
+    assert!(!paths[0].exists());
+    assert!(path.exists());
+}

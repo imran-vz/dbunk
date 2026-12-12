@@ -64,7 +64,7 @@ const ACTIONS: [(Action, &str); 30] = [
     (Action::Import, "Import CSV"),
     (Action::Export, "Export CSV"),
     (Action::Header, "Header row"),
-    (Action::Pick, "Choose CSV file"),
+    (Action::Pick, "Choose file"),
     (Action::Inspect, "Inspect target and source"),
     (Action::LoadInspection, "Load prepared inspection"),
     (Action::Review, "Review exact transfer"),
