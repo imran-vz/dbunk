@@ -317,13 +317,27 @@ pub(crate) fn execute_plan_tracked(
     let (sender, receiver) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         let mut notices = notices.lock().await;
+        let reducer = Reducer::new(sender, RowLimit::None);
+        #[cfg(feature = "isolated-profile")]
+        let plan = if let Some(command) = crate::backend::pg_debug::DebugCommand::planned(&plan) {
+            let mut plan = plan;
+            if let Err(outcome) =
+                bind_debugger(command, &client, &mut plan, &entry, scope, &*control).await
+            {
+                reducer.finish(outcome).await;
+                return;
+            }
+            plan
+        } else {
+            plan
+        };
         let mut run = Run {
             client: &client,
             notices: &mut notices,
             control: &*control,
             plan: &plan,
             scope,
-            reducer: Reducer::new(sender, RowLimit::None),
+            reducer,
         };
         let outcome = match &plan.shape {
             ExecutionShape::Script { sql, row_limit } => {
@@ -352,6 +366,44 @@ pub(crate) fn execute_plan_tracked(
         tracked.track_task(task);
     }
     receiver
+}
+
+// Keep extension lookup on the admitted session. Check Stop again
+// between lookup and dispatch, including on the simple-script route.
+#[cfg(feature = "isolated-profile")]
+async fn bind_debugger(
+    command: crate::backend::pg_debug::DebugCommand,
+    client: &Client,
+    plan: &mut ExecutionPlan,
+    entry: &TransactionEntry,
+    scope: TransactionScope,
+    control: &dyn ExecutionControl,
+) -> Result<(), Outcome> {
+    let fail = |message: &str| {
+        Outcome::Failed(QuerySessionError::Database {
+            code: None,
+            message: message.into(),
+            severity: None,
+            position: None,
+        })
+    };
+    if *entry != TransactionEntry::Autocommit || scope.pooled || scope.read_only {
+        return Err(fail(
+            "The debugger needs a writable, session-bound connection in autocommit mode",
+        ));
+    }
+    let check = |checkpoint| match checkpoint {
+        Checkpoint::Closed => Err(Outcome::Abandoned),
+        Checkpoint::Stop => Err(Outcome::Stopped),
+        Checkpoint::Proceed => Ok(()),
+    };
+    check(control.checkpoint().await)?;
+    let result = command.resolve_plan(client, plan).await;
+    check(control.checkpoint().await)?;
+    if client.is_closed() {
+        return Err(Outcome::Failed(QuerySessionError::ConnectionLost));
+    }
+    result.map_err(fail)
 }
 
 struct Run<'a> {

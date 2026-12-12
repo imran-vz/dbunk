@@ -23,16 +23,33 @@ pub async fn run(port: u16, password: &str) -> Result<(), String> {
     let target = dial(port, password).await?;
     let client = dial(port, password).await?;
     let err = |e: tokio_postgres::Error| format!("{e:?}");
-    client.batch_execute("CREATE EXTENSION pldbgapi; CREATE FUNCTION public.debug_probe(seed int) RETURNS int LANGUAGE plpgsql AS $$
+    let relocatable:bool=client.query_one("SELECT v.relocatable FROM pg_catalog.pg_available_extension_versions v JOIN pg_catalog.pg_available_extensions e ON e.name=v.name AND e.default_version=v.version WHERE v.name='pldbgapi'",&[]).await.map_err(err)?.get(0);
+    if relocatable {
+        client.batch_execute(r#"CREATE SCHEMA "Debug Tools";
+            CREATE EXTENSION pldbgapi WITH SCHEMA "Debug Tools";
+            CREATE FUNCTION public.pldbg_create_listener() RETURNS int LANGUAGE sql AS 'SELECT -1';"#).await.map_err(err)?;
+    } else {
+        client
+            .batch_execute("CREATE EXTENSION pldbgapi")
+            .await
+            .map_err(err)?;
+    }
+    assert!(Wait.resolve(&client).await.is_err());
+    client
+        .batch_execute(
+            "CREATE FUNCTION public.debug_probe(seed int) RETURNS int LANGUAGE plpgsql AS $$
 DECLARE n integer;
 BEGIN
     n := seed + 1;
     n := n * 2;
     RETURN n;
 END;
-$$").await.map_err(err)?;
+$$",
+        )
+        .await
+        .map_err(err)?;
     let row = target
-        .query(Targets.sql(), &[])
+        .query(&Targets.resolve(&target).await?, &[])
         .await
         .map_err(err)?
         .into_iter()
@@ -41,7 +58,8 @@ $$").await.map_err(err)?;
     let pid = row.get::<_, i32>("target_pid").to_string();
     let oid = row.get::<_, u32>("function_oid").to_string();
     let listen = Listen
-        .sql()
+        .resolve(&client)
+        .await?
         .replace(":function_oid", "$1")
         .replace(":target_pid", "$2");
     client
@@ -50,10 +68,19 @@ $$").await.map_err(err)?;
         .map_err(err)?;
     let call =
         tokio::spawn(async move { target.query_one("SELECT public.debug_probe(20)", &[]).await });
-    let location = client.query_one(Wait.sql(), &[]).await.map_err(err)?;
+    let location = client
+        .query_one(&Wait.resolve(&client).await?, &[])
+        .await
+        .map_err(err)?;
     assert_eq!(location.get::<_, u32>("func").to_string(), oid);
     let source = client
-        .query(&Source.sql().replace(":function_oid", "$1"), &[&oid])
+        .query(
+            &Source
+                .resolve(&client)
+                .await?
+                .replace(":function_oid", "$1"),
+            &[&oid],
+        )
         .await
         .map_err(err)?;
     let stop = source
@@ -62,45 +89,65 @@ $$").await.map_err(err)?;
         .ok_or("Missing return line")?
         .get::<_, i64>("line")
         .to_string();
-    let breakpoint = |command: dbunk_lib::backend::pg_debug::DebugCommand| {
-        command
-            .sql()
+    let breakpoint = |statement: String| {
+        statement
             .replace(":function_oid", "$1")
             .replace(":line", "$2")
     };
     assert!(client
-        .query_one(&breakpoint(Add), &[&oid, &stop])
+        .query_one(&breakpoint(Add.resolve(&client).await?), &[&oid, &stop])
         .await
         .map_err(err)?
         .get::<_, bool>(0));
     assert!(!client
-        .query(Breakpoints.sql(), &[])
-        .await
-        .map_err(err)?
-        .is_empty());
-    client.query_one(StepOver.sql(), &[]).await.map_err(err)?;
-    assert!(!client
-        .query(Stack.sql(), &[])
+        .query(&Breakpoints.resolve(&client).await?, &[])
         .await
         .map_err(err)?
         .is_empty());
     client
-        .query_one(&SelectFrame.sql().replace(":frame", "$1"), &[&"0"])
+        .query_one(&StepOver.resolve(&client).await?, &[])
         .await
         .map_err(err)?;
-    let vars = client.query(Variables.sql(), &[]).await.map_err(err)?;
+    assert!(!client
+        .query(&Stack.resolve(&client).await?, &[])
+        .await
+        .map_err(err)?
+        .is_empty());
+    client
+        .query_one(
+            &SelectFrame.resolve(&client).await?.replace(":frame", "$1"),
+            &[&"0"],
+        )
+        .await
+        .map_err(err)?;
+    let vars = client
+        .query(&Variables.resolve(&client).await?, &[])
+        .await
+        .map_err(err)?;
     assert!(vars.iter().any(
         |r| r.get::<_, &str>("name") == "n" && r.get::<_, Option<&str>>("value") == Some("21")
     ));
-    client.query_one(StepInto.sql(), &[]).await.map_err(err)?;
+    client
+        .query_one(&StepInto.resolve(&client).await?, &[])
+        .await
+        .map_err(err)?;
     assert!(client
-        .query_one(&breakpoint(Remove), &[&oid, &stop])
+        .query_one(&breakpoint(Remove.resolve(&client).await?), &[&oid, &stop])
         .await
         .map_err(err)?
         .get::<_, bool>(0));
     // pldebugger may signal end of target as a server exception.
-    let _ = client.query(Continue.sql(), &[]).await;
+    let _ = client.query(&Continue.resolve(&client).await?, &[]).await;
     let row = call.await.map_err(|e| e.to_string())?.map_err(err)?;
     assert_eq!(row.get::<_, i32>(0), 42);
+    if relocatable {
+        client
+            .batch_execute(
+                r#"CREATE SCHEMA relocated; ALTER EXTENSION pldbgapi SET SCHEMA relocated"#,
+            )
+            .await
+            .map_err(err)?;
+        assert!(Stack.resolve(&client).await.is_err());
+    }
     Ok(())
 }
