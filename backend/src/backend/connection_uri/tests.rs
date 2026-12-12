@@ -422,6 +422,138 @@ fn imported(text: &str) -> ParsedPostgresService {
     *settings
 }
 
+#[test]
+fn uri_authorities_support_shared_or_positional_ports_without_decoding_delimiters() {
+    let shared = parse_postgres_uri("postgresql://%64b%2D1,db-2,[::1]/app?port=6432").unwrap();
+    assert_eq!((shared.host.as_str(), shared.port), ("db-1", 6432));
+    assert_eq!(
+        shared.alternate_hosts.as_deref(),
+        Some("db-2:6432,[::1]:6432")
+    );
+    let split = parse_postgres_uri("postgresql://a,b,[::1]/db?port=6000,,6002").unwrap();
+    assert_eq!(split.port, 6000);
+    assert_eq!(split.alternate_hosts.as_deref(), Some("b:5432,[::1]:6002"));
+    let escaped = imported("postgresql://%64b:%36%34%33%32/db?sslcertmode=disable");
+    assert_eq!((escaped.host.as_str(), escaped.port), ("db", 6432));
+    for input in [
+        "postgresql://a,b,c/db?port=6000,6001",
+        "postgresql://a,b:6432/db?port=6000,",
+        "postgresql://a%2Cb/db",
+        "postgresql://a%2Cb/db?sslcertmode=disable",
+        "postgresql://a%3A6000/db",
+        "postgresql://a%40b/db",
+    ] {
+        assert!(parse_postgres_connection(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn paired_hostaddr_lists_preserve_a_shared_tls_identity_and_per_peer_ports() {
+    for settings in [
+        imported("host=db.test,db.test hostaddr=192.0.2.1,2001:db8::2 port=5433,6000 sslmode=verify-full"),
+        imported("postgresql://db.test:5433,db.test:6000/db?hostaddr=192.0.2.1,2001:db8::2&sslmode=verify-full"),
+        parse_postgres_service("[ha]\nhost=db.test,db.test\nhostaddr=192.0.2.1,2001:db8::2\nport=5433,6000\nsslmode=verify-full", "ha").unwrap(),
+    ] {
+        assert_eq!(settings.host, "192.0.2.1");
+        assert_eq!(settings.port, 5433);
+        assert_eq!(settings.driver_options.alternate_hosts.as_deref(), Some("[2001:db8::2]:6000"));
+        assert_eq!(settings.tls.server_name.as_deref(), Some("db.test"));
+        assert_eq!(settings.tls.mode, DevelopmentTlsMode::VerifyFull);
+    }
+    for input in [
+        "host=a,b hostaddr=192.0.2.1,192.0.2.2 sslmode=verify-full",
+        "host=a,a hostaddr=192.0.2.1,192.0.2.2 sslmode=allow",
+        "host=a,a hostaddr=192.0.2.1,backup",
+        "host=a hostaddr=192.0.2.1,192.0.2.2",
+        "host=a,a hostaddr=192.0.2.1",
+    ] {
+        assert!(parse_postgres_connection(input).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn scram_requires_binding_and_unsupported_transport_options_fail_without_echo() {
+    let pg = imported("postgresql://ops@db/data?require_auth=scram-sha-256&channel_binding=require&sslcertmode=disable&replication=false");
+    assert_eq!(
+        pg.driver_options.channel_binding.as_deref(),
+        Some("require")
+    );
+    assert!(pg.driver_options.kerberos_service.is_none());
+    assert!(pg.tls.client_cert_path.is_none());
+    for input in [
+        "host=db require_auth=scram-sha-256",
+        "host=db require_auth=scram-sha-256 channel_binding=prefer",
+        "host=db require_auth=md5,scram-sha-256 channel_binding=require",
+        "host=db sslcertmode=disable sslcert=/SECRET sslkey=/key",
+        "host=db sslcertmode=require",
+        "postgresql://db?require_auth=SECRET",
+        "postgresql://db?replication=database",
+        "postgresql://db?tcp_user_timeout=SECRET",
+        "postgresql://db?keepalives_count=SECRET",
+        "postgresql://db?krbsrvname=SECRET",
+        "postgresql://db?gssdelegation=1",
+    ] {
+        assert!(!parse_postgres_connection(input)
+            .unwrap_err()
+            .contains("SECRET"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn kerberos_requires_explicit_verification_and_binds_the_service_to_its_target() {
+    let pg = imported(
+        "postgresql://ops@db.test/data?require_auth=gss&sslmode=verify-full&gssdelegation=0",
+    );
+    assert_eq!(
+        pg.driver_options.kerberos_service.as_deref(),
+        Some("postgres")
+    );
+    let base = "[prod]\nhost=db.test\nuser=ops\ndbname=data\nsslmode=verify-full\nrequire_auth=gss\nkrbsrvname=pg_prod";
+    let selected = parse_postgres_service(base, "prod").unwrap();
+    assert_eq!(
+        selected.driver_options.kerberos_service.as_deref(),
+        Some("pg_prod")
+    );
+    for option in [
+        "host=other.test",
+        "port=5433",
+        "user=other",
+        "dbname=other",
+        "krbsrvname=other",
+        "sslmode=prefer",
+        "require_auth=scram-sha-256 channel_binding=require",
+    ] {
+        let PostgresImport::Service(req) =
+            parse_postgres_connection(&format!("service=prod {option}")).unwrap()
+        else {
+            panic!("expected service request");
+        };
+        assert!(req.resolve(base).is_err(), "{option}");
+    }
+}
+
+#[test]
+fn kerberos_rejects_ambiguous_login_and_peer_settings() {
+    for attrs in [
+        "host=db.test",
+        "host=192.0.2.1 sslmode=verify-full",
+        "host=db.test,db2.test sslmode=verify-full",
+        "host=db.test hostaddr=192.0.2.1 sslmode=verify-full",
+        "host=db.test sslmode=verify-full password=SECRET",
+        "host=db.test sslmode=verify-full passfile=/SECRET",
+        "host=db.test sslmode=verify-full sslcert=/SECRET sslkey=/key",
+        "host=db.test sslmode=verify-full krbsrvname=SECRET/host",
+        "host=db.test sslmode=verify-full channel_binding=require",
+        "host=db.test sslmode=verify-full gssencmode=require",
+    ] {
+        let text = format!("require_auth=gss user=ops dbname=data {attrs}");
+        assert!(!parse_postgres_connection(&text)
+            .unwrap_err()
+            .contains("SECRET"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn passfile_is_a_path_only_prefill_and_never_an_exported_credential() {

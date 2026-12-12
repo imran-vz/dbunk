@@ -88,11 +88,16 @@ impl Parameters {
         mut base: HashMap<&'a str, &'a str>,
     ) -> Result<ParsedPostgresService, String> {
         // A pasted endpoint or verifier must never redirect a service's
-        // password/client certificate or weaken a verification requirement.
-        let bound_file = base.contains_key("passfile")
-            || (!base.is_empty() && self.values.contains_key("passfile"));
-        let has_identity = base.contains_key("password")
-            || base.contains_key("passfile")
+        // password, client certificate or ticket or weaken verification.
+        let local_identity = base.contains_key("passfile")
+            || base.get("require_auth") == Some(&"gss")
+            || base.contains_key("krbsrvname");
+        let bound_login = local_identity
+            || (!base.is_empty()
+                && (self.values.contains_key("passfile")
+                    || self.values.get("require_auth").is_some_and(|v| v == "gss")));
+        let has_identity = local_identity
+            || base.contains_key("password")
             || base.contains_key("sslcert")
             || base.contains_key("sslkey");
         for (key, value) in &self.values {
@@ -107,12 +112,19 @@ impl Parameters {
                     | "sslrootcert"
                     | "sslcert"
                     | "sslkey"
+                    | "sslcertmode"
+                    | "require_auth"
+                    | "krbsrvname"
+                    | "gssdelegation"
+                    | "gsslib"
+                    | "gssencmode"
                     | "channel_binding"
             );
             let destination = matches!(key, "host" | "hostaddr" | "port" | "user");
             let default_port = key == "port" && previous.is_none() && value == "5432";
             let changed = previous != Some(value.as_str()) && !default_port;
-            let protected = if bound_file && (destination || matches!(key, "dbname" | "password")) {
+            let protected = if bound_login && (destination || matches!(key, "dbname" | "password"))
+            {
                 true
             } else if key == "options" {
                 previous.is_some()
@@ -181,14 +193,33 @@ pub fn parse_postgres_connection(input: &str) -> Result<PostgresImport, String> 
         if uri.ignored_params.iter().any(|name| {
             let key = name.to_ascii_lowercase();
             [
-                "ssl", "gss", "krb", "auth", "require", "channel", "socket", "oauth", "service",
-                "pass", "options",
+                "ssl",
+                "gss",
+                "krb",
+                "kerberos",
+                "auth",
+                "require",
+                "channel",
+                "socket",
+                "oauth",
+                "service",
+                "pass",
+                "options",
+                "tcp",
+                "keepalive",
+                "replication",
+                "scram",
+                "host",
+                "port",
+                "connect_timeout",
+                "load_balance",
+                "target_session",
             ]
             .into_iter()
             .any(|prefix| key.starts_with(prefix))
         }) {
             return Err(
-                "Unsupported security, credential or service option in the PostgreSQL URI".into(),
+                "Unsupported security, transport or service option in the PostgreSQL URI".into(),
             );
         }
         return Ok(PostgresImport::Uri(Box::new(uri)));
@@ -253,6 +284,11 @@ fn extended_uri(input: &str) -> Result<Option<Parameters>, String> {
                 | "client_encoding"
                 | "requiressl"
                 | "gssencmode"
+                | "gssdelegation"
+                | "gsslib"
+                | "krbsrvname"
+                | "require_auth"
+                | "replication"
                 | "sslsni"
                 | "sslcompression"
                 | "sslnegotiation"

@@ -3,6 +3,16 @@ use super::*;
 use dbunk_lib::backend::connection_uri::{ParsedPostgresService, PostgresImport, ServiceRequest};
 use gpui::EntityInputHandler;
 
+/// Pasted settings alone never authorize a system ticket. A subsequent
+/// non-Kerberos import also clears the previous service name.
+fn imported_ticket(selected: bool, service: Option<&str>) -> Result<bool, &'static str> {
+    match (selected, service) {
+        (false, Some(_)) => Err("Select Kerberos ticket before importing this connection"),
+        (_, None) => Ok(false),
+        (true, Some(_)) => Ok(true),
+    }
+}
+
 // Decide before replacing any fields, including credentials. Never carry a
 // plaintext-first choice across imports unless the new profile requests it.
 fn imported_tls(
@@ -123,7 +133,10 @@ impl Form {
             Some(parsed.tls.mode),
             parsed.tls_defaulted,
         )?;
-        self.toggles.pg_ticket = false;
+        self.toggles.pg_ticket = imported_ticket(
+            self.toggles.pg_ticket,
+            parsed.driver_options.kerberos_service.as_deref(),
+        )?;
         // A pasted path is not consent to read a local credential file.
         self.toggles.pg_passfile = false;
         self.read_only |= parsed.read_only;
@@ -145,6 +158,12 @@ impl Form {
             ("server-name", parsed.tls.server_name.unwrap_or_default()),
             ("pg-hosts", options.alternate_hosts.unwrap_or_default()),
             ("pg-passfile", options.passfile.unwrap_or_default()),
+            (
+                "pg-kerberos",
+                options
+                    .kerberos_service
+                    .unwrap_or_else(|| "postgres".into()),
+            ),
             (
                 "pg-negotiation",
                 options.ssl_negotiation.unwrap_or_default(),
@@ -298,6 +317,7 @@ impl Form {
             ("pg-balance", parsed.load_balance_hosts.unwrap_or_default()),
             ("pg-hosts", parsed.alternate_hosts.unwrap_or_default()),
             ("pg-passfile", String::new()),
+            ("pg-kerberos", "postgres".into()),
             ("pg-negotiation", parsed.ssl_negotiation.unwrap_or_default()),
             ("port", parsed.port.to_string()),
             ("database", parsed.database),
@@ -373,7 +393,15 @@ impl Form {
 
 #[cfg(test)]
 mod tests {
-    use super::{DevelopmentTlsMode::*, imported_tls};
+    use super::{DevelopmentTlsMode::*, imported_ticket, imported_tls};
+
+    #[test]
+    fn only_explicit_ticket_consent_and_a_ticket_profile_enable_kerberos() {
+        assert!(imported_ticket(false, Some("postgres")).is_err());
+        assert!(imported_ticket(true, Some("postgres")).unwrap());
+        assert!(!imported_ticket(true, None).unwrap());
+        assert!(!imported_ticket(false, None).unwrap());
+    }
 
     #[test]
     fn plaintext_first_is_explicit_and_cannot_override_required_tls() {

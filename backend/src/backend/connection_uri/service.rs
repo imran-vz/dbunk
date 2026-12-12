@@ -127,6 +127,8 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "sslrootcert"
             | "sslcert"
             | "sslkey"
+            | "krbsrvname"
+            | "require_auth"
             | "target_session_attrs"
             | "load_balance_hosts"
             | "channel_binding"
@@ -142,9 +144,12 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
         ("sslnegotiation", "postgres" | "direct")
         | ("sslsni", "1")
         | ("gssencmode", "disable")
+        | ("gssdelegation", "0")
+        | ("gsslib", "gssapi")
         | ("sslcompression", "0")
         | ("ssl_min_protocol_version", "TLSv1.2")
-        | ("sslcertmode", "allow") => Ok(()),
+        | ("sslcertmode", "allow" | "disable")
+        | ("replication", "0" | "false" | "off" | "no") => Ok(()),
         ("client_encoding", name)
             if name.eq_ignore_ascii_case("UTF8") || name.eq_ignore_ascii_case("UTF-8") =>
         {
@@ -220,6 +225,9 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
     if client_cert_path.is_some() != client_key_path.is_some() {
         return Err("Specify both sslcert and sslkey".into());
     }
+    if values.get("sslcertmode") == Some(&"disable") && client_cert_path.is_some() {
+        return Err("Remove sslcert and sslkey when sslcertmode is disabled".into());
+    }
     if mode == Disable && client_cert_path.is_some() {
         return Err("Enable TLS to use client certificates".into());
     }
@@ -249,22 +257,104 @@ pub fn parse_postgres_service(
     parse_options(&section(contents, service)?)
 }
 
+/// The native driver can use the original name of each peer or one TLS
+/// identity shared by all of them. It cannot pair unrelated names and IPs.
+fn bind_addresses(
+    tls: &mut DevelopmentTlsOptions,
+    names: &str,
+    addresses: &str,
+) -> Result<(), String> {
+    let mut hosts = names.split(',').map(str::trim);
+    let host = hosts.next().unwrap_or_default();
+    validate_host(host).map_err(|_| "Invalid PostgreSQL TLS hostname")?;
+    if names.split(',').count() != addresses.split(',').count() {
+        return Err("Supply one host for every PostgreSQL hostaddr".into());
+    }
+    if names
+        .split(',')
+        .map(str::trim)
+        .eq(addresses.split(',').map(str::trim))
+    {
+        return Ok(());
+    }
+    if hosts.any(|other| other != host) {
+        return Err(
+            "PostgreSQL hostaddr lists require the same TLS hostname for each address".into(),
+        );
+    }
+    match tls.mode {
+        DevelopmentTlsMode::Allow => {
+            return Err(super::UriError::ConflictingAllowOptions.to_string())
+        }
+        DevelopmentTlsMode::Disable => {}
+        _ => tls.server_name = Some(host.into()),
+    }
+    Ok(())
+}
+
+/// Never turn an authentication requirement into a preference. A required
+/// binding forces SCRAM-SHA-256-PLUS, including on a routed connection.
+fn authentication(
+    parsed: &ParsedPostgresService,
+    values: &HashMap<&str, &str>,
+) -> Result<Option<String>, String> {
+    let service = values.get("krbsrvname").copied();
+    let required = values.get("require_auth").copied();
+    if service.is_some() && required != Some("gss") {
+        return Err("Specify require_auth=gss to import a Kerberos service name".into());
+    }
+    match required {
+        None => return Ok(None),
+        Some("scram-sha-256")
+            if parsed.driver_options.channel_binding.as_deref() == Some("require") =>
+        {
+            return Ok(None)
+        }
+        Some("scram-sha-256") => {
+            return Err("Importing require_auth=scram-sha-256 needs channel_binding=require".into())
+        }
+        Some("gss") => {}
+        _ => return Err("Unsupported PostgreSQL require_auth setting".into()),
+    }
+    let service = service.unwrap_or("postgres").to_owned();
+    crate::postgres::connect_spec::validate_driver_options(&crate::PgDriverOptions {
+        kerberos_service: Some(service.clone()),
+        passfile: parsed.driver_options.passfile.clone(),
+        alternate_hosts: parsed.driver_options.alternate_hosts.clone(),
+        channel_binding: parsed.driver_options.channel_binding.clone(),
+        ..Default::default()
+    })?;
+    let host = parsed.host.as_str();
+    if parsed.tls.mode != DevelopmentTlsMode::VerifyFull
+        || values.contains_key("hostaddr")
+        || !host.contains('.')
+        || host.ends_with('.')
+        || host.contains('_')
+        || !matches!(
+            rustls_pki_types::ServerName::try_from(host),
+            Ok(rustls_pki_types::ServerName::DnsName(_))
+        )
+    {
+        return Err("PostgreSQL Kerberos needs verify-full and one fully qualified DNS name without hostaddr".into());
+    }
+    if parsed.user.trim().is_empty()
+        || parsed.password.is_some()
+        || parsed.tls.client_cert_path.is_some()
+    {
+        return Err(
+            "PostgreSQL Kerberos needs a username without a password or client certificate".into(),
+        );
+    }
+    Ok(Some(service))
+}
+
 pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgresService, String> {
     let get = |key: &str| values.get(key).copied();
     let mut tls = transport(values)?;
     let hosts = get("host");
     let addresses = get("hostaddr");
     if let (Some(host), Some(addr)) = (hosts, addresses) {
-        if host.contains(',') || addr.contains(',') {
-            return Err("Pair host with hostaddr for a single endpoint only".into());
-        }
-        validate_host(host).map_err(|_| "Invalid PostgreSQL TLS hostname")?;
-        if host != addr && tls.mode == DevelopmentTlsMode::Allow {
-            return Err(super::UriError::ConflictingAllowOptions.to_string());
-        }
-        if host != addr && tls.mode != DevelopmentTlsMode::Disable {
-            tls.server_name = Some(host.into());
-        }
+        bind_addresses(&mut tls, host, addr)?;
     }
     let endpoints = addresses
         .or(hosts)
@@ -380,6 +470,7 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             ..Default::default()
         },
     };
+    parsed.driver_options.kerberos_service = authentication(&parsed, values)?;
     if let Some(options) = get("options") {
         session_options(options, &mut parsed)?;
     }

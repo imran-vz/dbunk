@@ -598,15 +598,19 @@ fn parse_port(value: &str) -> Result<u16, UriError> {
         .ok_or(UriError::InvalidPort)
 }
 
-/// Service files and host=/port= query parameters share libpq's list form.
-fn parse_host_list(hosts: &str, ports: Option<&str>) -> Result<Endpoints, UriError> {
-    let count = hosts.split(',').count();
+/// A single port applies to every host. In a list, empty entries use 5432.
+fn port_list(count: usize, ports: Option<&str>) -> Result<impl Iterator<Item = &str>, UriError> {
     let ports = ports.unwrap_or("");
     let port_count = ports.split(',').count();
     if count > 9 || (port_count != 1 && port_count != count) {
         return Err(UriError::InvalidDriverOption);
     }
-    let ports = ports.split(',').map(str::trim).cycle();
+    Ok(ports.split(',').map(str::trim).cycle())
+}
+
+/// Service files and host=/port= query parameters share libpq's list form.
+fn parse_host_list(hosts: &str, ports: Option<&str>) -> Result<Endpoints, UriError> {
+    let ports = port_list(hosts.split(',').count(), ports)?;
     collect_endpoints(
         hosts
             .split(',')
@@ -624,13 +628,12 @@ fn parse_host_list(hosts: &str, ports: Option<&str>) -> Result<Endpoints, UriErr
 }
 
 fn parse_authorities(authority: &str, query_port: Option<&str>) -> Result<Endpoints, UriError> {
-    if authority.split(',').count() > 9 || (query_port.is_some() && authority.contains(',')) {
-        return Err(UriError::InvalidDriverOption);
-    }
+    let ports = port_list(authority.split(',').count(), query_port)?;
     collect_endpoints(
         authority
             .split(',')
-            .map(|item| parse_authority(item, query_port)),
+            .zip(ports)
+            .map(|(item, port)| parse_authority(item, query_port.map(|_| port))),
     )
 }
 
@@ -691,17 +694,12 @@ fn parse_authority(value: &str, query_port: Option<&str>) -> Result<(String, u16
     if port.is_some() && query_port.is_some() {
         return Err(UriError::InvalidDriverOption);
     }
-    let port = port
-        .or(query_port)
-        .map(parse_port)
-        .transpose()?
-        .unwrap_or(5432);
-    let host = if host.starts_with("%2F") || host.starts_with("%2f") {
-        decode_component(host)?
-    } else {
-        host.to_owned()
+    let port = match (port, query_port) {
+        (Some(explicit), _) => parse_port(&decode_component(explicit)?)?,
+        (_, Some(query)) if !query.is_empty() => parse_port(query)?,
+        _ => 5432,
     };
-    Ok((host, port))
+    Ok((decode_component(host)?, port))
 }
 
 fn validate_host(host: &str) -> Result<(), UriError> {
