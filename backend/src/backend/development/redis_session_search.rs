@@ -3,6 +3,9 @@
 use super::RedisSession;
 use redis::Value;
 
+#[path = "redis_session_aggregate.rs"]
+mod aggregate;
+
 const SYNTAX: &str = "Use FT.SEARCH index query NOCONTENT LIMIT offset count with optional SORTBY, TIMEOUT, PARAMS and DIALECT";
 const PAGE: &str = "Use a search offset up to 1000000 and a count up to 200";
 const PARAMS: &str = "Use PARAMS with 1 to 64 name/value pairs and DIALECT 2, 3 or 4";
@@ -13,6 +16,9 @@ const MAX_COUNT: usize = 200;
 pub(super) enum Read {
     Indexes,
     Info,
+    Aggregate {
+        count: usize,
+    },
     Search {
         at: usize,
         offset: usize,
@@ -39,7 +45,8 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
         };
     }
     let info = head.eq_ignore_ascii_case(b"FT.INFO");
-    if !info && !head.eq_ignore_ascii_case(b"FT.SEARCH") {
+    let aggregate = head.eq_ignore_ascii_case(b"FT.AGGREGATE");
+    if !info && !aggregate && !head.eq_ignore_ascii_case(b"FT.SEARCH") {
         return Ok(None);
     }
     if !tokens
@@ -55,10 +62,12 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
             Err("Use FT.INFO index")
         };
     }
+    let syntax = if aggregate { aggregate::SYNTAX } else { SYNTAX };
     if tokens.get(2).is_none_or(Vec::is_empty) {
-        return Err(SYNTAX);
+        return Err(syntax);
     }
     let mut no_content = false;
+    let mut grouped = false;
     let mut limit = None;
     let mut dialect = None;
     let mut params = false;
@@ -67,21 +76,29 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
     let mut i = 3;
     while let Some(option) = tokens.get(i) {
         i += 1;
-        let value = |pos: usize| tokens.get(pos).ok_or(SYNTAX);
-        if option.eq_ignore_ascii_case(b"NOCONTENT") && !no_content {
+        let value = |pos: usize| tokens.get(pos).ok_or(syntax);
+        if option.eq_ignore_ascii_case(b"GROUPBY") && aggregate && !grouped && limit.is_none() {
+            i = aggregate::pipeline(tokens, i)?;
+            grouped = true;
+        } else if option.eq_ignore_ascii_case(b"NOCONTENT") && !aggregate && !no_content {
             no_content = true;
         } else if option.eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
-            let offset = number(value(i)?).filter(|&n| n <= MAX_OFFSET).ok_or(PAGE)?;
-            let count = number(value(i + 1)?)
-                .filter(|&n| n <= MAX_COUNT)
-                .ok_or(PAGE)?;
-            limit = Some(Read::Search {
-                at: i,
-                offset,
-                count,
+            let page = if aggregate { aggregate::PAGE } else { PAGE };
+            let offset = number(value(i)?).ok_or(page)?;
+            let count = number(value(i + 1)?).ok_or(page)?;
+            limit = Some(if aggregate {
+                aggregate::page(offset, count)?
+            } else if offset > MAX_OFFSET || count > MAX_COUNT {
+                return Err(PAGE);
+            } else {
+                Read::Search {
+                    at: i,
+                    offset,
+                    count,
+                }
             });
             i += 2;
-        } else if option.eq_ignore_ascii_case(b"SORTBY") && !sort {
+        } else if option.eq_ignore_ascii_case(b"SORTBY") && !aggregate && !sort {
             if value(i)?.is_empty() {
                 return Err(SYNTAX);
             }
@@ -112,7 +129,7 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
             dialect = Some(
                 number(value(i)?)
                     .filter(|n| (1..=4).contains(n))
-                    .ok_or(SYNTAX)?,
+                    .ok_or(syntax)?,
             );
             i += 1;
         } else if option.eq_ignore_ascii_case(b"TIMEOUT") && !timeout {
@@ -122,16 +139,16 @@ pub(super) fn parse(tokens: &[Vec<u8>]) -> Result<Option<Read>, &'static str> {
             timeout = true;
             i += 1;
         } else {
-            return Err(SYNTAX);
+            return Err(syntax);
         }
     }
     if params && dialect.unwrap_or(1) < 2 {
         return Err(PARAMS);
     }
-    if !no_content {
-        return Err(SYNTAX);
+    if !(no_content || grouped && timeout) {
+        return Err(syntax);
     }
-    limit.map(Some).ok_or(SYNTAX)
+    limit.map(Some).ok_or(syntax)
 }
 
 impl RedisSession {
@@ -184,10 +201,14 @@ fn pair(map: &mut Vec<(Value, Value)>, name: &str) -> Option<Value> {
 /// include partial-result warnings. Never present a warned page as complete.
 impl Read {
     pub(super) fn normalize(self, reply: Value) -> Result<Value, &'static str> {
-        let Self::Search { count, .. } = self else {
-            return Ok(reply);
+        let count = match self {
+            Self::Search { count, .. } | Self::Aggregate { count } => count,
+            _ => return Ok(reply),
         };
         let values = match reply {
+            Value::Array(values) if matches!(self, Self::Aggregate { .. }) => {
+                return aggregate::resp2(values, count);
+            }
             Value::Array(values) => values,
             Value::Map(mut map) => {
                 for name in ["error", "warning", "warnings"] {
@@ -204,6 +225,9 @@ impl Read {
                 };
                 if results.len() > count {
                     return Err(INVALID);
+                }
+                if matches!(self, Self::Aggregate { .. }) {
+                    return aggregate::resp3(results);
                 }
                 let mut values = Vec::with_capacity(results.len() + 1);
                 values.push(total);
@@ -254,6 +278,8 @@ mod tests {
             "FT.INFO pets",
             "FT.SEARCH pets * NOCONTENT LIMIT 0 0",
             "FT.SEARCH pets @name:$n NOCONTENT SORTBY age ASC TIMEOUT 2000 LIMIT 1 200 PARAMS 2 n Spot DIALECT 2",
+            "FT.AGGREGATE pets @name:$n TIMEOUT 2000 GROUPBY 0 REDUCE COUNT 0 AS n REDUCE SUM 1 @age AS years LIMIT 0 1 PARAMS 2 n WITHCURSOR DIALECT 2",
+            "ft.aggregate pets * timeout 1 groupby 1 @color reduce avg 1 @age as mean sortby 2 @mean DESC MAX 100 LIMIT 0 64",
         ] {
             assert_eq!(admit(&words(command),false,readonly,false), None, "{command}");
             assert!(matches!(admit(&words(command),false,readonly,true), Some(RedisConsoleOutcome::Refused { .. })));
@@ -272,6 +298,17 @@ mod tests {
             "FT.SEARCH pets * NOCONTENT LIMIT 0 1 PARAMS 2 x y",
             "FT.SEARCH pets * NOCONTENT LIMIT 0 1 PARAMS 3 x y z DIALECT 2",
             "FT.SEARCH pets * NOCONTENT LIMIT 0 1 RETURN 1 secret",
+            "FT.AGGREGATE pets * GROUPBY 0 REDUCE COUNT 0 AS n LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS n LIMIT 0 65",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS n LIMIT 0 1 WITHCURSOR",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS n LIMIT 0 1 LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE TOLIST 1 @name AS n LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE SUM 2 @age LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS n SORTBY 2 @n LIMIT 0 1",
+            "FT.AGGREGATE pets * TIMEOUT 20 GROUPBY 0 REDUCE COUNT 0 AS n PARAMS 2 key LIMIT DIALECT 2",
+            "FT.AGGREGATE pets * TIMEOUT 20 LIMIT 0 1 GROUPBY 0 REDUCE COUNT 0 AS n",
+            "FT.AGGREGATE pets * TIMEOUT 20 NOCONTENT LIMIT 0 1",
         ] {
             assert!(
                 matches!(
@@ -281,6 +318,46 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn aggregate_rows_exclude_undefined_totals_and_reject_partial_results() {
+        let read = || Read::Aggregate { count: 1 };
+        let name = Value::BulkString(b"n".to_vec());
+        let count = Value::BulkString(b"5".to_vec());
+        let row = Value::Array(vec![name.clone(), count.clone()]);
+        let resp2 = Value::Array(vec![Value::Int(0), row.clone()]);
+        assert_eq!(
+            read().normalize(resp2).unwrap(),
+            Value::Array(vec![row.clone()])
+        );
+        assert!(read()
+            .normalize(Value::Array(vec![Value::Int(1), row.clone(), row]))
+            .is_err());
+        let attrs = Value::Map(vec![(name, count)]);
+        let resp3 = |warnings| {
+            Value::Map(vec![
+                (Value::SimpleString("total_results".into()), Value::Int(1)),
+                (
+                    Value::SimpleString("results".into()),
+                    Value::Array(vec![Value::Map(vec![(
+                        Value::SimpleString("extra_attributes".into()),
+                        attrs.clone(),
+                    )])]),
+                ),
+                (
+                    Value::SimpleString("warning".into()),
+                    Value::Array(warnings),
+                ),
+            ])
+        };
+        assert_eq!(
+            read().normalize(resp3(vec![])).unwrap(),
+            Value::Array(vec![attrs.clone()])
+        );
+        assert!(read()
+            .normalize(resp3(vec![Value::SimpleString("timeout".into())]))
+            .is_err());
     }
 
     #[test]

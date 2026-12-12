@@ -46,12 +46,12 @@ const READ_SCRIPTS: &[&str] = &["EVAL_RO", "EVALSHA_RO", "FCALL_RO"];
 
 /// Single-key module reads with fixed-size replies or at most one scalar
 /// per argument. The console caps the argument count before classification.
-/// Range reads additionally require a bounded COUNT below. Deliberately
+/// Range and suggestion reads require bounded counts below. Deliberately
 /// exclude TS.MRANGE, TS.INFO (labels/rules), TOPK.LIST and dump commands.
 #[rustfmt::skip]
 pub(crate) fn single_key_module_read(head: &str) -> bool {
     matches!(head,
-        "TS.GET" | "TS.RANGE" | "TS.REVRANGE"
+        "TS.GET" | "TS.RANGE" | "TS.REVRANGE" | "FT.SUGLEN" | "FT.SUGGET"
         | "BF.INFO" | "BF.CARD" | "BF.EXISTS" | "BF.MEXISTS"
         | "CF.INFO" | "CF.COUNT" | "CF.EXISTS" | "CF.MEXISTS"
         | "CMS.INFO" | "CMS.QUERY"
@@ -60,6 +60,41 @@ pub(crate) fn single_key_module_read(head: &str) -> bool {
         | "TDIGEST.CDF" | "TDIGEST.RANK" | "TDIGEST.REVRANK" | "TDIGEST.BYRANK"
         | "TDIGEST.BYREVRANK" | "TDIGEST.TRIMMED_MEAN"
     )
+}
+
+/// The dictionary key and prefix can themselves be option names. Do not
+/// request arbitrary payloads, or trust an implicit limit or duplicate MAX.
+fn bounded_suggestions(tokens: &[String]) -> bool {
+    let [_, _, prefix, options @ ..] = tokens else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut options = options;
+    let (mut fuzzy, mut scores, mut max) = (false, false, false);
+    while let Some((option, rest)) = options.split_first() {
+        options = rest;
+        if option.eq_ignore_ascii_case("FUZZY") && !fuzzy {
+            fuzzy = true;
+        } else if option.eq_ignore_ascii_case("WITHSCORES") && !scores {
+            scores = true;
+        } else if option.eq_ignore_ascii_case("MAX") && !max {
+            let Some((count, rest)) = options.split_first() else {
+                return false;
+            };
+            if !count.bytes().all(|b| b.is_ascii_digit())
+                || !matches!(count.parse::<u8>(), Ok(1..=10))
+            {
+                return false;
+            }
+            max = true;
+            options = rest;
+        } else {
+            return false;
+        }
+    }
+    max
 }
 
 /// Skip the key and timestamps. A COUNT following AGGREGATION is a
@@ -170,7 +205,25 @@ pub fn classify(tokens: &[String]) -> ConsoleCommand {
     if READ_COMMANDS.contains(&head.as_str()) {
         return ConsoleCommand::Read;
     }
+    if first.eq_ignore_ascii_case("JSON.DEBUG")
+        && tokens
+            .get(1)
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("MEMORY"))
+    {
+        return if tokens.len() == 3
+            || (tokens.len() == 4 && matches!(tokens[3].as_str(), "." | "$"))
+        {
+            ConsoleCommand::Read
+        } else {
+            ConsoleCommand::Refused("Use JSON.DEBUG MEMORY key for the whole document".into())
+        };
+    }
     if first.is_ascii() && single_key_module_read(&head) {
+        if head == "FT.SUGGET" && !bounded_suggestions(tokens) {
+            return ConsoleCommand::Refused(
+                "Use FT.SUGGET key prefix MAX 1 to 10 with optional FUZZY and WITHSCORES".into(),
+            );
+        }
         if matches!(head.as_str(), "TS.RANGE" | "TS.REVRANGE") && !bounded_samples(tokens) {
             return ConsoleCommand::Refused(format!(
                 "{head} needs one COUNT from 1 to 10000 to limit the sample reply"
@@ -234,6 +287,10 @@ mod tests {
             "TOPK.INFO top",
             "TDIGEST.QUANTILE latencies 0.5 0.99",
             "TS.GET metrics LATEST",
+            "JSON.DEBUG MEMORY profile",
+            "json.debug memory key $",
+            "FT.SUGLEN completions",
+            "ft.sugget max MAX FUZZY MAX 10 WITHSCORES",
             "TS.REVRANGE count - + count 1",
             "TS.RANGE k - + FILTER_BY_VALUE 1 2 COUNT 100 AGGREGATION COUNT 1000",
         ] {
@@ -243,6 +300,9 @@ mod tests {
             "TS.ADD k * 42",
             "TS.MRANGE - + COUNT 1 FILTER a=b",
             "TS.INFO k DEBUG",
+            "JSON.DEBUG OTHER key",
+            "FT.SUGADD names Sample 1",
+            "FT.SUGDEL names Sample",
             "BF.ADD f a",
             "CF.DEL f a",
             "CMS.INCRBY c a 1",
@@ -255,6 +315,12 @@ mod tests {
         }
         for text in [
             "TS.REVRANGE COUNT 1 +",
+            "JSON.DEBUG MEMORY profile $..*",
+            "FT.SUGGET key MAX",
+            "FT.SUGGET key p MAX 0",
+            "FT.SUGGET key p MAX 11",
+            "FT.SUGGET key p MAX 1 MAX 2",
+            "FT.SUGGET key p WITHPAYLOADS MAX 1",
             "TS.RANGE COUNT 1000000 + COUNT 1",
             "TS.RANGE k - + REDUCE COUNT 1",
             "TS.RANGE k - + COUNT\0 1000000 COUNT 1",

@@ -180,6 +180,7 @@ pub(crate) fn target(head: &str, args: &[Vec<u8>]) -> Result<Target, &'static st
         | "MULTI" | "EXEC" | "DISCARD" | "UNWATCH" => Ok(Target::Node),
         "OBJECT" if sub() != "HELP" => one(2),
         "MEMORY" if sub() == "USAGE" => one(2),
+        "JSON.DEBUG" if sub() == "MEMORY" => one(2),
         "XINFO" | "XGROUP" if sub() != "HELP" => one(2),
         // Never turn a cluster-wide administrative write into a successful
         // partial operation on a single primary.
@@ -402,6 +403,9 @@ mod tests {
             "CMS.QUERY foo a b c",
             "BF.MEXISTS foo bar baz",
             "TDIGEST.INFO foo",
+            "FT.SUGGET foo other MAX 3 WITHSCORES",
+            "FT.SUGLEN foo",
+            "JSON.DEBUG MEMORY foo $",
         ] {
             assert_eq!(route(input), Ok(Target::Slot(slot(b"foo"))), "{input}");
         }
