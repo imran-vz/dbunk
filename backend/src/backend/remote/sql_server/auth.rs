@@ -92,8 +92,8 @@ fn worker(gateway: &str, host: &str, port: u16) -> bool {
 }
 
 async fn login(config: Config, tcp: TcpStream) -> Result<Socket, Error> {
-    // The driver's native trust-store loader can panic on an empty store.
-    // Never retry or include the driver configuration in the failure.
+    // Contain driver panics on malformed login frames. Never retry or
+    // include the driver configuration in the failure.
     AssertUnwindSafe(tiberius::Client::connect(config, tcp.compat_write()))
         .catch_unwind()
         .await

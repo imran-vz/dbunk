@@ -8,7 +8,7 @@ mod browser;
 mod managed;
 mod values;
 
-use std::{io::Write, panic::AssertUnwindSafe};
+use std::panic::AssertUnwindSafe;
 
 use futures_util::{FutureExt, TryStreamExt};
 use rustls_pki_types::{pem::PemObject, CertificateDer};
@@ -25,32 +25,25 @@ type Socket = tiberius::Client<Compat<TcpStream>>;
 
 pub(super) struct Client(Option<Box<Socket>>);
 
-/// Tiberius reads only from a path and accepts a single custom root in place
-/// of the system roots. Give it a private snapshot of the checked certificate
-/// so a second open cannot follow a changed symlink or read an unbounded file.
-fn ca_snapshot(path: &str) -> Result<tempfile::NamedTempFile, String> {
+/// Retain custom-only trust when the user supplies a bundle. Read it once
+/// with the same no-follow and 1 MiB bounds as the other native adapters.
+fn ca_snapshot(path: &str) -> Result<rustls::RootCertStore, String> {
     let bytes = crate::dispatch::transport::read_pem(path)?;
-    let invalid = "SQL Server needs a single PEM or DER root certificate";
-    let der = if bytes.first() == Some(&0x30) {
-        CertificateDer::from(bytes)
+    let invalid = "SQL Server needs a valid PEM certificate bundle or one DER certificate";
+    let mut roots = rustls::RootCertStore::empty();
+    if bytes.first() == Some(&0x30) {
+        roots
+            .add(CertificateDer::from(bytes))
+            .map_err(|_| invalid)?;
     } else {
-        let mut certs = CertificateDer::pem_slice_iter(&bytes);
-        let cert = certs.next().ok_or(invalid)?.map_err(|_| invalid)?;
-        if certs.next().is_some() {
-            return Err(invalid.into());
+        for cert in CertificateDer::pem_slice_iter(&bytes) {
+            roots.add(cert.map_err(|_| invalid)?).map_err(|_| invalid)?;
         }
-        cert
-    };
-    rustls::RootCertStore::empty()
-        .add(CertificateDer::from(der.as_ref()))
-        .map_err(|_| invalid)?;
-    let mut file = tempfile::Builder::new()
-        .suffix(".der")
-        .tempfile()
-        .map_err(|_| "Could not create SQL Server certificate snapshot")?;
-    file.write_all(der.as_ref())
-        .map_err(|_| "Could not write SQL Server certificate snapshot")?;
-    Ok(file)
+    }
+    if roots.is_empty() {
+        return Err(invalid.into());
+    }
+    Ok(roots)
 }
 
 pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
@@ -58,6 +51,11 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
 }
 
 fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String> {
+    if endpoint.sql_strict && !(endpoint.tls && endpoint.verify) {
+        return Err(
+            "SQL Server strict encryption requires TLS with certificate verification".into(),
+        );
+    }
     if endpoint.ca_path.is_some() && !(endpoint.tls && endpoint.verify) {
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
@@ -67,6 +65,9 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     let server = endpoint.server_name.as_deref().unwrap_or(target.0);
     if server.trim().is_empty() || server == "." {
         return Err("A SQL Server hostname is required".into());
+    }
+    if endpoint.sql_strict && rustls_pki_types::ServerName::try_from(server).is_err() {
+        return Err("Use a valid DNS name or IP address for SQL Server strict encryption".into());
     }
     // LOGIN7 lengths count UTF-16 code units. Entra tokens travel in a
     // separate extension, so the SQL password field limit does not apply.
@@ -100,7 +101,9 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     if !endpoint.database.is_empty() {
         config.database(&endpoint.database);
     }
-    if endpoint.tls {
+    if endpoint.sql_strict {
+        config.strict_encryption();
+    } else if endpoint.tls {
         config.encryption(EncryptionLevel::Required);
         if !endpoint.verify {
             config.trust_cert();
@@ -108,6 +111,12 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     } else {
         // EncryptionLevel::Off still negotiates TLS for the login packet.
         config.encryption(EncryptionLevel::NotSupported);
+    }
+    if let Some(path) = endpoint.ca_path.clone() {
+        let roots = tokio::task::spawn_blocking(move || ca_snapshot(&path))
+            .await
+            .map_err(|_| "Could not load SQL Server certificates")??;
+        config.trust_cert_roots(roots);
     }
     if endpoint.sql_kerberos {
         #[cfg(target_os = "macos")]
@@ -133,21 +142,6 @@ impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         let (host, instance) = validated_target(endpoint)?;
         let mut config = config(endpoint, host).await?;
-        let snapshot = match endpoint.ca_path.clone() {
-            Some(path) => Some(
-                tokio::task::spawn_blocking(move || ca_snapshot(&path))
-                    .await
-                    .map_err(|_| "Could not load SQL Server certificate")??,
-            ),
-            None => None,
-        };
-        if let Some(file) = &snapshot {
-            config.trust_cert_ca(
-                file.path()
-                    .to_str()
-                    .ok_or("Invalid temporary certificate path")?,
-            );
-        }
         let tcp = match instance {
             Some(instance) => {
                 let address = browser::resolve(host, instance).await?;

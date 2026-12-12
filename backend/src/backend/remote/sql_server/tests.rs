@@ -1,6 +1,7 @@
 use super::*;
+use std::io::Write;
 use tiberius::{numeric::Numeric, time};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
 pub(super) fn azure_endpoint() -> Endpoint {
@@ -22,11 +23,14 @@ pub(super) fn azure_endpoint() -> Endpoint {
         sql_startup: String::new(),
         sql_azure_cli: false,
         sql_managed_identity: false,
+        sql_strict: false,
         sql_kerberos: false,
         sql_azure_redirect: true,
         local_dc: None,
         cassandra_peers: None,
         cassandra_seeds_only: false,
+        cassandra_bundle: None,
+        cassandra_bundle_sha256: None,
         cassandra_rack: None,
         cassandra_page_size: None,
         cassandra_keepalive_secs: None,
@@ -84,15 +88,22 @@ fn bad_ca_is_rejected_before_connecting() {
 
 // Use a memory stream so we exercise Tiberius' actual metadata and row decoder
 // without a database, DNS or any network sockets.
-async fn respond(io: &mut DuplexStream, expected: u8, body: &[u8]) {
+async fn respond(
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    expected: u8,
+    body: &[u8],
+) -> Vec<u8> {
     let mut header = [0; 8];
     io.read_exact(&mut header).await.unwrap();
     assert_eq!(header[0], expected);
     let len = u16::from_be_bytes([header[2], header[3]]) as usize;
-    io.read_exact(&mut vec![0; len - 8]).await.unwrap();
+    let mut request = vec![0; len - 8];
+    io.read_exact(&mut request).await.unwrap();
     let [hi, lo] = ((body.len() + 8) as u16).to_be_bytes();
     io.write_all(&[4, 1, hi, lo, 0, 0, 1, 0]).await.unwrap();
     io.write_all(body).await.unwrap();
+    io.flush().await.unwrap();
+    request
 }
 
 async fn two_sets(limits: Limits) -> Rows {
@@ -214,5 +225,143 @@ async fn table_export_streams_past_batch_boundaries_and_keeps_empty_headers() {
             assert!(batches >= if count == 0 { 1 } else { 2 });
         };
         tokio::join!(peer, client, drain);
+    }
+}
+
+fn strict_profile() -> Endpoint {
+    Endpoint {
+        sql_strict: true,
+        sql_azure_redirect: false,
+        user: "alice".into(),
+        password: "fixture-password".into(),
+        host: "127.0.0.1".into(),
+        server_name: Some("db.example".into()),
+        ..azure_endpoint()
+    }
+}
+
+#[test]
+fn strict_needs_tls_verification_and_a_valid_identity_before_any_io() {
+    let mut profile = strict_profile();
+    validate(&profile).unwrap();
+    profile.verify = false;
+    assert!(validate(&profile).is_err());
+    profile.verify = true;
+    profile.tls = false;
+    assert!(validate(&profile).is_err());
+    profile.tls = true;
+    profile.server_name = Some("*.example".into());
+    assert!(validate(&profile).is_err());
+}
+
+fn strict_acceptor() -> tokio_rustls::TlsAcceptor {
+    use crate::postgres::tls::testdata;
+    use rustls_pki_types::PrivateKeyDer;
+    let leaf = CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(testdata("client-key.pem")).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf], key)
+    .unwrap();
+    config.alpn_protocols.push(b"tds/8.0".to_vec());
+    tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
+}
+
+#[tokio::test]
+async fn verified_tls_precedes_prelogin_and_covers_login_and_data_without_renegotiation() {
+    use crate::postgres::tls::testdata;
+    let mut bundle = tempfile::NamedTempFile::new().unwrap();
+    for name in ["ca.pem", "db-example.pem"] {
+        bundle
+            .write_all(&std::fs::read(testdata(name)).unwrap())
+            .unwrap();
+        bundle.write_all(b"\n").unwrap();
+    }
+    let path = bundle.path().to_str().unwrap();
+    assert_eq!(ca_snapshot(path).unwrap().len(), 2);
+    let mut profile = strict_profile();
+    profile.ca_path = Some(path.into());
+    let snapshot = config(&profile, &profile.host).await.unwrap();
+    // A later replacement cannot affect login or a permitted redirect.
+    drop(bundle);
+
+    for strict_ack in [true, false] {
+        let (socket, server) = tokio::io::duplex(65536);
+        let peer = async move {
+            let mut tls = strict_acceptor().accept(server).await.unwrap();
+            assert_eq!(tls.get_ref().1.server_name(), Some("db.example"));
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"tds/8.0".as_slice()));
+            // The old encryption field must have no effect inside TLS.
+            let prelogin = respond(
+                &mut tls,
+                0x12,
+                &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 255, 16, 0, 0, 0, 0, 0, 2],
+            )
+            .await;
+            assert_eq!(prelogin[0], 0);
+            let mut ack = vec![0xad, 10, 0, 1];
+            let version: u32 = if strict_ack { 0x08000000 } else { 0x74000004 };
+            ack.extend(version.to_be_bytes());
+            ack.extend([0, 16, 0, 0, 1]);
+            let mut done = [0; 13];
+            done[0] = 0xfd;
+            ack.extend(done);
+            let login = respond(&mut tls, 0x10, &ack).await;
+            assert_eq!(login[4..8], 0x08000000u32.to_le_bytes());
+            if strict_ack {
+                let mut reply = vec![
+                    0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, b'n', 0, 0xd1, 42, 0, 0, 0,
+                ];
+                reply.extend(done);
+                respond(&mut tls, 0x01, &reply).await;
+            }
+        };
+        let client = async {
+            let result = tiberius::Client::connect(snapshot.clone(), socket.compat_write()).await;
+            if !strict_ack {
+                assert!(result.is_err());
+                return;
+            }
+            let mut client = result.unwrap();
+            let result = client.simple_query("SELECT 42 AS n").await.unwrap();
+            let row = result.into_row().await.unwrap().unwrap();
+            assert_eq!(row.get::<i32, _>(0), Some(42));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(peer, client)
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn strict_checks_both_server_name_and_trust_before_prelogin() {
+    use crate::postgres::tls::testdata;
+    for (name, root) in [
+        ("wrong.example", "db-example.pem"),
+        ("db.example", "ca.pem"),
+    ] {
+        let mut profile = strict_profile();
+        profile.server_name = Some(name.into());
+        profile.ca_path = Some(testdata(root).to_string_lossy().into_owned());
+        let config = config(&profile, &profile.host).await.unwrap();
+        let (socket, server) = tokio::io::duplex(65536);
+        let acceptor = strict_acceptor();
+        let (connected, accepted) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    tiberius::Client::connect(config, socket.compat_write()),
+                    acceptor.accept(server)
+                )
+            })
+            .await
+            .unwrap();
+        assert!(matches!(connected, Err(Error::Tls(_))));
+        assert!(accepted.is_err());
     }
 }
