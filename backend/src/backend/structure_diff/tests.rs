@@ -366,3 +366,184 @@ fn ddl_only_changes_on_the_same_object_require_review_without_exposing_native_sq
     assert!(diff.migration.is_none());
     assert!(!diff.report.contains("CHECK (id > 0)"));
 }
+
+#[test]
+fn selections_match_exact_names_and_only_add_to_qualified_existing_targets() {
+    let mut source = Selection::new();
+    let mut target = Selection::new();
+    let mut desired = sqlite();
+    desired.columns.push(sqlite_column("new\"col", "TEXT"));
+    for name in ["z", "missing", "a\"orders"] {
+        source
+            .push(Snapshot::sqlite("src", name, &desired).unwrap())
+            .unwrap();
+    }
+    for name in ["extra", "a\"orders", "z"] {
+        target
+            .push(Snapshot::sqlite("d\"st", name, &sqlite()).unwrap())
+            .unwrap();
+    }
+    let diff = compare_selection(&source, &target).unwrap();
+    assert_eq!(
+        (diff.added, diff.removed, diff.changed, diff.manual),
+        (3, 1, 0, 2)
+    );
+    assert_eq!(
+        diff.migration.as_deref(),
+        Some(concat!(
+            "ALTER TABLE \"d\"\"st\".\"a\"\"orders\" ADD COLUMN \"new\"\"col\" TEXT;\n",
+            "ALTER TABLE \"d\"\"st\".\"z\" ADD COLUMN \"new\"\"col\" TEXT;\n",
+        ))
+    );
+    let report: serde_json::Value = serde_json::from_str(&diff.report).unwrap();
+    let tables = report["tables"].as_array().unwrap();
+    assert_eq!(tables[0]["name"], "a\"orders");
+    assert_eq!(tables[0]["target"]["namespace"], "d\"st");
+    assert_eq!(tables[0]["differences"][0]["manual"], false);
+    assert_eq!(tables[1]["action"], "remove");
+    assert_eq!(tables[1]["target"]["table"], "extra");
+    assert_eq!(tables[2]["action"], "add");
+    assert_eq!(tables[2]["source"]["table"], "missing");
+    assert_eq!(tables[1]["manual"], true);
+    assert_eq!(tables[2]["manual"], true);
+    assert_eq!(tables[3]["name"], "z");
+    assert_eq!(report["summary"]["manual"], 2);
+}
+
+#[test]
+fn selection_admission_is_atomic_and_single_preserves_explicit_name_mapping() {
+    let mut source = Selection::default();
+    let mut target = Selection::new();
+    assert!(compare_selection(&source, &target).is_err());
+    let mut shape = sqlite();
+    shape.columns.push(sqlite_column("flag", "INT"));
+    source
+        .push(Snapshot::sqlite("main", "a", &shape).unwrap())
+        .unwrap();
+    assert!(source
+        .push(Snapshot::sqlite("main", "a", &sqlite()).unwrap())
+        .is_err());
+    assert!(source
+        .push(Snapshot::sqlite("wrong", "b", &sqlite()).unwrap())
+        .is_err());
+    let mysql = MySqlStructure {
+        columns: vec![mysql_column("id", "int")],
+        ..Default::default()
+    };
+    assert!(source
+        .push(Snapshot::mysql("main", "b", &mysql).unwrap())
+        .is_err());
+    let missing = compare_selection(&source, &target).unwrap();
+    assert_eq!((missing.added, missing.manual), (1, 1));
+    assert!(missing.migration.is_none());
+    target
+        .push(Snapshot::sqlite("other", "b", &sqlite()).unwrap())
+        .unwrap();
+    let explicit = compare(source.single().unwrap(), target.single().unwrap()).unwrap();
+    assert_eq!(
+        explicit.migration.as_deref(),
+        Some("ALTER TABLE \"other\".\"b\" ADD COLUMN \"flag\" INT;\n")
+    );
+    let selected = compare_selection(&source, &target).unwrap();
+    assert_eq!(
+        (selected.added, selected.removed, selected.manual),
+        (1, 1, 2)
+    );
+    assert!(selected.migration.is_none());
+    let original = source.clone();
+    source
+        .push(Snapshot::sqlite("main", "b", &shape).unwrap())
+        .unwrap();
+    assert!(source.single().is_none());
+    assert_eq!(source.names().collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(original.names().collect::<Vec<_>>(), ["a"]);
+}
+
+#[test]
+fn ambiguous_table_identity_and_dialect_changes_stay_manual() {
+    let mut source = Selection::new();
+    let mut shape = sqlite();
+    shape.columns.push(sqlite_column("note", "TEXT"));
+    source
+        .push(Snapshot::sqlite("main", "Orders", &shape).unwrap())
+        .unwrap();
+    let mut target = Selection::new();
+    target
+        .push(Snapshot::sqlite("prod", "Orders", &sqlite()).unwrap())
+        .unwrap();
+    target
+        .push(Snapshot::sqlite("prod", "orders", &sqlite()).unwrap())
+        .unwrap();
+    let diff = compare_selection(&source, &target).unwrap();
+    assert_eq!((diff.added, diff.removed, diff.manual), (1, 1, 2));
+    assert!(diff.migration.is_none());
+
+    let mut other = Selection::new();
+    let mysql = MySqlStructure {
+        columns: vec![mysql_column("id", "int")],
+        ..Default::default()
+    };
+    other
+        .push(Snapshot::mysql("db", "Orders", &mysql).unwrap())
+        .unwrap();
+    let cross = compare_selection(&source, &other).unwrap();
+    assert!(cross.migration.is_none());
+    assert!(cross.added > 0);
+    assert_eq!(cross.manual, cross.added + cross.removed + cross.changed);
+}
+
+#[test]
+fn selection_limits_apply_to_each_side_and_the_combined_report() {
+    let mut count = Selection::new();
+    for i in 0..64 {
+        count
+            .push(Snapshot::sqlite("main", &i.to_string(), &sqlite()).unwrap())
+            .unwrap();
+    }
+    assert!(count
+        .push(Snapshot::sqlite("main", "next", &sqlite()).unwrap())
+        .is_err());
+    assert_eq!(count.len(), 64);
+
+    let mut large = sqlite();
+    large.definition = Some("x".repeat(3_500_000));
+    let mut metadata = Selection::new();
+    for name in ["a", "b", "c", "d"] {
+        metadata
+            .push(Snapshot::sqlite("main", name, &large).unwrap())
+            .unwrap();
+    }
+    assert!(metadata
+        .push(Snapshot::sqlite("main", "e", &large).unwrap())
+        .is_err());
+    metadata
+        .push(Snapshot::sqlite("main", "e", &sqlite()).unwrap())
+        .unwrap();
+
+    // JSON escaping makes each table individually fit while the pair exceeds
+    // the shared output limit. Never hand back just the first table's report.
+    let mut wide = sqlite();
+    for i in 0..380 {
+        wide.columns.push(sqlite_column(
+            &format!("{}-{i}", "\u{1}".repeat(2000)),
+            "TEXT",
+        ));
+    }
+    let mut source = Selection::new();
+    let mut target = Selection::new();
+    for name in ["a", "b"] {
+        source
+            .push(Snapshot::sqlite("src", name, &wide).unwrap())
+            .unwrap();
+        target
+            .push(Snapshot::sqlite("dst", name, &sqlite()).unwrap())
+            .unwrap();
+        if name == "a" {
+            assert!(compare_selection(&source, &target).is_ok());
+        }
+    }
+    assert_eq!(
+        compare_selection(&source, &target).err().as_deref(),
+        Some(OUTPUT_LIMIT)
+    );
+}

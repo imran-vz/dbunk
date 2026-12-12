@@ -2,8 +2,10 @@
 //! catalog observations only. This module has no session or execution API.
 mod capture;
 mod postgres;
+mod selection;
 mod suggest;
 
+pub use selection::{compare_selection, Selection};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +17,8 @@ const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_LIMIT: &str = "Table metadata exceeds the 4 MiB comparison limit";
 const OUTPUT_LIMIT: &str = "The comparison exceeds the 8 MiB output limit";
 const INVALID: &str = "Table metadata is incomplete or contains duplicate names";
+const DIRECTION: &str =
+    "Bring target toward source. Additions are source-only. Removals are target-only.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 enum Dialect {
@@ -206,16 +210,23 @@ impl Snapshot {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Observation<'a> {
+    Fact(&'a Fact),
+    Fingerprint(&'a str),
+}
+
+#[derive(Serialize)]
 struct Difference<'a> {
     component: Kind,
     name: &'a str,
     action: &'static str,
-    source: Option<&'a Fact>,
-    target: Option<&'a Fact>,
+    source: Option<Observation<'a>>,
+    target: Option<Observation<'a>>,
     manual: bool,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize)]
 struct Summary {
     added: usize,
     removed: usize,
@@ -240,19 +251,33 @@ struct Report<'a> {
 /// on the source is an addition. A missing catalog capability on either
 /// side is not evidence that the corresponding object has been removed.
 pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
+    let (report, migration) = describe(source, target, true, OUTPUT_BYTES)?;
+    render(&report, report.summary, migration)
+}
+
+fn folds_names(engine: Dialect) -> bool {
+    matches!(
+        engine,
+        Dialect::Mysql | Dialect::SqlServer | Dialect::Sqlite
+    )
+}
+
+// Both comparison APIs retain references to captured facts until the final
+// bounded serialization. A selection never parses or concatenates JSON text.
+fn describe<'a>(
+    source: &'a Snapshot,
+    target: &'a Snapshot,
+    unambiguous: bool,
+    migration_limit: usize,
+) -> Result<(Report<'a>, String), String> {
     let same = source.endpoint.engine == target.endpoint.engine;
-    let (from_definition, to_definition);
+    let allow_add = same && unambiguous && source.allow_add && target.allow_add;
     let mut summary = Summary::default();
     let mut differences = Vec::new();
     let mut additions = Vec::new();
     let mut migration_bytes = 0usize;
     let mut folded = BTreeMap::new();
-    if same
-        && matches!(
-            source.endpoint.engine,
-            Dialect::Mysql | Dialect::SqlServer | Dialect::Sqlite
-        )
-    {
+    if allow_add && folds_names(source.endpoint.engine) {
         for side in [source, target] {
             for name in side.items[&Kind::Column].keys() {
                 *folded.entry(name.to_lowercase()).or_insert(0usize) += 1;
@@ -280,9 +305,7 @@ pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
                 (Some(a), Some(b)) if a.data == b.data => continue,
                 (Some(item), None) => {
                     summary.added += 1;
-                    if same
-                        && source.allow_add
-                        && target.allow_add
+                    if allow_add
                         && kind == Kind::Column
                         && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&1))
                     {
@@ -292,7 +315,7 @@ pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
                             .and_then(|ty| ty.statement(target, name))
                         {
                             migration_bytes += sql.len() + 1;
-                            if migration_bytes > OUTPUT_BYTES {
+                            if migration_bytes > migration_limit {
                                 return Err(OUTPUT_LIMIT.into());
                             }
                             additions.push((position, sql));
@@ -316,8 +339,8 @@ pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
                 component: kind,
                 name,
                 action,
-                source: from,
-                target: to,
+                source: from.map(Observation::Fact),
+                target: to.map(Observation::Fact),
                 manual,
             });
         }
@@ -344,27 +367,27 @@ pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
         && source.endpoint.table == target.endpoint.table
         && source.endpoint.namespace == target.endpoint.namespace
     {
-        let digest = |s: &Snapshot| -> Result<Fact, String> {
-            Ok(Fact {
-                data: encode(&s.endpoint.definition_sha256, 128)?,
-                add_type: None,
-            })
-        };
-        from_definition = digest(source)?;
-        to_definition = digest(target)?;
         summary.changed += 1;
         summary.manual += 1;
         differences.push(Difference {
             component: Kind::Table,
             name: "definition_sha256",
             action: "change",
-            source: Some(&from_definition),
-            target: Some(&to_definition),
+            source: source
+                .endpoint
+                .definition_sha256
+                .as_deref()
+                .map(Observation::Fingerprint),
+            target: target
+                .endpoint
+                .definition_sha256
+                .as_deref()
+                .map(Observation::Fingerprint),
             manual: true,
         });
     }
     let report = Report {
-        direction: "Bring target toward source. Additions are source-only. Removals are target-only.",
+        direction: DIRECTION,
         source: &source.endpoint,
         target: &target.endpoint,
         comparison: if same {
@@ -378,18 +401,24 @@ pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
         summary,
         differences,
     };
+    Ok((report, migration))
+}
+
+fn render(report: &impl Serialize, summary: Summary, migration: String) -> Result<Diff, String> {
     let mut output = Limited {
         data: Vec::new(),
-        limit: OUTPUT_BYTES - migration.len(),
+        limit: OUTPUT_BYTES
+            .checked_sub(migration.len())
+            .ok_or(OUTPUT_LIMIT)?,
     };
-    serde_json::to_writer_pretty(&mut output, &report).map_err(|_| OUTPUT_LIMIT)?;
+    serde_json::to_writer_pretty(&mut output, report).map_err(|_| OUTPUT_LIMIT)?;
     Ok(Diff {
         report: String::from_utf8(output.data).map_err(|_| OUTPUT_LIMIT)?,
         migration: (!migration.is_empty()).then_some(migration),
-        added: report.summary.added,
-        removed: report.summary.removed,
-        changed: report.summary.changed,
-        manual: report.summary.manual,
+        added: summary.added,
+        removed: summary.removed,
+        changed: summary.changed,
+        manual: summary.manual,
     })
 }
 
