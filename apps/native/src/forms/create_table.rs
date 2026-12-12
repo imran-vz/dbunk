@@ -2,6 +2,8 @@
 //! editable query only after the offline generator validates every row.
 mod model;
 mod render;
+#[cfg(feature = "headless-verification")]
+pub(crate) mod verify;
 use super::navigation::Navigation;
 use crate::bounded_field::{Changed, Field};
 use dbunk_lib::backend::{
@@ -192,8 +194,8 @@ impl Designer {
         let mut offset = scroll.offset();
         offset.x = gpui::px(0.);
         scroll.set_offset(offset);
-        // The table fields and column headings precede the grid rows.
-        scroll.scroll_to_item(index + 2);
+        // The column headings precede the grid rows.
+        scroll.scroll_to_item(index + 1);
     }
     fn composing(&self, window: &mut Window, cx: &mut App) -> bool {
         [&self.name, &self.namespace]

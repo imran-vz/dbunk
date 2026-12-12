@@ -513,6 +513,11 @@ fn init_workspace_commands(cx: &mut App) {
 }
 
 fn run() -> anyhow::Result<()> {
+    // This opt-in check ends before launch parsing, logging or profile access.
+    #[cfg(feature = "headless-verification")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-designer")) {
+        return forms::create_table::verify::run();
+    }
     let launch = launch::Launch::from_args(
         std::env::args_os().skip(1),
         std::env::var_os("DBUNK_NATIVE_VERIFY").is_some(),

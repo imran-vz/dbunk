@@ -12,6 +12,7 @@ struct Target {
 #[derive(Default)]
 struct Page {
     targets: Vec<Target>,
+    start: usize,
     scrollable: usize,
 }
 
@@ -27,6 +28,7 @@ impl Navigation {
         move |_, _, _| {
             let mut page = page.borrow_mut();
             page.targets.clear();
+            page.start = 0;
             page.scrollable = 0;
         }
     }
@@ -49,6 +51,16 @@ impl Navigation {
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    pub(super) fn start_scroll_region(
+        &self,
+    ) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + use<> {
+        let page = self.page.clone();
+        move |_, _, _| {
+            let mut page = page.borrow_mut();
+            page.start = page.targets.len();
+        }
     }
 
     pub(super) fn end_scroll_region(
@@ -77,7 +89,7 @@ impl Navigation {
             current.map_or(0, |i| (i + 1) % n)
         };
         let target = &page.targets[next];
-        if next < page.scrollable {
+        if (page.start..page.scrollable).contains(&next) {
             let mut offset = self.scroll.offset();
             let view = self.scroll.bounds();
             offset.y += reveal(view, target.bounds);

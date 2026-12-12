@@ -3,12 +3,46 @@ use crate::{style, ui};
 use gpui::{AnyElement, Div, MouseButton, Role, SharedString, accesskit::Action as Ax, div, px};
 use model::{key_label, namespace_label};
 
+// Share widths between headings and cells. Keep room for an editable
+// type and default in a narrow window, including the longest key roles.
+struct Widths {
+    compact: bool,
+    key: f32,
+    nullable: f32,
+    default: f32,
+    actions: f32,
+    min: f32,
+}
+impl Widths {
+    fn new(db: Dialect, window: &Window) -> Self {
+        let compact = window.viewport_size().width < px(840.);
+        let key = match (db, compact) {
+            (Dialect::Cassandra, _) => 100.,
+            (Dialect::ClickHouse, true) => 80.,
+            (_, true) => 60.,
+            _ => 103.,
+        };
+        let nullable = if compact { 47. } else { 60. };
+        let default = if db == Dialect::Cassandra {
+            0.
+        } else if compact {
+            132.
+        } else {
+            214.
+        };
+        let actions = if compact { 64. } else { 102. };
+        let min = NUMBER + key + nullable + default + actions + if compact { 188. } else { 280. };
+        Self {
+            compact,
+            key,
+            nullable,
+            default,
+            actions,
+            min,
+        }
+    }
+}
 const NUMBER: f32 = 36.;
-const KEY: f32 = 103.;
-const NULL: f32 = 60.;
-const DEFAULT: f32 = 214.;
-const ACTIONS: f32 = 102.;
-const MIN_WIDTH: f32 = NUMBER + KEY + NULL + DEFAULT + ACTIONS + 280.;
 
 fn cell(width: f32) -> Div {
     let base = div()
@@ -25,12 +59,12 @@ fn cell(width: f32) -> Div {
         base.flex_none().w(px(width))
     }
 }
-fn line() -> Div {
+fn line(widths: &Widths) -> Div {
     div()
         .flex_none()
         .flex()
         .w_full()
-        .min_w(px(MIN_WIDTH))
+        .min_w(px(widths.min))
         .border_b_1()
         .border_color(style::line_soft())
 }
@@ -87,10 +121,17 @@ impl Designer {
             .into_any_element()
     }
 
-    fn column(&self, i: usize, row: &Row, window: &Window, cx: &Context<Self>) -> Div {
+    fn column(
+        &self,
+        i: usize,
+        row: &Row,
+        widths: &Widths,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let options = row.options;
         let db = self.target.dialect;
-        line()
+        line(widths)
             .child(
                 cell(NUMBER)
                     .justify_center()
@@ -99,8 +140,13 @@ impl Designer {
             )
             .child(cell(0.).child(self.field(&row.name, window, cx)))
             .child(cell(0.).child(self.field(&row.ty, window, cx)))
-            .child(cell(KEY).child(self.button(Action::Key(i), key_label(options.key), true, cx)))
-            .child(cell(NULL).child(self.button(
+            .child(cell(widths.key).child(self.button(
+                Action::Key(i),
+                key_label(options.key),
+                true,
+                cx,
+            )))
+            .child(cell(widths.nullable).child(self.button(
                 Action::Null(i),
                 if options.nullable { "Yes" } else { "No" },
                 options.allows_null_toggle(db),
@@ -108,7 +154,7 @@ impl Designer {
             )))
             .when(db != Dialect::Cassandra, |line| {
                 line.child(
-                    cell(DEFAULT)
+                    cell(widths.default)
                         .child(self.button(Action::Default(i), options.initial.label(), true, cx))
                         .when(options.initial.takes_input(), |d| {
                             d.child(self.field(&row.value, window, cx))
@@ -116,9 +162,14 @@ impl Designer {
                 )
             })
             .child(
-                cell(ACTIONS)
+                cell(widths.actions)
                     .child(self.button(Action::Up(i), "↑", i > 0, cx))
-                    .child(self.button(Action::Remove(i), "Remove", self.rows.len() > 1, cx)),
+                    .child(self.button(
+                        Action::Remove(i),
+                        if widths.compact { "×" } else { "Remove" },
+                        self.rows.len() > 1,
+                        cx,
+                    )),
             )
     }
 
@@ -161,6 +212,7 @@ impl Designer {
 impl Render for Designer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let db = self.target.dialect;
+        let widths = &Widths::new(db, window);
         let header = ui::toolbar()
             .child(
                 div()
@@ -181,33 +233,35 @@ impl Render for Designer {
             .child(ui::env_tag(self.target.environment));
         let count = self.rows.len();
         let names = ui::toolbar()
-            .min_w(px(MIN_WIDTH))
+            .on_children_prepainted(self.navigation.start_scroll_region())
             .child(namespace_label(db))
             .child(self.field(&self.namespace, window, cx))
             .child("Table")
             .child(self.field(&self.name, window, cx))
             .child(self.button(Action::Add, "+ Column", count < 1024, cx))
-            .child(if count == 1 {
-                "1 column".to_owned()
-            } else {
-                format!("{count} columns")
+            .when(!widths.compact, |d| {
+                d.child(if count == 1 {
+                    "1 column".to_owned()
+                } else {
+                    format!("{count} columns")
+                })
             });
-        let headings = line()
+        let headings = line(widths)
             .bg(style::panel())
             .text_color(style::dim())
             .child(cell(NUMBER).justify_center().child("#"))
             .child(cell(0.).child("Name"))
             .child(cell(0.).child("Type"))
-            .child(cell(KEY).child(if db == Dialect::Cassandra {
+            .child(cell(widths.key).child(if db == Dialect::Cassandra {
                 "Role"
             } else {
                 "Key"
             }))
-            .child(cell(NULL).child("Null"))
+            .child(cell(widths.nullable).child("Null"))
             .when(db != Dialect::Cassandra, |line| {
-                line.child(cell(DEFAULT).child("Default"))
+                line.child(cell(widths.default).child("Default"))
             })
-            .child(cell(ACTIONS));
+            .child(cell(widths.actions));
         let grid = div()
             .on_children_prepainted(self.navigation.end_scroll_region())
             .id("design-columns")
@@ -218,13 +272,12 @@ impl Render for Designer {
             .flex_col()
             .track_scroll(&self.navigation.scroll)
             .overflow_scroll()
-            .child(names)
             .child(headings)
             .children(
                 self.rows
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| self.column(i, r, window, cx)),
+                    .map(|(i, r)| self.column(i, r, widths, window, cx)),
             );
         let footer = ui::toolbar()
             .bg(style::panel())
@@ -276,6 +329,7 @@ impl Render for Designer {
                     .flex()
                     .flex_col()
                     .child(header)
+                    .child(names)
                     .child(grid)
                     .when_some(self.error.clone(), |root, error| {
                         root.child(ui::error_banner("design-error", error))
