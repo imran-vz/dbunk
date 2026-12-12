@@ -140,12 +140,12 @@ pub(crate) async fn run_routed(
         .ok_or_else(|| "Diagnosis report exceeds its bounded allowance".to_string())?;
     Ok(report)
 }
-fn stopped(
+fn stopped<T: Default>(
     stop: Stop,
     report: &mut Report,
     stage: DiagnosisStageKind,
     started: Instant,
-) -> Result<(), String> {
+) -> Result<T, String> {
     match stop {
         Stop::Cancelled => Err("Connection diagnosis cancelled".into()),
         Stop::Deadline => {
@@ -155,7 +155,7 @@ fn stopped(
                 FailureKind::TimedOut,
                 "The diagnosis deadline expired during this stage".into(),
             );
-            Ok(())
+            Ok(T::default())
         }
     }
 }
@@ -181,16 +181,57 @@ async fn diagnose(
     if pg.environment == Environment::Production && !mode.verifies_chain() {
         report.warn(DiagnosisWarning::ProductionWithoutVerification);
     }
-    let mut progress = connect_spec::DialProgress::default();
-    let result = match probe.wait(connect_spec::dial(spec, &mut progress)).await {
-        Ok(result) => result,
-        Err(Stop::Deadline) => Err(io::ErrorKind::TimedOut.into()),
-        Err(Stop::Cancelled) => return Err("Connection diagnosis cancelled".into()),
+    let mut routes = connect_spec::Routes::new(spec)?;
+    let mut choice = DiagnosisChoice::default();
+    let ((client, wire), selected) = loop {
+        let mut progress = connect_spec::DialProgress::default();
+        let result = match probe.wait(routes.dial(&mut progress)).await {
+            Ok(result) => result,
+            Err(Stop::Deadline) => Err(io::ErrorKind::TimedOut.into()),
+            Err(Stop::Cancelled) => return Err("Connection diagnosis cancelled".into()),
+        };
+        if result.is_err() && choice.tried {
+            let Some(candidate) = choice.finish(report, overall) else {
+                return Ok(());
+            };
+            break candidate;
+        }
+        choice.reset(report);
+        let Some((stream, selected)) = report_dial(report, overall, progress, result) else {
+            return Ok(());
+        };
+        let Some(started) = diagnose_startup(stream, &selected, probe, report).await? else {
+            return Ok(());
+        };
+        let verdict = match probe.wait(routes.target.check(&started.0)).await {
+            Ok(Ok(verdict)) => verdict,
+            Ok(Err(())) => {
+                fail(
+                    report,
+                    DiagnosisStageKind::Database,
+                    overall,
+                    FailureKind::Other,
+                    connect_spec::PROBE_FAILED,
+                );
+                return Ok(());
+            }
+            Err(stop) => return stopped(stop, report, DiagnosisStageKind::Database, overall),
+        };
+        if let Some(candidate) = choice.consider(report, (started, selected), verdict) {
+            break candidate;
+        }
     };
-    let Some((mut stream, selected)) = report_dial(report, overall, progress, result) else {
-        return Ok(());
-    };
-    let spec = selected.as_ref();
+    database(&client, &wire, &selected, probe, report, overall).await
+}
+
+async fn diagnose_startup(
+    mut stream: connect_spec::Socket,
+    spec: &ResolvedPostgresConnectSpec,
+    probe: &mut Probe<'_>,
+    report: &mut Report,
+) -> Result<Option<Started>, String> {
+    let mode = spec.tls.mode;
+    let verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
     let tls_started = Instant::now();
     let tls_config = match tls::native::client_config(&spec.tls) {
         Ok(config) => config,
@@ -202,7 +243,7 @@ async fn diagnose(
                 FailureKind::InvalidLocalMaterial,
                 "Local certificate or private-key material could not be used",
             );
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut config = spec.tokio_config();
@@ -221,7 +262,7 @@ async fn diagnose(
                     FailureKind::HandshakeFailed,
                     "The server did not complete the PostgreSQL TLS request",
                 );
-                return Ok(());
+                return Ok(None);
             }
             Ok(Ok(accepts)) => accepts,
         };
@@ -234,7 +275,7 @@ async fn diagnose(
                     FailureKind::ServerRefusedTls,
                     "The server does not support TLS on this port",
                 );
-                return Ok(());
+                return Ok(None);
             }
             report.warn(DiagnosisWarning::NotEncrypted);
             report.pass(
@@ -260,7 +301,7 @@ async fn diagnose(
                             FailureKind::InvalidLocalMaterial,
                             "The TLS server name is invalid",
                         );
-                        return Ok(());
+                        return Ok(None);
                     }
                 };
             let stream = match probe.wait(connector.connect(stream)).await {
@@ -278,7 +319,7 @@ async fn diagnose(
                         kind.into(),
                         "TLS verification or handshake failed; no server error text is retained",
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 Ok(Ok(stream)) => stream,
             };
@@ -317,7 +358,7 @@ async fn diagnose(
                             message: "The server rejected the TLS startup exchange".into(),
                         },
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             confirm_handshake(report, handshake.take());
@@ -357,7 +398,7 @@ async fn diagnose(
                     "The connection ended during startup",
                 ),
             }
-            return Ok(());
+            return Ok(None);
         }
         Ok(Ok(client)) => {
             confirm_handshake(report, handshake.take());
@@ -365,9 +406,9 @@ async fn diagnose(
         }
     };
     report.pass(DiagnosisStageKind::Authentication, auth_started, None);
-    let (client, wire) = client;
-    database(&client, &wire, spec, probe, report, overall).await
+    Ok(Some(client))
 }
+
 type Started = (tokio_postgres::Client, std::sync::Arc<WireState>);
 
 /// TLS, if any, is already established on `stream`; the startup exchange is
@@ -417,6 +458,16 @@ async fn database(
         &spec.driver_options,
         spec.safety_policy.read_only,
     );
+    if pooling.pools_transactions() && spec.has_target() {
+        fail(
+            report,
+            DiagnosisStageKind::Database,
+            started,
+            FailureKind::Other,
+            connect_spec::UNSTABLE_TARGET,
+        );
+        return Ok(());
+    }
     if pooling.pools_transactions() {
         // A session SET would stay on a pooled server process for other
         // clients; the regular drivers do not send them either.

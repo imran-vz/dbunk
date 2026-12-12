@@ -55,7 +55,7 @@ pub(crate) struct ConnectionDiagnosis {
     pub warnings: Vec<DiagnosisWarning>,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DiagnosisStage {
     pub stage: DiagnosisStageKind,
@@ -82,7 +82,7 @@ const STAGE_ORDER: [DiagnosisStageKind; 6] = [
     DiagnosisStageKind::Database,
 ];
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "status",
     rename_all = "camelCase",
@@ -104,7 +104,7 @@ pub(crate) enum StageResult {
     },
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -203,6 +203,7 @@ pub(crate) enum DiagnosisWarning {
 // Report builder
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Report {
     engine: DatabaseEngine,
     stages: Vec<DiagnosisStage>,
@@ -509,14 +510,200 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
         report.warn(DiagnosisWarning::ProductionWithoutVerification);
     }
     let overall = Instant::now();
-    let mut progress = connect_spec::DialProgress::default();
-    let result = tokio::time::timeout(connect_timeout, connect_spec::dial(&spec, &mut progress))
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-    let Some((stream, spec)) = report_dial(report, overall, progress, result) else {
-        return;
+    let mut routes = match connect_spec::Routes::new(&spec) {
+        Ok(routes) => routes,
+        Err(message) => {
+            report.fail(
+                DiagnosisStageKind::Dns,
+                overall,
+                FailureKind::Other,
+                message,
+            );
+            return;
+        }
     };
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+    let mut choice = DiagnosisChoice::default();
+    let client = loop {
+        let mut progress = connect_spec::DialProgress::default();
+        let result = tokio::time::timeout_at(deadline, routes.dial(&mut progress))
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        if result.is_err() && choice.tried {
+            let Some(client) = choice.finish(report, overall) else {
+                return;
+            };
+            break client;
+        }
+        choice.reset(report);
+        let Some((stream, selected)) = report_dial(report, overall, progress, result) else {
+            return;
+        };
+        let attempt = diagnose_startup(stream, &selected, report, connect_timeout);
+        let client = match tokio::time::timeout_at(deadline, attempt).await {
+            Ok(Some(client)) => client,
+            Ok(None) => return,
+            Err(_) => {
+                report.fail(
+                    STAGE_ORDER[report.stages.len()],
+                    overall,
+                    FailureKind::TimedOut,
+                    "PostgreSQL startup timed out".into(),
+                );
+                return;
+            }
+        };
+        if selected.has_target()
+            && crate::postgres::dedicated::known_pooling(&selected)
+                .is_some_and(crate::ConnectionPooling::pools_transactions)
+        {
+            report.fail(
+                DiagnosisStageKind::Database,
+                overall,
+                FailureKind::Other,
+                connect_spec::UNSTABLE_TARGET.into(),
+            );
+            return;
+        }
+        let verdict = match tokio::time::timeout_at(deadline, routes.target.check(&client)).await {
+            Ok(Ok(verdict)) => verdict,
+            result => {
+                let kind = if result.is_err() {
+                    FailureKind::TimedOut
+                } else {
+                    FailureKind::Other
+                };
+                report.fail(
+                    DiagnosisStageKind::Database,
+                    overall,
+                    kind,
+                    connect_spec::PROBE_FAILED.into(),
+                );
+                return;
+            }
+        };
+        if let Some(client) = choice.consider(report, client, verdict) {
+            break client;
+        }
+    };
+    // database -------------------------------------------------------------
+    let started = Instant::now();
+    let version = client
+        .query_one("SELECT current_setting('server_version')", &[])
+        .await
+        .map(|row| row.get::<_, String>(0));
+    let server_version = match version {
+        Ok(version) => version,
+        Err(error) => {
+            let view = connect_error::view_of(&error);
+            report.fail(
+                DiagnosisStageKind::Database,
+                started,
+                FailureKind::Other,
+                view.db_message.unwrap_or(view.message),
+            );
+            return;
+        }
+    };
+    // The server's own account of this session's transport. Missing view
+    // (very old servers) leaves the handshake-derived values in place.
+    if let Ok(row) = client
+        .query_one(
+            "SELECT ssl, version, cipher, client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            &[],
+        )
+        .await
+    {
+        let ssl: bool = row.get(0);
+        let protocol: Option<String> = row.get(1);
+        let cipher: Option<String> = row.get(2);
+        let client_cert: bool = row.get(3);
+        if let Some(DiagnosisStage {
+            result: StageResult::Passed { detail, .. },
+            ..
+        }) = report
+            .stages
+            .iter_mut()
+            .find(|s| s.stage == DiagnosisStageKind::Tls)
+        {
+            *detail = Some(tls_detail(ssl, protocol, cipher, client_cert, mode, pool_hostname_verification));
+        }
+    }
+    report.latency_ms = elapsed_ms(overall);
+    report.pass(
+        DiagnosisStageKind::Database,
+        started,
+        Some(StageDetail::Database { server_version }),
+    );
+}
 
+/// A probe never repeats authentication after a failure. For prefer-standby,
+/// keep the first primary's connection and matching transport report together.
+struct DiagnosisChoice<T> {
+    fallback: Option<(T, Report)>,
+    tried: bool,
+    warning_count: usize,
+}
+
+impl<T> Default for DiagnosisChoice<T> {
+    fn default() -> Self {
+        Self {
+            fallback: None,
+            tried: false,
+            warning_count: 0,
+        }
+    }
+}
+
+impl<T> DiagnosisChoice<T> {
+    fn reset(&mut self, report: &mut Report) {
+        if !self.tried {
+            self.warning_count = report.warnings.len();
+        }
+        report.stages.truncate(1);
+        report.warnings.truncate(self.warning_count);
+    }
+
+    fn consider(
+        &mut self,
+        report: &Report,
+        candidate: T,
+        verdict: connect_spec::Verdict,
+    ) -> Option<T> {
+        self.tried = true;
+        match verdict {
+            connect_spec::Verdict::Accept => return Some(candidate),
+            connect_spec::Verdict::Reserve if self.fallback.is_none() => {
+                self.fallback = Some((candidate, report.clone()))
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn finish(self, report: &mut Report, started: Instant) -> Option<T> {
+        if let Some((candidate, snapshot)) = self.fallback {
+            *report = snapshot;
+            return Some(candidate);
+        }
+        report.fail(
+            DiagnosisStageKind::Database,
+            started,
+            FailureKind::Other,
+            connect_spec::NO_MATCH.into(),
+        );
+        None
+    }
+}
+
+async fn diagnose_startup(
+    stream: connect_spec::Socket,
+    spec: &ResolvedPostgresConnectSpec,
+    report: &mut Report,
+    connect_timeout: Duration,
+) -> Option<tokio_postgres::Client> {
+    let mode = spec.tls.mode;
+    let pool_hostname_verification = tls::pool_hostname_verification(&spec.tls, &spec.host);
     // tls ------------------------------------------------------------------
     let tls_started = Instant::now();
     let tls_config = match tls::client_config(&spec.tls) {
@@ -528,7 +715,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                 FailureKind::InvalidLocalMaterial,
                 error.to_string(),
             );
-            return;
+            return None;
         }
     };
     let client_cert_configured = spec.tls.client_auth_configured();
@@ -560,7 +747,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             FailureKind::HandshakeFailed,
                             format!("SSLRequest failed: {error}"),
                         );
-                        return;
+                        return None;
                     }
                     Err(_) => {
                         report.fail(
@@ -569,7 +756,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             FailureKind::TimedOut,
                             "SSLRequest timed out".into(),
                         );
-                        return;
+                        return None;
                     }
                 };
             if !server_accepts {
@@ -596,7 +783,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                         FailureKind::ServerRefusedTls,
                         connect_error::tls_failure_message(TlsFailureKind::ServerRefusedTls, ""),
                     );
-                    return;
+                    return None;
                 }
             } else {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
@@ -616,7 +803,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                                     spec.tls.server_name
                                 ),
                             );
-                            return;
+                            return None;
                         }
                     };
                 match tokio::time::timeout(connect_timeout, connector.connect(stream)).await {
@@ -640,7 +827,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             kind.into(),
                             connect_error::tls_failure_message(kind, &view.message),
                         );
-                        return;
+                        return None;
                     }
                     Err(_) => {
                         report.fail(
@@ -649,7 +836,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             FailureKind::TimedOut,
                             "TLS handshake timed out".into(),
                         );
-                        return;
+                        return None;
                     }
                 }
             }
@@ -671,7 +858,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                 FailureKind::TimedOut,
                 "Server did not complete startup in time".into(),
             );
-            return;
+            return None;
         }
         Err(StartupError::Postgres(error)) => {
             let view = connect_error::view_of(&error);
@@ -686,7 +873,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                             message: connect_error::tls_failure_message(*kind, &view.message),
                         },
                     );
-                    return;
+                    return None;
                 }
             }
             confirm_handshake(report, handshake.take());
@@ -739,60 +926,12 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
                     );
                 }
             }
-            return;
+            return None;
         }
     };
     report.pass(DiagnosisStageKind::Authentication, started, None);
 
-    // database -------------------------------------------------------------
-    let started = Instant::now();
-    let version = client
-        .query_one("SELECT current_setting('server_version')", &[])
-        .await
-        .map(|row| row.get::<_, String>(0));
-    let server_version = match version {
-        Ok(version) => version,
-        Err(error) => {
-            let view = connect_error::view_of(&error);
-            report.fail(
-                DiagnosisStageKind::Database,
-                started,
-                FailureKind::Other,
-                view.db_message.unwrap_or(view.message),
-            );
-            return;
-        }
-    };
-    // The server's own account of this session's transport. Missing view
-    // (very old servers) leaves the handshake-derived values in place.
-    if let Ok(row) = client
-        .query_one(
-            "SELECT ssl, version, cipher, client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-            &[],
-        )
-        .await
-    {
-        let ssl: bool = row.get(0);
-        let protocol: Option<String> = row.get(1);
-        let cipher: Option<String> = row.get(2);
-        let client_cert: bool = row.get(3);
-        if let Some(DiagnosisStage {
-            result: StageResult::Passed { detail, .. },
-            ..
-        }) = report
-            .stages
-            .iter_mut()
-            .find(|s| s.stage == DiagnosisStageKind::Tls)
-        {
-            *detail = Some(tls_detail(ssl, protocol, cipher, client_cert, mode, pool_hostname_verification));
-        }
-    }
-    report.latency_ms = elapsed_ms(overall);
-    report.pass(
-        DiagnosisStageKind::Database,
-        started,
-        Some(StageDetail::Database { server_version }),
-    );
+    Some(client)
 }
 
 /// Record transport facts known from configuration before DNS or startup so

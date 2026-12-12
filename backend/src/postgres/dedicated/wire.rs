@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -35,6 +35,7 @@ pub(crate) enum WireTransaction {
 #[derive(Default)]
 pub(crate) struct WireState {
     status: AtomicU8,
+    encrypted: AtomicBool,
     /// Process ID announced in BackendKeyData; 0 until seen.
     key_pid: AtomicI32,
 }
@@ -54,6 +55,10 @@ impl WireState {
             b'E' => Some(WireTransaction::Failed),
             _ => None,
         }
+    }
+
+    pub(super) fn encrypted(&self) -> bool {
+        self.encrypted.load(Ordering::SeqCst)
     }
 
     pub(crate) fn key_pid(&self) -> Option<i32> {
@@ -307,6 +312,7 @@ where
         let connecting = self.inner.connect(stream);
         Box::pin(async move {
             let stream = connecting.await?;
+            state.encrypted.store(true, Ordering::SeqCst);
             Ok(Observed::decrypted(stream, state))
         })
     }

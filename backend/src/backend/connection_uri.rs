@@ -24,6 +24,8 @@ pub struct ParsedPostgresUri {
     /// None preserves the form's current TLS mode.
     pub tls_mode: Option<DevelopmentTlsMode>,
     pub alternate_hosts: Option<String>,
+    pub target_session_attrs: Option<String>,
+    pub load_balance_hosts: Option<String>,
     pub channel_binding: Option<String>,
     pub application_name: Option<String>,
     pub connect_timeout_ms: Option<u32>,
@@ -176,6 +178,8 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     let mut first_sslmode = None;
     let mut system_roots = false;
     let mut fallback_name = None;
+    let mut target_session_attrs = None;
+    let mut load_balance_hosts = None;
     let mut channel_binding = None;
     let mut application_name = None;
     let mut connect_timeout_ms = None;
@@ -236,6 +240,14 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
                     .filter(|s| *s > 0)
                     .ok_or(UriError::InvalidDriverOption)?;
                 set_unique(&mut keepalive_seconds, seconds)?;
+                continue;
+            }
+            "target_session_attrs" => {
+                set_unique(&mut target_session_attrs, value.into_owned())?;
+                continue;
+            }
+            "load_balance_hosts" => {
+                set_unique(&mut load_balance_hosts, value.into_owned())?;
                 continue;
             }
             "channel_binding" => {
@@ -308,6 +320,7 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     if host.starts_with('/') {
         if hostaddr.is_some()
             || alternate_hosts.is_some()
+            || load_balance_hosts.as_deref() == Some("random")
             || tls_mode.is_some_and(|mode| mode != DevelopmentTlsMode::Disable)
             || ignored_params
                 .iter()
@@ -332,7 +345,14 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     {
         return Err(UriError::InvalidChannelBinding);
     }
+    crate::postgres::connect_spec::validate_routing(
+        target_session_attrs.as_deref(),
+        load_balance_hosts.as_deref(),
+    )
+    .map_err(|_| UriError::InvalidDriverOption)?;
     Ok(ParsedPostgresUri {
+        target_session_attrs,
+        load_balance_hosts,
         alternate_hosts,
         channel_binding,
         application_name: application_name.or(fallback_name),
@@ -397,6 +417,7 @@ pub fn build_postgres_uri(
             .map_err(|_| UriError::UnsupportedHost)?;
         if input.tls.mode != DevelopmentTlsMode::Disable
             || input.driver_options.alternate_hosts.is_some()
+            || input.driver_options.load_balance_hosts.as_deref() == Some("random")
             || input.ssh_tunnel.is_some()
         {
             return Err(UriError::InvalidDriverOption);
@@ -434,6 +455,17 @@ pub fn build_postgres_uri(
     };
     if tls.mode != DevelopmentTlsMode::Prefer {
         option("sslmode", tls_name(tls.mode));
+    }
+    crate::postgres::connect_spec::validate_routing(
+        options.target_session_attrs.as_deref(),
+        options.load_balance_hosts.as_deref(),
+    )
+    .map_err(|_| UriError::InvalidDriverOption)?;
+    if let Some(target) = options.target_session_attrs.as_deref() {
+        option("target_session_attrs", target);
+    }
+    if let Some(balance) = options.load_balance_hosts.as_deref() {
+        option("load_balance_hosts", balance);
     }
     if let Some(binding) = options.channel_binding.as_deref() {
         if !matches!(binding, "disable" | "prefer" | "require")
@@ -646,7 +678,7 @@ fn reject_controls(value: &str) -> Result<(), UriError> {
     }
 }
 
-fn decode_component(input: &str) -> Result<String, UriError> {
+pub(super) fn decode_component(input: &str) -> Result<String, UriError> {
     let mut decoded = Vec::with_capacity(input.len());
     let mut bytes = input.bytes();
     while let Some(byte) = bytes.next() {

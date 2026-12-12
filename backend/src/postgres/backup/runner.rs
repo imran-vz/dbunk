@@ -478,24 +478,39 @@ async fn job_command(
     }
 }
 
-/// Never give libpq the list. Select a reachable endpoint before disclosing
-/// credentials, then pin all subprocess connections to that IP, port and
+/// Never give libpq the list. Select one endpoint before invoking the tool,
+/// then pin all subprocess connections to that IP, port and
 /// TLS name. A failed startup or partial restore must never be replayed.
 async fn tool_target(
     spec: &connect_spec::ResolvedPostgresConnectSpec,
-) -> Result<(String, u16, tls::ResolvedTls), PgToolJobError> {
+) -> Result<(String, u16, tls::ResolvedTls, Option<String>), PgToolJobError> {
+    let mut routes = connect_spec::Routes::new(spec)
+        .map_err(|_| PgToolJobError::invalid("host", "Invalid PostgreSQL routing settings"))?;
+    if routes.target != connect_spec::Target::Any {
+        return crate::postgres::dedicated::tool_target(spec)
+            .await
+            .map_err(|_| {
+                PgToolJobError::invalid(
+                    "target_session_attrs",
+                    "Could not authenticate and verify a PostgreSQL target for this job",
+                )
+            });
+    }
     // PGHOSTADDR must be numeric when --host supplies a separate TLS name.
     let resolve_override = spec.tls.server_name_differs_from(&spec.host)
         && spec.host.parse::<std::net::IpAddr>().is_err();
-    if spec.driver_options.alternate_hosts.is_none() && !resolve_override {
-        return Ok((spec.host.clone(), spec.port, spec.tls.clone()));
+    if spec.driver_options.alternate_hosts.is_none()
+        && spec.driver_options.load_balance_hosts.as_deref() != Some("random")
+        && !resolve_override
+    {
+        return Ok((spec.host.clone(), spec.port, spec.tls.clone(), None));
     }
     let timeout = spec
         .connect_timeout
         .unwrap_or(connect_spec::DEFAULT_CONNECT_TIMEOUT);
     let select = async {
         let mut progress = connect_spec::DialProgress::default();
-        let (mut socket, selected) = connect_spec::dial(spec, &mut progress).await?;
+        let (mut socket, selected) = routes.dial(&mut progress).await?;
         let address = match &socket {
             connect_spec::Socket::Tcp(stream) => stream.peer_addr()?,
             #[cfg(unix)]
@@ -513,7 +528,7 @@ async fn tool_target(
                 crate::PgTlsMode::Disable
             };
         }
-        Ok::<_, std::io::Error>((address.ip().to_string(), address.port(), tls))
+        Ok::<_, std::io::Error>((address.ip().to_string(), address.port(), tls, None))
     };
     tokio::time::timeout(timeout, select)
         .await
@@ -532,7 +547,7 @@ async fn connection_command(
         .map_err(|_| PgToolJobError::invalid("driver", "Invalid PostgreSQL connection policy"))?;
     let spec = connect_spec::ResolvedPostgresConnectSpec::from_postgres(connection);
     let driver = connection.driver_options.as_ref();
-    let (host, port, resolved) = tool_target(&spec).await?;
+    let (host, port, resolved, target) = tool_target(&spec).await?;
     if host.is_empty()
         || host.contains(',')
         || resolved.server_name.starts_with('@')
@@ -564,6 +579,12 @@ async fn connection_command(
             .replace('\\', "\\\\")
             .replace('\'', "\\'")
     );
+    // Use conninfo instead of the environment so an older libpq must
+    // reject an unsupported target rather than silently ignore the policy.
+    if let Some(target) = target.as_deref() {
+        conninfo.push_str(" target_session_attrs=");
+        conninfo.push_str(target);
+    }
     if let Some(idle) = spec.keepalive {
         conninfo.push_str(&format!(" keepalives_idle={}", idle.as_secs()));
     }
@@ -1298,6 +1319,31 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_host_tool_rechecks_the_selected_server_role_on_its_own_login() {
+        use crate::postgres::dedicated::routing_tests::{endpoint, profile};
+        let (first, server_one) = endpoint("f").await;
+        let (second, server_two) = endpoint("t").await;
+        let saved = profile(first, second, "prefer-standby");
+        let (command, _material) = connection_command(&saved, Path::new("pg_dump"))
+            .await
+            .unwrap();
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        let selected_port = second.to_string();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--port", selected_port.as_str()]));
+        assert!(args
+            .iter()
+            .any(|arg| arg.ends_with(" target_session_attrs=standby")));
+        server_one.await.unwrap();
+        server_two.await.unwrap();
     }
 
     #[tokio::test]

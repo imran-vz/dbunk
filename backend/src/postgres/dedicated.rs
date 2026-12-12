@@ -17,12 +17,14 @@ use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::connect_error::{self, ConnectFailure};
-use super::connect_spec::{Peer, ResolvedPostgresConnectSpec, Socket};
+use super::connect_spec::{self, Peer, ResolvedPostgresConnectSpec, Routes, Socket, Verdict};
 use super::options::driver_option_sql;
 use super::tls;
 use crate::{ConnectionPooling, TlsFailureKind};
 
 mod pooling;
+#[cfg(test)]
+pub(crate) mod routing_tests;
 pub(crate) use pooling::known as known_pooling;
 pub(crate) mod reported;
 pub(crate) mod wire;
@@ -35,6 +37,7 @@ pub(crate) struct Notice {
     pub message: String,
 }
 
+#[derive(Clone)]
 pub(crate) enum NoticeSink {
     Ignore,
     /// Byte- and count-bounded maintenance diagnostics. Truncate borrowed wire
@@ -270,6 +273,9 @@ pub(crate) async fn connect_tracked(
 ) -> Result<DedicatedConnection, DedicatedError> {
     let (mut connection, selected) = open(spec, notices, tracked).await?;
     connection.pooling = detect_pooling(&selected, &connection.client, &connection.wire).await;
+    if selected.has_target() && connection.pooling.pools_transactions() {
+        return Err(selection_error(connect_spec::UNSTABLE_TARGET));
+    }
     // Behind a transaction pooler a session SET lands on whichever server
     // process ran it and stays there for other clients, so none is sent.
     let statements = if connection.pooling.pools_transactions() {
@@ -313,81 +319,161 @@ async fn open<'a>(
         kind: TlsFailureKind::InvalidLocalMaterial,
         message: error.to_string(),
     })?;
-    let client_cert = spec.tls.client_auth_configured();
-    let reported = ReportedParameters::new();
-    let wire = WireState::new();
-    let (client, driver, selected, peer) = with_deadline(spec, async {
-        let mut progress = super::connect_spec::DialProgress::default();
-        let (socket, selected) = super::connect_spec::dial(spec, &mut progress)
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::TimedOut {
-                    DedicatedError::Timeout {
-                        operation: "connect".into(),
+    let mut routes = Routes::new(spec).map_err(|_| selection_error(connect_spec::PROBE_FAILED))?;
+    with_deadline(spec, async {
+        let mut fallback = None;
+        let mut mismatch = false;
+        loop {
+            let mut progress = connect_spec::DialProgress::default();
+            let (socket, mut selected) = match routes.dial(&mut progress).await {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    if let Some(candidate) = fallback {
+                        return Ok(candidate);
                     }
-                } else {
-                    DedicatedError::ConnectionLost
+                    return Err(if mismatch {
+                        selection_error(connect_spec::NO_MATCH)
+                    } else if error.kind() == std::io::ErrorKind::TimedOut {
+                        DedicatedError::Timeout {
+                            operation: "connect".into(),
+                        }
+                    } else {
+                        DedicatedError::ConnectionLost
+                    });
                 }
-            })?;
-        let peer = socket
-            .prepare(selected.keepalive)
-            .map_err(|_| DedicatedError::ConnectionLost)?;
-        // Only TCP establishment can select another host. Never repeat
-        // startup, authentication, session setup or a statement.
-        let mut config = selected.tokio_config();
-        config.ssl_mode(tls::tokio_ssl_mode(selected.tls.mode));
-        let socket = Observed::socket(socket, wire.clone());
-        match &tls_config {
-            Some(tls_config) => {
-                let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
-                let Ok(connector) = MakeTlsConnect::<Observed<Socket>>::make_tls_connect(
-                    &mut make,
-                    &selected.tls.server_name,
-                );
-                let (client, connection) = config
-                    .connect_raw(socket, ObservedTls::new(connector, wire.clone()))
-                    .await
-                    .map_err(|error| classify(&error, client_cert))?;
-                Ok((
-                    client,
-                    spawn_driver(connection, notices, reported.clone()),
-                    selected,
-                    peer,
-                ))
+            };
+            // Only a successful, negative role probe permits another login.
+            // No application settings or statements run on rejected peers.
+            let connection = authenticate(
+                socket,
+                &selected,
+                tls_config.clone(),
+                notices.clone(),
+                tracked,
+            )
+            .await?;
+            let verdict = routes
+                .target
+                .check(&connection.client)
+                .await
+                .map_err(|_| selection_error(connect_spec::PROBE_FAILED))?;
+            if routes.target == connect_spec::Target::PreferStandby {
+                // A subprocess can now require the selected role instead of
+                // performing another prefer-standby search on its one host.
+                let role = if verdict == Verdict::Accept {
+                    "standby"
+                } else {
+                    "primary"
+                };
+                selected.to_mut().driver_options.target_session_attrs = Some(role.into());
             }
-            None => {
-                let (client, connection) = config
-                    .connect_raw(socket, NoTls)
-                    .await
-                    .map_err(|error| classify(&error, client_cert))?;
-                Ok((
-                    client,
-                    spawn_driver(connection, notices, reported.clone()),
-                    selected,
-                    peer,
-                ))
+            match verdict {
+                Verdict::Accept => return Ok((connection, selected)),
+                Verdict::Reserve if fallback.is_none() => fallback = Some((connection, selected)),
+                Verdict::Reserve | Verdict::Reject => drop(connection),
             }
+            mismatch = true;
         }
     })
-    .await?;
-    // From this point every early return aborts the socket driver.
+    .await
+}
+
+fn selection_error(message: &str) -> DedicatedError {
+    DedicatedError::Database {
+        code: None,
+        message: message.to_owned(),
+        severity: None,
+        position: None,
+    }
+}
+
+async fn authenticate(
+    socket: Socket,
+    selected: &ResolvedPostgresConnectSpec,
+    tls_config: TlsConfig,
+    notices: NoticeSink,
+    tracked: Option<&DriverJoins>,
+) -> Result<DedicatedConnection, DedicatedError> {
+    let client_cert = selected.tls.client_auth_configured();
+    let reported = ReportedParameters::new();
+    let wire = WireState::new();
+    let peer = socket
+        .prepare(selected.keepalive)
+        .map_err(|_| DedicatedError::ConnectionLost)?;
+    let mut config = selected.tokio_config();
+    config.ssl_mode(tls::tokio_ssl_mode(selected.tls.mode));
+    let socket = Observed::socket(socket, wire.clone());
+    let (client, driver) = match &tls_config {
+        Some(tls_config) => {
+            let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
+            let Ok(connector) = MakeTlsConnect::<Observed<Socket>>::make_tls_connect(
+                &mut make,
+                &selected.tls.server_name,
+            );
+            let (client, connection) = config
+                .connect_raw(socket, ObservedTls::new(connector, wire.clone()))
+                .await
+                .map_err(|error| classify(&error, client_cert))?;
+            (client, spawn_driver(connection, notices, reported.clone()))
+        }
+        None => {
+            let (client, connection) = config
+                .connect_raw(socket, NoTls)
+                .await
+                .map_err(|error| classify(&error, client_cert))?;
+            (client, spawn_driver(connection, notices, reported.clone()))
+        }
+    };
     let driver = DriverTask::new(driver, tracked);
     let cancel = CancelHandle {
         token: client.cancel_token(),
         peer,
         server_name: selected.tls.server_name.clone(),
     };
+    Ok(DedicatedConnection {
+        client: Arc::new(client),
+        cancel,
+        tls: tls_config,
+        reported,
+        wire,
+        pooling: ConnectionPooling::Direct,
+        _driver: driver,
+    })
+}
+
+/// A libpq tool cannot reuse the native socket. Select without session
+/// settings, then make libpq verify the target again on its own connection.
+pub(super) async fn tool_target(
+    spec: &ResolvedPostgresConnectSpec,
+) -> Result<(String, u16, tls::ResolvedTls, Option<String>), DedicatedError> {
+    let (session, selected) = open(spec, NoticeSink::Ignore, None).await?;
+    if detect_pooling(&selected, &session.client, &session.wire)
+        .await
+        .pools_transactions()
+    {
+        return Err(selection_error(connect_spec::UNSTABLE_TARGET));
+    }
+    let host = match &session.cancel.peer {
+        Peer::Tcp(address) => address.ip().to_string(),
+        #[cfg(unix)]
+        Peer::Unix(_) => selected.host.clone(),
+    };
+    let mut tls = selected.tls.clone();
+    if tls.mode == crate::PgTlsMode::Prefer {
+        tls.mode = if session.wire.encrypted() {
+            crate::PgTlsMode::Require
+        } else if tls.client_auth_configured() || tls.root_cert_path.is_some() {
+            return Err(selection_error("The PostgreSQL target declined TLS"));
+        } else {
+            crate::PgTlsMode::Disable
+        };
+    }
+    session.close().await;
     Ok((
-        DedicatedConnection {
-            client: Arc::new(client),
-            cancel,
-            tls: tls_config,
-            reported,
-            wire,
-            pooling: ConnectionPooling::Direct,
-            _driver: driver,
-        },
-        selected,
+        host,
+        selected.port,
+        tls,
+        selected.driver_options.target_session_attrs.clone(),
     ))
 }
 
@@ -521,7 +607,11 @@ async fn with_deadline<T>(
     spec: &ResolvedPostgresConnectSpec,
     future: impl std::future::Future<Output = Result<T, DedicatedError>>,
 ) -> Result<T, DedicatedError> {
-    match spec.connect_timeout {
+    let timeout = spec.connect_timeout.or_else(|| {
+        spec.has_target()
+            .then_some(connect_spec::DEFAULT_CONNECT_TIMEOUT)
+    });
+    match timeout {
         Some(limit) => {
             tokio::time::timeout(limit, future)
                 .await

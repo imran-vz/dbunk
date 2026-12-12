@@ -422,3 +422,26 @@ async fn unix_socket_diagnosis_skips_dns_and_tls_but_attributes_startup_failures
     ));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn an_unmatched_target_is_a_database_failure_before_role_setup() {
+    use crate::postgres::dedicated::routing_tests::{endpoint, profile};
+    let (first, server_one) = endpoint("f").await;
+    let (second, server_two) = endpoint("f").await;
+    let saved = profile(first, second, "standby");
+    let (_cancel, receiver) = watch::channel(false);
+    let report = run(&saved, &DriverJoins::default(), receiver)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.outcome,
+        NativeDiagnosisOutcome::Failed {
+            stage: NativeStageKind::Database
+        }
+    ));
+    assert!(
+        matches!(&report.stages[5].result, NativeStageResult::Failed{message, ..} if message == connect_spec::NO_MATCH)
+    );
+    server_one.await.unwrap();
+    server_two.await.unwrap();
+}

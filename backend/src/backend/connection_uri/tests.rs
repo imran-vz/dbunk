@@ -151,6 +151,8 @@ fn multi_host_and_binding_round_trip_without_credentials() {
     let mut saved = input();
     saved.driver_options.alternate_hosts = Some("backup, [2001:db8::5]:6543".into());
     saved.driver_options.channel_binding = Some("require".into());
+    saved.driver_options.target_session_attrs = Some("read-write".into());
+    saved.driver_options.load_balance_hosts = Some("random".into());
     saved.driver_options.application_name = Some("Orders + Sales".into());
     saved.driver_options.connect_timeout_ms = Some(5_000);
     let exported = build_postgres_uri(&saved).unwrap();
@@ -163,6 +165,8 @@ fn multi_host_and_binding_round_trip_without_credentials() {
         Some("backup:5433,[2001:db8::5]:6543")
     );
     assert_eq!(parsed.channel_binding.as_deref(), Some("require"));
+    assert_eq!(parsed.target_session_attrs.as_deref(), Some("read-write"));
+    assert_eq!(parsed.load_balance_hosts.as_deref(), Some("random"));
     assert_eq!(parsed.application_name.as_deref(), Some("Orders + Sales"));
     assert_eq!(parsed.connect_timeout_ms, Some(5000));
     assert!(parsed.password.is_none());
@@ -191,6 +195,9 @@ fn ambiguous_or_unsupported_uri_shapes_refuse_without_endpoint_normalization() {
         "postgres://h,a,b,c,d,e,f,g,h,i/db",
         "postgres://h/db?sslmode=disable&channel_binding=require",
         "postgres://h/db?channel_binding=invalid",
+        "postgres://h/db?target_session_attrs=invalid",
+        "postgres://h/db?target_session_attrs=primary&target_session_attrs=standby",
+        "postgres://h/db?load_balance_hosts=shuffle",
         "postgres://h/db?channel_binding=disable&channel_binding=require",
         "postgres://h/db?connect_timeout=-1",
         "postgres://h/db?connect_timeout=4294968",

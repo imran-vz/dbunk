@@ -1,3 +1,5 @@
+mod routing;
+pub(crate) use routing::{validate_routing, Routes, Target, Verdict, NO_MATCH, PROBE_FAILED};
 mod socket;
 pub(crate) use socket::{Peer, Socket};
 
@@ -9,6 +11,8 @@ use std::time::Duration;
 /// one-shot connect (diagnosis, Test Connection) is bounded by this so an
 /// unreachable host cannot hold the caller until the OS TCP timeout.
 pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const UNSTABLE_TARGET: &str =
+    "A transaction pooler cannot guarantee PostgreSQL target_session_attrs across requests";
 
 /// Parse the saved comma-separated fallback list. A missing port inherits
 /// the primary endpoint's port. Brackets disambiguate IPv6 with a port.
@@ -48,6 +52,10 @@ pub(crate) fn alternates(value: &str, default_port: u16) -> Result<Vec<(&str, u1
 }
 
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
+    validate_routing(
+        options.target_session_attrs.as_deref(),
+        options.load_balance_hosts.as_deref(),
+    )?;
     if let Some(hosts) = &options.alternate_hosts {
         alternates(hosts, 5432)?;
     }
@@ -114,6 +122,11 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
     }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
+        if options.load_balance_hosts.as_deref() == Some("random")
+            && (pg.host.starts_with('/') || pg.ssh_tunnel.enabled)
+        {
+            return Err("Random PostgreSQL host order requires a direct TCP connection".into());
+        }
         if pg.ssh_tunnel.enabled && options.alternate_hosts.is_some() {
             return Err("PostgreSQL alternate hosts require a direct connection".into());
         }
@@ -135,6 +148,17 @@ pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
         return Err("The SQLx metadata driver cannot verify a separate PostgreSQL TLS name".into());
     }
     if let Some(options) = &pg.driver_options {
+        if options
+            .target_session_attrs
+            .as_deref()
+            .is_some_and(|v| v != "any")
+            || options.load_balance_hosts.as_deref() == Some("random")
+        {
+            return Err(
+                "PostgreSQL target selection and host balancing require the dedicated query driver"
+                    .into(),
+            );
+        }
         if options.alternate_hosts.is_some()
             || options.channel_binding.as_deref() == Some("require")
         {
@@ -152,80 +176,6 @@ pub(crate) struct DialProgress {
     pub local: bool,
     pub addresses: Vec<std::net::SocketAddr>,
     pub tcp_started: Option<std::time::Instant>,
-}
-
-pub(crate) async fn dial<'a>(
-    spec: &'a ResolvedPostgresConnectSpec,
-    progress: &mut DialProgress,
-) -> std::io::Result<(Socket, std::borrow::Cow<'a, ResolvedPostgresConnectSpec>)> {
-    use std::borrow::Cow;
-    use std::io::{Error, ErrorKind};
-    if spec.host.starts_with('/') {
-        progress.local = true;
-        progress.tcp_started = Some(std::time::Instant::now());
-        #[cfg(unix)]
-        {
-            if spec.tls.mode != crate::PgTlsMode::Disable
-                || spec.driver_options.alternate_hosts.is_some()
-            {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            let path = socket_path(&spec.host, spec.port)
-                .map_err(|msg| Error::new(ErrorKind::InvalidInput, msg))?;
-            return Ok((Socket::unix(path).await?, Cow::Borrowed(spec)));
-        }
-        #[cfg(not(unix))]
-        return Err(ErrorKind::Unsupported.into());
-    }
-    let mut hosts = vec![(spec.host.as_str(), spec.port)];
-    if let Some(value) = &spec.driver_options.alternate_hosts {
-        hosts.extend(
-            alternates(value, spec.port)
-                .map_err(|message| Error::new(ErrorKind::InvalidInput, message))?,
-        );
-    }
-    let budget = spec.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT) / hosts.len() as u32;
-    let multiple = hosts.len() > 1;
-    let mut last = ErrorKind::NotFound;
-    for (host, port) in hosts {
-        let attempt = async {
-            let addresses = tokio::net::lookup_host((host, port))
-                .await?
-                .take(33)
-                .collect::<Vec<_>>();
-            if addresses.is_empty() || addresses.len() > 32 {
-                return Err(Error::from(ErrorKind::InvalidData));
-            }
-            progress.addresses = addresses;
-            progress.tcp_started = Some(std::time::Instant::now());
-            tokio::net::TcpStream::connect(progress.addresses.as_slice()).await
-        };
-        let result = if multiple {
-            tokio::time::timeout(budget, attempt)
-                .await
-                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
-        } else {
-            attempt.await
-        };
-        match result {
-            Ok(stream) => {
-                let selected = if host == spec.host && port == spec.port {
-                    Cow::Borrowed(spec)
-                } else {
-                    let mut selected = spec.clone();
-                    selected.host = host.to_owned();
-                    selected.port = port;
-                    if !spec.driver_options.tls_name_override {
-                        selected.tls.server_name = host.to_owned();
-                    }
-                    Cow::Owned(selected)
-                };
-                return Ok((Socket::Tcp(stream), selected));
-            }
-            Err(error) => last = error.kind(),
-        }
-    }
-    Err(last.into())
 }
 
 #[derive(Clone)]
@@ -247,6 +197,13 @@ pub(crate) struct ResolvedPostgresConnectSpec {
 }
 
 impl ResolvedPostgresConnectSpec {
+    pub(crate) fn has_target(&self) -> bool {
+        self.driver_options
+            .target_session_attrs
+            .as_deref()
+            .is_some_and(|value| value != "any")
+    }
+
     pub(crate) fn from_connection(connection: &StoredConnection) -> Result<Self, ()> {
         let StoredConnection::PostgreSQL(pg) = connection else {
             return Err(());
@@ -484,6 +441,23 @@ mod tests {
             alternate_hosts: Some("other".into()),
             ..Default::default()
         });
+        assert!(validate_connection(&pg).is_err());
+    }
+
+    #[test]
+    fn sqlx_never_ignores_target_or_random_host_settings() {
+        let mut pg = connection(Some(PgDriverOptions {
+            target_session_attrs: Some("read-write".into()),
+            ..Default::default()
+        }));
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        pg.driver_options.as_mut().unwrap().target_session_attrs = Some("any".into());
+        assert!(validate_sqlx(&pg).is_ok());
+        pg.driver_options.as_mut().unwrap().load_balance_hosts = Some("random".into());
+        assert!(validate_connection(&pg).is_ok());
+        assert!(validate_sqlx(&pg).is_err());
+        pg.ssh_tunnel.enabled = true;
         assert!(validate_connection(&pg).is_err());
     }
 }

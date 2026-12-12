@@ -102,6 +102,8 @@ fn section<'a>(text: &'a str, service: &str) -> Result<HashMap<&'a str, &'a str>
                 | "sslrootcert"
                 | "sslcert"
                 | "sslkey"
+                | "target_session_attrs"
+                | "load_balance_hosts"
                 | "channel_binding"
                 | "application_name"
                 | "fallback_application_name"
@@ -110,9 +112,7 @@ fn section<'a>(text: &'a str, service: &str) -> Result<HashMap<&'a str, &'a str>
                 _,
             ) => {}
             // These settings already match the native driver.
-            ("target_session_attrs", "any")
-            | ("load_balance_hosts", "disable")
-            | ("sslnegotiation", "postgres")
+            ("sslnegotiation", "postgres")
             | ("sslsni", "1")
             | ("gssencmode", "disable")
             | ("sslcompression", "0")
@@ -235,6 +235,9 @@ pub fn parse_postgres_service(
         alternate_hosts,
     } = parse_host_list(endpoints, get("port")).map_err(|error| error.to_string())?;
     if host.starts_with('/') {
+        if get("load_balance_hosts") == Some("random") {
+            return Err("Random PostgreSQL host order requires a direct TCP connection".into());
+        }
         if (get("sslmode").is_some() && tls.mode != DevelopmentTlsMode::Disable)
             || get("sslrootcert").is_some()
             || tls.client_cert_path.is_some()
@@ -243,6 +246,9 @@ pub fn parse_postgres_service(
         }
         tls.mode = DevelopmentTlsMode::Disable;
     }
+    let target_session_attrs = get("target_session_attrs");
+    let load_balance_hosts = get("load_balance_hosts");
+    crate::postgres::connect_spec::validate_routing(target_session_attrs, load_balance_hosts)?;
     let channel_binding = get("channel_binding");
     if !matches!(
         channel_binding,
@@ -284,6 +290,8 @@ pub fn parse_postgres_service(
         tls,
         driver_options: DevelopmentDriverOptions {
             alternate_hosts,
+            target_session_attrs: target_session_attrs.map(str::to_owned),
+            load_balance_hosts: load_balance_hosts.map(str::to_owned),
             channel_binding: channel_binding.map(str::to_owned),
             application_name: application_name.map(str::to_owned),
             connect_timeout_ms,
@@ -304,6 +312,7 @@ mod tests {
                     user=reader\r\ndbname=orders\r\npassword=SECRET#part=two\r\n\
                     sslmode=require\r\nsslrootcert=/local/ca.pem\r\n\
                     sslcert=/local/user.pem\r\nsslkey=/local/key.pem\r\n\
+                    target_session_attrs=prefer-standby\r\nload_balance_hosts=random\r\n\
                     application_name=Data viewer\r\nchannel_binding=require\r\n\
                     connect_timeout=3\r\nkeepalives_idle=15\r\n\
                     [another]\r\npassword=wrong";
@@ -325,6 +334,11 @@ mod tests {
             Some("db2:5432,[::1]:6543")
         );
         assert_eq!(options.application_name.as_deref(), Some("Data viewer"));
+        assert_eq!(
+            options.target_session_attrs.as_deref(),
+            Some("prefer-standby")
+        );
+        assert_eq!(options.load_balance_hosts.as_deref(), Some("random"));
         assert_eq!(options.channel_binding.as_deref(), Some("require"));
         assert_eq!(options.connect_timeout_ms, Some(3000));
         assert_eq!(options.keepalive_seconds, Some(15));
@@ -368,7 +382,7 @@ mod tests {
             "sslmode=require\nsslrootcert=system",
             "sslkey=/private/key",
             "sslrootcert=relative.pem\nsslmode=verify-full",
-            "target_session_attrs=read-write",
+            "target_session_attrs=invalid",
         ] {
             let text = format!("[prod]\nhost=example\npassword=SECRET\n{invalid}");
             let message = parse_postgres_service(&text, "prod").unwrap_err();
