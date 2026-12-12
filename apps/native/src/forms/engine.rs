@@ -30,6 +30,7 @@ pub(super) enum Toggle {
     EntraToken,
     Kerberos,
     AzureCli,
+    ManagedIdentity,
     AzureRedirect,
     SeedsOnly,
     CassandraTls,
@@ -55,6 +56,7 @@ pub(super) struct Toggles {
     pub(super) aad_token: bool,
     pub(super) kerberos: bool,
     pub(super) azure_cli: bool,
+    pub(super) managed_identity: bool,
     pub(super) azure_redirect: bool,
     pub(super) seeds_only: bool,
     pub(super) cassandra_tls: bool,
@@ -81,6 +83,7 @@ impl Default for Toggles {
             aad_token: false,
             kerberos: false,
             azure_cli: false,
+            managed_identity: false,
             azure_redirect: false,
             seeds_only: false,
             cassandra_tls: true,
@@ -120,6 +123,7 @@ impl Toggles {
                 toggles.aad_token = c.options.aad_token;
                 toggles.kerberos = c.options.sql_kerberos;
                 toggles.azure_cli = c.options.sql_azure_cli;
+                toggles.managed_identity = c.options.sql_managed_identity;
                 toggles.azure_redirect = c.options.sql_azure_redirect;
             }
             DevelopmentEngineConnection::Cassandra(c) => {
@@ -163,6 +167,7 @@ impl Toggles {
             Toggle::EntraToken => self.aad_token,
             Toggle::Kerberos => self.kerberos,
             Toggle::AzureCli => self.azure_cli,
+            Toggle::ManagedIdentity => self.managed_identity,
             Toggle::AzureRedirect => self.azure_redirect,
             Toggle::SeedsOnly => self.seeds_only,
             Toggle::CassandraTls => self.cassandra_tls,
@@ -185,30 +190,15 @@ impl Toggles {
             Toggle::RedisResp3 => self.redis_resp3 = value,
             Toggle::SqlServerTls => self.sql_tls = value,
             Toggle::SqlServerVerify => self.sql_verify = value,
-            Toggle::EntraToken => {
-                self.aad_token = value;
-                if value {
-                    self.kerberos = false;
-                    self.azure_cli = false;
-                    self.sql_tls = true;
-                    self.sql_verify = true;
-                }
-            }
-            Toggle::AzureCli => {
-                self.azure_cli = value;
-                if value {
-                    self.kerberos = false;
-                    self.aad_token = false;
-                    self.sql_tls = true;
-                    self.sql_verify = true;
-                }
-            }
-            Toggle::Kerberos => {
-                self.kerberos = value;
-                if value {
-                    self.aad_token = false;
-                    self.azure_cli = false;
+            Toggle::EntraToken | Toggle::AzureCli | Toggle::ManagedIdentity | Toggle::Kerberos => {
+                self.aad_token = value && toggle == Toggle::EntraToken;
+                self.azure_cli = value && toggle == Toggle::AzureCli;
+                self.managed_identity = value && toggle == Toggle::ManagedIdentity;
+                self.kerberos = value && toggle == Toggle::Kerberos;
+                if self.kerberos {
                     self.azure_redirect = false;
+                }
+                if value {
                     self.sql_tls = true;
                     self.sql_verify = true;
                 }
@@ -233,6 +223,10 @@ impl Toggles {
         }
     }
 
+    pub(super) fn passwordless_sql(self) -> bool {
+        self.kerberos || self.azure_cli || self.managed_identity
+    }
+
     /// Saving and rendering use the same filter. Hidden certificate paths must
     /// not get attached to a different transport after an engine or mode change.
     pub(super) fn shows(self, engine: Engine, key: &str) -> bool {
@@ -243,7 +237,7 @@ impl Toggles {
             "password" | "cipher-compatibility" if engine == Engine::Sqlite => self.sqlcipher,
             "redis-sentinel" | "sentinel-user" | "sentinel-password" => !self.redis_cluster,
             "url-path" => !self.clickhouse_native,
-            "password" if engine == Engine::SqlServer => !self.kerberos && !self.azure_cli,
+            "password" if engine == Engine::SqlServer => !self.passwordless_sql(),
             "user" => {
                 engine != Engine::SqlServer
                     || (!self.aad_token && !self.kerberos && !self.azure_cli)
@@ -261,7 +255,9 @@ impl Toggles {
                     Engine::Redis => self.redis_tls && (identity || self.redis_verify),
                     Engine::ClickHouse => self.https,
                     Engine::Cassandra => self.cassandra_tls && self.cassandra_verify,
-                    Engine::SqlServer => self.sql_tls && self.sql_verify && !self.azure_cli,
+                    Engine::SqlServer => {
+                        self.sql_tls && self.sql_verify && !self.azure_cli && !self.managed_identity
+                    }
                     Engine::Sqlite => false,
                 }
             }
@@ -574,6 +570,9 @@ pub(super) fn input(
     toggles: Toggles,
     ssh_tunnel: Option<DevelopmentSshTunnel>,
 ) -> Result<DevelopmentEngineConnection, String> {
+    if engine == Engine::SqlServer && toggles.managed_identity && ssh_tunnel.is_some() {
+        return Err("Turn off SSH to use an Azure VM managed identity".into());
+    }
     let port = || {
         if engine == Engine::SqlServer && value("host").contains('\\') {
             if !value("port").trim().is_empty() {
@@ -668,6 +667,7 @@ pub(super) fn input(
         aad_token: engine == Engine::SqlServer && toggles.aad_token,
         sql_kerberos: engine == Engine::SqlServer && toggles.kerberos,
         sql_azure_cli: engine == Engine::SqlServer && toggles.azure_cli,
+        sql_managed_identity: engine == Engine::SqlServer && toggles.managed_identity,
         sql_azure_redirect: engine == Engine::SqlServer && toggles.azure_redirect,
         mysql_tls: if engine == Engine::MySql {
             toggles.mysql_tls
@@ -752,7 +752,9 @@ pub(super) fn input(
                 host: value("host").trim().into(),
                 port: port()?,
                 database: value("database").trim().into(),
-                user: if options.aad_token || options.sql_kerberos || options.sql_azure_cli {
+                user: if options.sql_managed_identity {
+                    value("user").trim().to_owned()
+                } else if options.aad_token || options.sql_kerberos || options.sql_azure_cli {
                     String::new()
                 } else {
                     value("user")
@@ -1070,6 +1072,45 @@ mod tests {
         assert!(!toggles.shows(Engine::MySql, "root-cert"));
         toggles.mysql_tls = Some(MySqlTlsMode::Disabled);
         assert!(!toggles.shows(Engine::MySql, "client-key"));
+    }
+
+    #[test]
+    fn managed_identity_preserves_only_its_public_client_id_and_system_trust() {
+        let mut toggles = Toggles::default();
+        for mode in [Toggle::AzureCli, Toggle::Kerberos, Toggle::EntraToken] {
+            toggles.flip(mode);
+            assert!(!toggles.managed_identity);
+            toggles.flip(Toggle::ManagedIdentity);
+            assert!(toggles.managed_identity && toggles.sql_tls && toggles.sql_verify);
+            assert!(!toggles.azure_cli && !toggles.kerberos && !toggles.aad_token);
+        }
+        assert!(toggles.shows(Engine::SqlServer, "user"));
+        for hidden in ["password", "server-name", "root-cert"] {
+            assert!(!toggles.shows(Engine::SqlServer, hidden));
+        }
+        for id in ["", "e15d7628-c847-423a-9cc7-52fde9677104"] {
+            let record = input(
+                Engine::SqlServer,
+                values(&[
+                    ("host", "app.database.windows.net"),
+                    ("port", "1433"),
+                    ("user", id),
+                    ("server-name", "other"),
+                    ("root-cert", "/old"),
+                ]),
+                policy(),
+                toggles,
+                None,
+            )
+            .unwrap();
+            assert!(Toggles::from_settings(&record).managed_identity);
+            assert!(initial_values(&record).contains(&("user", id.into())));
+            let DevelopmentEngineConnection::SqlServer(saved) = record else {
+                panic!()
+            };
+            assert!(saved.options.sql_managed_identity);
+            assert!(saved.options.ca_path.is_none() && saved.options.server_name.is_none());
+        }
     }
 
     #[test]

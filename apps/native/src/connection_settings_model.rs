@@ -180,7 +180,25 @@ fn visit(
                 row("Port", format_args!("{port}"))?;
             }
             row("Database", format_args!("{}", endpoint.database))?;
-            row("User", format_args!("{}", endpoint.user))?;
+            if let Some(dbunk_lib::backend::DevelopmentEngineConnection::SqlServer(sql)) =
+                &c.settings
+                && sql.options.sql_managed_identity
+            {
+                if sql.user.is_empty() {
+                    row(
+                        "Authentication",
+                        format_args!("System-assigned managed identity"),
+                    )?;
+                } else {
+                    row(
+                        "Authentication",
+                        format_args!("User-assigned managed identity"),
+                    )?;
+                    row("Managed identity client ID", format_args!("{}", sql.user))?;
+                }
+            } else {
+                row("User", format_args!("{}", endpoint.user))?;
+            }
             return row("Environment", format_args!("{:?}", c.environment));
         }
         return row(

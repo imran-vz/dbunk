@@ -5,6 +5,7 @@ mod auth;
 mod azure;
 pub(super) mod batches;
 mod browser;
+mod managed;
 mod values;
 
 use std::{io::Write, panic::AssertUnwindSafe};
@@ -16,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::Compat;
 
 use super::{Endpoint, Limits, Rows};
+use crate::backend::table_stream::Sink;
 
 const MAX_RESULT_SETS: usize = 64;
 
@@ -71,7 +73,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     if server.encode_utf16().count() > 128 || endpoint.database.encode_utf16().count() > 128 {
         return Err("SQL Server host and database names must each fit in 128 UTF-16 units".into());
     }
-    if endpoint.sql_kerberos || endpoint.sql_azure_cli {
+    if endpoint.sql_kerberos || endpoint.sql_azure_cli || endpoint.sql_managed_identity {
         return Ok(target);
     }
     if endpoint.aad_token {
@@ -112,6 +114,8 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
         config.authentication(AuthMethod::Integrated);
         #[cfg(not(target_os = "macos"))]
         return Err("SQL Server Kerberos requires macOS".into());
+    } else if endpoint.sql_managed_identity {
+        config.authentication(AuthMethod::aad_token(managed::token(endpoint).await?));
     } else if endpoint.sql_azure_cli {
         config.authentication(AuthMethod::aad_token(azure::token().await?));
     } else if endpoint.aad_token {
@@ -167,6 +171,30 @@ impl Client {
 
     pub(super) fn is_closed(&self) -> bool {
         self.0.is_none()
+    }
+
+    /// Stream one generated table SELECT. Taking the socket before the
+    /// first await retires it on cancellation, writer failure or decoder
+    /// error. Only the final server DONE and a successful flush restore it.
+    pub(super) async fn export_table(&mut self, sql: &str, sink: Sink) -> Result<(), String> {
+        if sink.cancelled() {
+            return Err("Table export cancelled".into());
+        }
+        let mut client = self
+            .0
+            .take()
+            .ok_or("SQL Server session closed. Reconnect to continue")?;
+        let result = AssertUnwindSafe(async {
+            let stream = client.simple_query(sql).await.map_err(query_error)?;
+            export_stream(stream, sink).await
+        })
+        .catch_unwind()
+        .await
+        .map_err(|_| "SQL Server export could not decode the response. Reconnect to continue")?;
+        if result.is_ok() {
+            self.0 = Some(client);
+        }
+        result
     }
 
     pub(super) async fn query(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
@@ -235,6 +263,85 @@ fn query_error(error: Error) -> String {
     }
 }
 
+fn supported_type(ty: tiberius::ColumnType) -> tiberius::Result<&'static str> {
+    if matches!(
+        ty,
+        tiberius::ColumnType::SSVariant | tiberius::ColumnType::Udt
+    ) {
+        return Err(Error::Conversion(values::type_name(ty).into()));
+    }
+    Ok(values::type_name(ty))
+}
+
+/// Account for the cell storage before building a row. Tiberius has already
+/// decoded each LOB, so reject oversized binary, XML and string payloads before
+/// hex expansion or a second copy. None is never interpreted as a partial row.
+fn bounded_cells(
+    row: tiberius::Row,
+    limit: usize,
+) -> tiberius::Result<Option<Vec<Option<String>>>> {
+    let count = row.columns().len();
+    let Some(mut available) =
+        limit.checked_sub(count.saturating_mul(std::mem::size_of::<Option<String>>()))
+    else {
+        return Ok(None);
+    };
+    let mut cells = Vec::with_capacity(count);
+    for value in row {
+        let size = match &value {
+            ColumnData::Binary(Some(bytes)) => bytes.len().saturating_mul(2).saturating_add(2),
+            ColumnData::String(Some(text)) => text.len(),
+            ColumnData::Xml(Some(xml)) => AsRef::<str>::as_ref(xml.as_ref()).len(),
+            _ => 0,
+        };
+        if size > available {
+            return Ok(None);
+        }
+        let cell = values::render(value).map_err(|message| Error::Conversion(message.into()))?;
+        let Some(left) = available.checked_sub(cell.as_ref().map_or(0, String::len)) else {
+            return Ok(None);
+        };
+        available = left;
+        cells.push(cell);
+    }
+    if cells.len() != count {
+        return Err(Error::Protocol("Incomplete SQL Server row".into()));
+    }
+    Ok(Some(cells))
+}
+
+async fn export_stream(mut stream: tiberius::QueryStream<'_>, sink: Sink) -> Result<(), String> {
+    let Some(QueryItem::Metadata(meta)) = stream.try_next().await.map_err(query_error)? else {
+        return Err("SQL Server did not return the table columns".into());
+    };
+    if meta.columns().len() > 4096 {
+        return Err("SQL Server table export exceeds 4,096 columns".into());
+    }
+    let mut columns = Vec::with_capacity(meta.columns().len());
+    for column in meta.columns() {
+        supported_type(column.column_type()).map_err(query_error)?;
+        columns.push(column.name().to_owned());
+    }
+    let mut writer = sink.start(columns)?;
+    loop {
+        if writer.cancelled() {
+            return Err("Table export cancelled".into());
+        }
+        match stream.try_next().await.map_err(query_error)? {
+            Some(QueryItem::Row(row)) => {
+                let cells = bounded_cells(row, 16 * 1024 * 1024)
+                    .map_err(query_error)?
+                    .ok_or("A SQL Server export row exceeds 16 MiB")?;
+                writer.push(cells).await?;
+            }
+            Some(QueryItem::Metadata(_)) => {
+                return Err("Unexpected additional SQL Server result during table export".into())
+            }
+            None => return writer.finish().await,
+        }
+    }
+}
+
 /// Share limits across all result sets, including empty results from procedures.
 /// Tiberius emits decoded rows, so the driver can still allocate one large LOB
 /// before we see it. Never copy such a value into a second, larger buffer.
@@ -257,13 +364,7 @@ async fn collect(
                 }
                 let mut columns = Vec::with_capacity(meta.columns().len());
                 for column in meta.columns() {
-                    let ty = values::type_name(column.column_type());
-                    if matches!(
-                        column.column_type(),
-                        tiberius::ColumnType::SSVariant | tiberius::ColumnType::Udt
-                    ) {
-                        return Err(Error::Conversion(ty.into()));
-                    }
+                    let ty = supported_type(column.column_type())?;
                     columns.push((column.name().to_owned(), ty.to_owned()));
                 }
                 let result = Rows::new(columns);
@@ -282,26 +383,8 @@ async fn collect(
                     truncated = true;
                     break;
                 }
-                let mut available = limits.max_bytes.saturating_sub(set.bytes);
-                let mut cells = Vec::with_capacity(row.columns().len());
-                for value in row {
-                    if let ColumnData::Binary(Some(bytes)) = &value {
-                        if bytes.len().saturating_mul(2).saturating_add(2) > available {
-                            truncated = true;
-                            break;
-                        }
-                    }
-                    let cell = values::render(value)
-                        .map_err(|message| Error::Conversion(message.into()))?;
-                    let len = cell.as_ref().map_or(0, String::len);
-                    if len > available {
-                        truncated = true;
-                        break;
-                    }
-                    available -= len;
-                    cells.push(cell);
-                }
-                if truncated || !set.push(cells, limits) {
+                let available = limits.max_bytes.saturating_sub(set.bytes);
+                if !bounded_cells(row, available)?.is_some_and(|cells| set.push(cells, limits)) {
                     set.truncated = true;
                     truncated = true;
                     break;

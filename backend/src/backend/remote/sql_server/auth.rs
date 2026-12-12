@@ -191,35 +191,7 @@ mod tests {
 
     #[test]
     fn ticket_and_redirect_modes_cannot_be_combined_with_unverified_tls() {
-        let mut endpoint = Endpoint {
-            host: "sales.database.windows.net".into(),
-            port: 1433,
-            user: String::new(),
-            password: String::new(),
-            database: String::new(),
-            tls: true,
-            verify: true,
-            ca_path: None,
-            client_cert: None,
-            client_key: None,
-            server_name: None,
-            read_only: false,
-            aad_token: false,
-            sql_application_name: None,
-            sql_startup: String::new(),
-            sql_azure_cli: false,
-            sql_kerberos: false,
-            sql_azure_redirect: true,
-            local_dc: None,
-            cassandra_peers: None,
-            cassandra_seeds_only: false,
-            cassandra_rack: None,
-            cassandra_page_size: None,
-            cassandra_keepalive_secs: None,
-            consistency: None,
-            serial_consistency: None,
-            compression: None,
-        };
+        let mut endpoint = super::super::tests::azure_endpoint();
         endpoint.sql_azure_cli = true;
         let cli = |e: &Endpoint| super::super::azure::validate(e, &e.host, None);
         assert!(cli(&endpoint).is_ok());

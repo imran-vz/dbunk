@@ -1,5 +1,5 @@
-//! Only an explicitly configured public Azure SQL logical server can receive
-//! an Azure CLI token. Connection records never specify an executable or URL.
+//! Azure CLI and managed identity tokens may only go to a verified public
+//! Azure SQL logical server. Saved records never choose an executable or token URL.
 use super::{auth, Endpoint};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -13,27 +13,30 @@ pub(super) fn validate(
     host: &str,
     instance: Option<&str>,
 ) -> Result<(), String> {
-    if !endpoint.sql_azure_cli {
+    if !endpoint.sql_azure_cli && !endpoint.sql_managed_identity {
         return Ok(());
     }
     if !endpoint.tls
         || !endpoint.verify
         || endpoint.server_name.is_some()
         || endpoint.ca_path.is_some()
+        || endpoint.client_cert.is_some()
+        || endpoint.client_key.is_some()
         || endpoint.port != 1433
         || instance.is_some()
         || auth::azure_zone(host) != Some(".database.windows.net")
     {
-        return Err("Azure CLI sign-in requires a public Azure SQL logical server on port 1433 with system trust and verified TLS".into());
+        return Err("Azure CLI and managed identity require a public Azure SQL logical server on port 1433 with system trust and verified TLS".into());
     }
     if endpoint.sql_kerberos
         || endpoint.aad_token
-        || !endpoint.user.is_empty()
+        || (endpoint.sql_azure_cli && (endpoint.sql_managed_identity || !endpoint.user.is_empty()))
         || !endpoint.password.is_empty()
     {
-        return Err(
-            "Azure CLI sign-in uses the active account. Remove other sign-in methods".into(),
-        );
+        return Err("Choose one SQL Server sign-in method and clear the password".into());
+    }
+    if endpoint.sql_managed_identity {
+        super::managed::client_id(&endpoint.user)?;
     }
     Ok(())
 }

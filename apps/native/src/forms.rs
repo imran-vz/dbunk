@@ -116,7 +116,7 @@ pub struct Form {
     engine: engine::Engine,
     toggles: engine::Toggles,
     saved_aad_token: bool,
-    saved_kerberos: bool,
+    saved_passwordless_sql: bool,
     /// The field whose editor has focus at the last render; its well shows
     /// the accent edge.
     focused_field: Option<&'static str>,
@@ -154,7 +154,7 @@ impl Form {
             engine: engine::Engine::Postgres,
             toggles: engine::Toggles::default(),
             saved_aad_token: false,
-            saved_kerberos: false,
+            saved_passwordless_sql: false,
             focused_field: None,
         }
     }
@@ -301,7 +301,7 @@ impl Form {
             form.toggles = engine::Toggles::from_settings(settings);
             if form.engine == engine::Engine::SqlServer {
                 form.saved_aad_token = form.toggles.aad_token;
-                form.saved_kerberos = form.toggles.kerberos || form.toggles.azure_cli;
+                form.saved_passwordless_sql = form.toggles.passwordless_sql();
             }
             form.environment = policy.environment;
             form.safe = policy.safe_mode;
@@ -697,6 +697,11 @@ impl Form {
         if !self.engine_selectable() || to == self.engine {
             return;
         }
+        if self.engine == engine::Engine::SqlServer && self.toggles.managed_identity {
+            // A client ID is not a login for another database.
+            self.toggles.managed_identity = false;
+            self.replace_field("user", String::new(), window, cx);
+        }
         let changes =
             engine::switch_defaults(self.engine, to, self.toggles, |key| self.value(key, cx));
         for (key, value) in changes {
@@ -727,8 +732,11 @@ impl Form {
     fn update_engine_labels(&mut self, cx: &mut Context<Self>) {
         let cassandra = self.engine == engine::Engine::Cassandra;
         let token = self.engine == engine::Engine::SqlServer && self.toggles.aad_token;
+        let managed = self.engine == engine::Engine::SqlServer && self.toggles.managed_identity;
         for field in &mut self.fields {
             let label = match field.key {
+                "user" if managed => "Managed identity client ID (optional)",
+                "user" => "User",
                 "host" if cassandra => "Contact points (comma separated)",
                 "host" => "Host",
                 "database" if cassandra => "Keyspace",
@@ -754,9 +762,8 @@ impl Form {
 
     fn needs_fresh_sql_secret(&self) -> bool {
         self.engine == engine::Engine::SqlServer
-            && !self.toggles.kerberos
-            && !self.toggles.azure_cli
-            && (self.saved_kerberos || self.saved_aad_token != self.toggles.aad_token)
+            && !self.toggles.passwordless_sql()
+            && (self.saved_passwordless_sql || self.saved_aad_token != self.toggles.aad_token)
     }
 
     /// The credential gate cannot be dismissed until storage is ready: the
@@ -773,9 +780,10 @@ impl Form {
             Kind::Connection { .. } => {
                 let mut errors = validation::connection(self.engine, |key| self.value(key, cx));
                 if self.engine == engine::Engine::SqlServer {
-                    if !self.toggles.aad_token
-                        && !self.toggles.kerberos
-                        && !self.toggles.azure_cli
+                    if self.toggles.managed_identity {
+                        errors.extend(validation::managed_identity(|key| self.value(key, cx)));
+                    } else if !self.toggles.aad_token
+                        && !self.toggles.passwordless_sql()
                         && self.value("user", cx).trim().is_empty()
                     {
                         errors.push(("user", "Enter a SQL Server login".into()));
@@ -963,7 +971,11 @@ impl Form {
             }
             FormAction::EngineToggle(toggle) => {
                 let old = self.toggles.clickhouse_port();
+                let was_managed = self.toggles.managed_identity;
                 self.toggles.flip(toggle);
+                if was_managed != self.toggles.managed_identity {
+                    self.replace_field("user", String::new(), window, cx);
+                }
                 if matches!(toggle, engine::Toggle::Https | engine::Toggle::ChNative)
                     && self.value("port", cx).trim() == old
                 {
@@ -976,6 +988,7 @@ impl Form {
                     toggle,
                     engine::Toggle::EntraToken
                         | engine::Toggle::AzureCli
+                        | engine::Toggle::ManagedIdentity
                         | engine::Toggle::Kerberos
                         | engine::Toggle::SqlCipher
                 ) {

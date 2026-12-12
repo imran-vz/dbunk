@@ -518,6 +518,7 @@ impl Form {
         if engine == Engine::SqlServer {
             for (toggle, label) in [
                 (engine::Toggle::AzureCli, "Azure CLI"),
+                (engine::Toggle::ManagedIdentity, "Managed identity"),
                 (engine::Toggle::Kerberos, "Kerberos ticket"),
                 (engine::Toggle::AzureRedirect, "Azure redirection"),
             ] {
@@ -531,12 +532,15 @@ impl Form {
         }
         for key in ["user", "password"] {
             if let Some(input) = field(self, key) {
-                endpoint =
-                    endpoint.child(if engine == Engine::SqlServer && self.toggles.aad_token {
+                endpoint = endpoint.child(
+                    if engine == Engine::SqlServer
+                        && (self.toggles.aad_token || self.toggles.managed_identity)
+                    {
                         input.col_span_full()
                     } else {
                         input.col_span(2)
-                    });
+                    },
+                );
             }
         }
         let mut section = ui::section("Connection").child(endpoint);
@@ -569,6 +573,10 @@ impl Form {
         } else if engine == Engine::Cassandra && self.tunnel.as_ref().is_some_and(|t| t.enabled) {
             section = section.child(hint(
                 "SSH requires one host, a separate port and Contact points only.",
+            ));
+        } else if engine == Engine::SqlServer && self.toggles.managed_identity {
+            section = section.child(hint(
+                "Uses this Azure VM’s identity to connect directly to Azure SQL. Leave the client ID blank for the system identity.",
             ));
         } else if engine == Engine::SqlServer && self.toggles.azure_cli {
             section = section.child(hint(

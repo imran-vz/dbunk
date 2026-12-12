@@ -85,6 +85,38 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
     errors
 }
 
+pub(super) fn managed_identity(value: impl Fn(&str) -> String) -> Errors {
+    let mut errors = Errors::new();
+    let host = value("host").trim().to_ascii_lowercase();
+    if !host
+        .strip_suffix(".database.windows.net")
+        .is_some_and(|name| {
+            (1..=63).contains(&name.len())
+                && !name.starts_with('-')
+                && !name.ends_with('-')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        errors.push((
+            "host",
+            "Use a logical Azure SQL host such as app.database.windows.net".into(),
+        ));
+    }
+    if value("port").trim() != "1433" {
+        errors.push(("port", "Use port 1433 for Azure SQL".into()));
+    }
+    let user = value("user");
+    let id = user.trim();
+    if !id.is_empty() && (id.len() != 36 || !uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+    {
+        errors.push((
+            "user",
+            "Enter the client ID as a UUID or leave it blank".into(),
+        ));
+    }
+    errors
+}
+
 /// Credential storage. Only Encrypted SQLite takes a password; it must be
 /// typed twice when it is being set. Unencrypted storage and a new password
 /// both need an explicit acknowledgement, as they did in the previous app.
@@ -140,6 +172,23 @@ mod tests {
 
     fn keys(errors: &Errors) -> Vec<&'static str> {
         errors.iter().map(|(key, _)| *key).collect()
+    }
+
+    #[test]
+    fn managed_identity_requires_a_public_azure_sql_name_and_optional_uuid() {
+        assert!(
+            managed_identity(values(&[
+                ("host", "sales.database.windows.net"),
+                ("port", "1433")
+            ]))
+            .is_empty()
+        );
+        let errors = managed_identity(values(&[
+            ("host", "sales.database.windows.net.other"),
+            ("port", "1234"),
+            ("user", "someone"),
+        ]));
+        assert_eq!(keys(&errors), ["host", "port", "user"]);
     }
 
     #[test]

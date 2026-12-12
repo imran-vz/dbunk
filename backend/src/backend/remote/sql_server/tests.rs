@@ -3,6 +3,39 @@ use tiberius::{numeric::Numeric, time};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio_util::compat::TokioAsyncWriteCompatExt;
 
+pub(super) fn azure_endpoint() -> Endpoint {
+    Endpoint {
+        host: "sales.database.windows.net".into(),
+        port: 1433,
+        user: String::new(),
+        password: String::new(),
+        database: String::new(),
+        tls: true,
+        verify: true,
+        ca_path: None,
+        client_cert: None,
+        client_key: None,
+        server_name: None,
+        read_only: false,
+        aad_token: false,
+        sql_application_name: None,
+        sql_startup: String::new(),
+        sql_azure_cli: false,
+        sql_managed_identity: false,
+        sql_kerberos: false,
+        sql_azure_redirect: true,
+        local_dc: None,
+        cassandra_peers: None,
+        cassandra_seeds_only: false,
+        cassandra_rack: None,
+        cassandra_page_size: None,
+        cassandra_keepalive_secs: None,
+        consistency: None,
+        serial_consistency: None,
+        compression: None,
+    }
+}
+
 #[test]
 fn values_keep_null_sign_scale_and_offset() {
     use values::render;
@@ -128,4 +161,58 @@ async fn batch_limits_apply_across_result_sets() {
     assert!(partial.truncated);
     assert_eq!(partial.rows, all.rows);
     assert!(partial.additional.is_empty());
+}
+
+#[tokio::test]
+async fn table_export_streams_past_batch_boundaries_and_keeps_empty_headers() {
+    use crate::backend::table_stream;
+    for count in [0_i32, 257] {
+        let (socket, mut server) = tokio::io::duplex(4096);
+        let peer = async {
+            respond(
+                &mut server,
+                0x12,
+                &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 255, 15, 0, 0, 0, 0, 0, 2],
+            )
+            .await;
+            let mut done = [0; 13];
+            done[0] = 0xfd;
+            respond(&mut server, 0x10, &done).await;
+            let mut body = vec![0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, b'n', 0];
+            for i in 0..count {
+                body.push(0xd1);
+                body.extend_from_slice(&i.to_le_bytes());
+            }
+            body.extend_from_slice(&done);
+            respond(&mut server, 0x01, &body).await;
+        };
+        let (sink, mut input) = table_stream::channel(Default::default());
+        let client = async {
+            let mut config = Config::new();
+            config.encryption(EncryptionLevel::NotSupported);
+            let mut client = tiberius::Client::connect(config, socket.compat_write())
+                .await
+                .unwrap();
+            let stream = client
+                .simple_query("SELECT n FROM [dbo].[sample]")
+                .await
+                .unwrap();
+            export_stream(stream, sink).await.unwrap();
+        };
+        let drain = async {
+            let mut n = 0;
+            let mut batches = 0;
+            while let Some(batch) = input.recv().await {
+                batches += 1;
+                assert_eq!(batch.columns, ["n"]);
+                for row in batch.rows {
+                    assert_eq!(row, [Some(n.to_string())]);
+                    n += 1;
+                }
+            }
+            assert_eq!(n, count);
+            assert!(batches >= if count == 0 { 1 } else { 2 });
+        };
+        tokio::join!(peer, client, drain);
+    }
 }
