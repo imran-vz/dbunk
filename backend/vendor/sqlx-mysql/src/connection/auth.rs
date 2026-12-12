@@ -3,76 +3,121 @@ use bytes::Bytes;
 use digest::{Digest, OutputSizeUser};
 use generic_array::GenericArray;
 use rand::thread_rng;
-use rsa::{pkcs8::DecodePublicKey, Oaep, RsaPublicKey};
+use rsa::{Oaep, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 
-use crate::connection::stream::MySqlStream;
 use crate::error::Error;
+use crate::options::parse_server_key;
 use crate::protocol::auth::AuthPlugin;
-use crate::protocol::Packet;
+use crate::MySqlConnectOptions;
 
-impl AuthPlugin {
-    pub(super) async fn scramble(
-        self,
-        stream: &mut MySqlStream,
-        password: &str,
-        nonce: &Chain<Bytes, Bytes>,
-    ) -> Result<Vec<u8>, Error> {
-        match self {
-            // https://mariadb.com/kb/en/caching_sha2_password-authentication-plugin/
-            AuthPlugin::CachingSha2Password => Ok(scramble_sha256(password, nonce).to_vec()),
+/// A challenge belongs to the active plugin. Replace both together on a
+/// switch so full authentication cannot accidentally use the greeting nonce.
+pub(super) struct Authentication<'a> {
+    options: &'a MySqlConnectOptions,
+    is_tls: bool,
+    nonce: Chain<Bytes, Bytes>,
+    expecting: Next,
+}
 
-            AuthPlugin::MySqlNativePassword => Ok(scramble_sha1(password, nonce).to_vec()),
+enum Next {
+    Result,
+    CachingStatus,
+    PublicKey,
+}
 
-            AuthPlugin::MariaDbEd25519 => sign_ed25519(password, nonce),
-
-            // https://mariadb.com/kb/en/sha256_password-plugin/
-            AuthPlugin::Sha256Password => encrypt_rsa(stream, 0x01, password, nonce).await,
-
-            AuthPlugin::MySqlClearPassword => {
-                let mut pw_bytes = password.as_bytes().to_owned();
-                pw_bytes.push(0); // null terminate
-                Ok(pw_bytes)
-            }
+impl<'a> Authentication<'a> {
+    pub(super) fn new(
+        options: &'a MySqlConnectOptions,
+        is_tls: bool,
+        nonce: Chain<Bytes, Bytes>,
+    ) -> Self {
+        Self {
+            options,
+            is_tls,
+            nonce,
+            expecting: Next::Result,
         }
     }
 
-    pub(super) async fn handle(
-        self,
-        stream: &mut MySqlStream,
-        packet: Packet<Bytes>,
-        password: &str,
-        nonce: &Chain<Bytes, Bytes>,
-    ) -> Result<bool, Error> {
-        match self {
-            AuthPlugin::CachingSha2Password if packet[0] == 0x01 => {
-                match packet[1] {
-                    // AUTH_OK
-                    0x03 => Ok(true),
+    pub(super) fn switch(&mut self, plugin: AuthPlugin, nonce: Bytes) -> Result<Vec<u8>, Error> {
+        use bytes::Buf;
+        self.nonce = nonce.chain(Bytes::new());
+        self.scramble(plugin)
+    }
 
-                    // AUTH_CONTINUE
-                    0x04 => {
-                        let payload = encrypt_rsa(stream, 0x02, password, nonce).await?;
-
-                        stream.write_packet(&*payload)?;
-                        stream.flush().await?;
-
-                        Ok(false)
-                    }
-
-                    v => {
-                        Err(err_protocol!("unexpected result from fast authentication 0x{:x} when expecting 0x03 (AUTH_OK) or 0x04 (AUTH_CONTINUE)", v))
-                    }
-                }
-            }
-
-            _ => Err(err_protocol!(
-                "unexpected packet 0x{:02x} for auth plugin '{}' during authentication",
-                packet[0],
-                self.name()
-            )),
+    pub(super) fn scramble(&mut self, plugin: AuthPlugin) -> Result<Vec<u8>, Error> {
+        self.expecting = Next::Result;
+        let password = self.options.password.as_deref().unwrap_or_default();
+        if matches!(
+            plugin,
+            AuthPlugin::Sha256Password | AuthPlugin::CachingSha2Password
+        ) && self.nonce.first_ref().len() + self.nonce.last_ref().len() != 20
+        {
+            return Err(err_protocol!("invalid MySQL SHA-2 challenge"));
         }
+        match plugin {
+            AuthPlugin::CachingSha2Password | AuthPlugin::MySqlNativePassword
+                if password.is_empty() =>
+            {
+                Ok(Vec::new())
+            }
+            AuthPlugin::CachingSha2Password => {
+                self.expecting = Next::CachingStatus;
+                Ok(scramble_sha256(password, &self.nonce).to_vec())
+            }
+            AuthPlugin::MySqlNativePassword => Ok(scramble_sha1(password, &self.nonce).to_vec()),
+            AuthPlugin::MariaDbEd25519 => sign_ed25519(password, &self.nonce),
+            // For sha256_password the public key request is itself the
+            // authentication response in the greeting or switch packet.
+            AuthPlugin::Sha256Password => self.full_auth(0x01),
+            AuthPlugin::MySqlClearPassword => Ok(to_asciz(password)),
+        }
+    }
+
+    pub(super) fn more_data(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        match (std::mem::replace(&mut self.expecting, Next::Result), packet) {
+            // The server still owes the final OK or ERR packet.
+            (Next::CachingStatus, [0x01, 0x03]) => Ok(None),
+            (Next::CachingStatus, [0x01, 0x04]) => self.full_auth(0x02).map(Some),
+            (Next::PublicKey, [0x01, pem @ ..]) => {
+                let key = parse_server_key(pem.strip_suffix(&[0]).unwrap_or(pem))?;
+                self.encrypt_password(&key).map(Some)
+            }
+            _ => Err(err_protocol!("unexpected MySQL authentication data")),
+        }
+    }
+
+    fn full_auth(&mut self, request: u8) -> Result<Vec<u8>, Error> {
+        let password = self.options.password.as_deref().unwrap_or_default();
+        if self.is_tls || password.is_empty() {
+            return Ok(to_asciz(password));
+        }
+        if let Some(key) = &self.options.server_public_key {
+            return self.encrypt_password(key);
+        }
+        if !self.options.allow_public_key_retrieval {
+            return Err(err_protocol!("MySQL RSA public key retrieval is disabled. Provide a trusted server key or use TLS"));
+        }
+        self.expecting = Next::PublicKey;
+        Ok(vec![request])
+    }
+
+    fn encrypt_password(&self, key: &RsaPublicKey) -> Result<Vec<u8>, Error> {
+        let (a, b) = (self.nonce.first_ref(), self.nonce.last_ref());
+        let mut nonce = [0u8; 20];
+        if a.len() + b.len() != nonce.len() {
+            return Err(err_protocol!("invalid MySQL SHA-2 challenge"));
+        }
+        nonce[..a.len()].copy_from_slice(a);
+        nonce[a.len()..].copy_from_slice(b);
+        let mut pass = zeroize::Zeroizing::new(to_asciz(
+            self.options.password.as_deref().unwrap_or_default(),
+        ));
+        xor_eq(&mut pass, &nonce);
+        key.encrypt(&mut thread_rng(), Oaep::new::<Sha1>(), &pass)
+            .map_err(|_| err_protocol!("could not encrypt the MySQL password with the server key"))
     }
 }
 
@@ -173,51 +218,11 @@ fn scramble_sha256(
     pw_hash
 }
 
-async fn encrypt_rsa<'s>(
-    stream: &'s mut MySqlStream,
-    public_key_request_id: u8,
-    password: &'s str,
-    nonce: &'s Chain<Bytes, Bytes>,
-) -> Result<Vec<u8>, Error> {
-    // https://mariadb.com/kb/en/caching_sha2_password-authentication-plugin/
-
-    if stream.is_tls {
-        // If in a TLS stream, send the password directly in clear text
-        return Ok(to_asciz(password));
-    }
-
-    // client sends a public key request
-    stream.write_packet(&[public_key_request_id][..])?;
-    stream.flush().await?;
-
-    // server sends a public key response
-    let packet = stream.recv_packet().await?;
-    let rsa_pub_key = &packet[1..];
-
-    // xor the password with the given nonce
-    let mut pass = to_asciz(password);
-
-    let (a, b) = (nonce.first_ref(), nonce.last_ref());
-    let mut nonce = Vec::with_capacity(a.len() + b.len());
-    nonce.extend_from_slice(a);
-    nonce.extend_from_slice(b);
-
-    xor_eq(&mut pass, &nonce);
-
-    // client sends an RSA encrypted password
-    let pkey = parse_rsa_pub_key(rsa_pub_key)?;
-    let padding = Oaep::new::<sha1::Sha1>();
-    pkey.encrypt(&mut thread_rng(), padding, &pass[..])
-        .map_err(Error::protocol)
-}
-
 // XOR(x, y)
 // If len(y) < len(x), wrap around inside y
 fn xor_eq(x: &mut [u8], y: &[u8]) {
-    let y_len = y.len();
-
-    for i in 0..x.len() {
-        x[i] ^= y[i % y_len];
+    for (byte, mask) in x.iter_mut().zip(y.iter().cycle()) {
+        *byte ^= mask;
     }
 }
 
@@ -229,13 +234,112 @@ fn to_asciz(s: &str) -> Vec<u8> {
     z.into_bytes()
 }
 
-// https://docs.rs/rsa/0.3.0/rsa/struct.RSAPublicKey.html?search=#example-1
-fn parse_rsa_pub_key(key: &[u8]) -> Result<RsaPublicKey, Error> {
-    let pem = std::str::from_utf8(key).map_err(Error::protocol)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Buf;
+    use rand::{rngs::StdRng, SeedableRng};
+    use rsa::{
+        pkcs1::EncodeRsaPublicKey,
+        pkcs8::{EncodePublicKey, LineEnding},
+        RsaPrivateKey,
+    };
 
-    // This takes advantage of the knowledge that we know
-    // we are receiving a PKCS#8 RSA Public Key at all
-    // times from MySQL
+    fn login(options: &MySqlConnectOptions, tls: bool) -> Authentication<'_> {
+        Authentication::new(
+            options,
+            tls,
+            Bytes::from_static(&[1; 8]).chain(Bytes::from_static(&[1; 12])),
+        )
+    }
 
-    RsaPublicKey::from_public_key_pem(pem).map_err(Error::protocol)
+    #[test]
+    fn rsa_policy_only_applies_when_full_auth_needs_a_key() {
+        let opts = MySqlConnectOptions::new()
+            .password("test")
+            .allow_public_key_retrieval(false);
+        let mut auth = login(&opts, false);
+        assert!(auth.scramble(AuthPlugin::Sha256Password).is_err());
+        auth.scramble(AuthPlugin::CachingSha2Password).unwrap();
+        assert!(auth.more_data(&[1, 3]).unwrap().is_none());
+        assert!(auth.more_data(&[1, 4]).is_err());
+        auth.scramble(AuthPlugin::CachingSha2Password).unwrap();
+        assert!(auth.more_data(&[1, 4]).is_err());
+
+        let mut auth = login(&opts, true);
+        assert_eq!(
+            auth.scramble(AuthPlugin::Sha256Password).unwrap(),
+            b"test\0"
+        );
+        auth.scramble(AuthPlugin::CachingSha2Password).unwrap();
+        assert_eq!(auth.more_data(&[1, 4]).unwrap().unwrap(), b"test\0");
+    }
+
+    #[test]
+    fn explicit_key_precedes_retrieval_and_uses_the_active_plugin_challenge() {
+        let private = RsaPrivateKey::new(&mut StdRng::seed_from_u64(42), 2048).unwrap();
+        let public = private.to_public_key();
+        let pem = public.to_public_key_pem(LineEnding::LF).unwrap();
+        let rsa_pem = public.to_pkcs1_pem(LineEnding::CRLF).unwrap();
+        let plain = MySqlConnectOptions::new().password("fixture");
+        for configured in [&pem, &rsa_pem] {
+            let opts = plain
+                .clone()
+                .server_public_key_pem(configured.as_bytes())
+                .unwrap();
+            let mut auth = login(&opts, false);
+            let response = auth.scramble(AuthPlugin::Sha256Password).unwrap();
+            let unmask = |bytes: &[u8], byte| {
+                let mut clear = private.decrypt(Oaep::new::<Sha1>(), bytes).unwrap();
+                xor_eq(&mut clear, &[byte]);
+                assert_eq!(clear, b"fixture\0");
+            };
+            unmask(&response, 1);
+            auth.switch(
+                AuthPlugin::CachingSha2Password,
+                Bytes::from_static(&[5; 20]),
+            )
+            .unwrap();
+            unmask(&auth.more_data(&[1, 4]).unwrap().unwrap(), 5);
+            assert!(auth.more_data(&[1, 4]).is_err());
+        }
+        let mut reply = vec![1];
+        reply.extend_from_slice(pem.as_bytes());
+        reply.push(0);
+        let mut auth = login(&plain, false);
+        assert_eq!(auth.scramble(AuthPlugin::Sha256Password).unwrap(), [1]);
+        assert_eq!(auth.more_data(&reply).unwrap().unwrap().len(), 256);
+        auth.scramble(AuthPlugin::CachingSha2Password).unwrap();
+        assert_eq!(auth.more_data(&[1, 4]).unwrap().unwrap(), [2]);
+        assert_eq!(auth.more_data(&reply).unwrap().unwrap().len(), 256);
+        assert!(plain
+            .server_public_key_pem(pem.repeat(2).as_bytes())
+            .is_err());
+    }
+
+    #[test]
+    fn malformed_challenges_status_and_key_packets_fail_without_echoing_material() {
+        let opts = MySqlConnectOptions::new().password("test");
+        let mut auth = login(&opts, false);
+        let key_material = b"PRIVATE DATA";
+        let error = opts
+            .clone()
+            .server_public_key_pem(key_material)
+            .unwrap_err();
+        assert!(!error.to_string().contains("PRIVATE DATA"));
+        assert!(opts
+            .clone()
+            .server_public_key_pem(&vec![0; 16 * 1024 + 1])
+            .is_err());
+        for plugin in [AuthPlugin::Sha256Password, AuthPlugin::CachingSha2Password] {
+            assert!(auth.switch(plugin, Bytes::new()).is_err());
+        }
+        for data in [&[][..], &[1], &[1, 4, 5], &[2, 3]] {
+            let mut auth = login(&opts, false);
+            auth.scramble(AuthPlugin::CachingSha2Password).unwrap();
+            assert!(auth.more_data(data).is_err());
+            auth.scramble(AuthPlugin::Sha256Password).unwrap();
+            assert!(auth.more_data(data).is_err());
+        }
+    }
 }

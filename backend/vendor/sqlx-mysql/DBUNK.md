@@ -40,3 +40,18 @@ covers both contiguous and split challenges.
 Keep the `connection/establish.rs` guard and `options/mod.rs` documentation.
 Both initial greetings and authentication switches require explicit opt-in
 and verified server identity for `mysql_clear_password`.
+
+The SHA-2 password plugins use a trusted RSA public key on a non-TLS
+connection when supplied. Set `allow_public_key_retrieval(false)` to refuse
+server-supplied keys. The default preserves SQLx's retrieval behavior.
+The RSA key protects the password exchange only. Use verified TLS for
+server identity and session confidentiality. The connector accepts a single
+PEM public key (SPKI or PKCS#1, 2048 to 4096 bits, up to 16 KiB), retains
+the parsed key when cloning options and never includes it in URLs.
+
+Keep the authentication state machine in `connection/{auth,establish}.rs`.
+The SHA-256 key request travels in the initial or switched response.
+Caching SHA-2 uses the latest challenge if full authentication follows a
+switch, and waits for the final OK even after a fast-auth success packet.
+`connection/stream.rs` bounds login packets before allocation, and the
+greeting, switch and error decoders reject truncated data.

@@ -1,11 +1,40 @@
 use std::path::{Path, PathBuf};
 
+use rsa::{
+    pkcs1::DecodeRsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts, RsaPublicKey,
+};
+
 mod connect;
 mod parse;
 mod ssl_mode;
 
 use crate::{connection::LogSettings, net::tls::CertificateInput};
 pub use ssl_mode::MySqlSslMode;
+
+pub(crate) fn parse_server_key(pem: &[u8]) -> Result<RsaPublicKey, crate::Error> {
+    let invalid =
+        || err_protocol!("expected one MySQL RSA public key (2048 to 4096 bits) in PEM format");
+    if pem.len() > 16 * 1024 {
+        return Err(invalid());
+    }
+    let pem = std::str::from_utf8(pem)
+        .map_err(|_| invalid())?
+        .trim_ascii();
+    if pem.matches("-----BEGIN ").count() != 1 {
+        return Err(invalid());
+    }
+    let key = if pem.starts_with("-----BEGIN PUBLIC KEY-----") {
+        RsaPublicKey::from_public_key_pem(pem).map_err(|_| invalid())?
+    } else if pem.starts_with("-----BEGIN RSA PUBLIC KEY-----") {
+        RsaPublicKey::from_pkcs1_pem(pem).map_err(|_| invalid())?
+    } else {
+        return Err(invalid());
+    };
+    if !(2048..=4096).contains(&key.n().bits()) {
+        return Err(invalid());
+    }
+    Ok(key)
+}
 
 /// Options and flags which can be used to configure a MySQL connection.
 ///
@@ -78,6 +107,8 @@ pub struct MySqlConnectOptions {
     pub(crate) log_settings: LogSettings,
     pub(crate) pipes_as_concat: bool,
     pub(crate) enable_cleartext_plugin: bool,
+    pub(crate) server_public_key: Option<RsaPublicKey>,
+    pub(crate) allow_public_key_retrieval: bool,
     pub(crate) no_engine_substitution: bool,
     pub(crate) timezone: Option<String>,
     pub(crate) set_names: bool,
@@ -110,6 +141,8 @@ impl MySqlConnectOptions {
             log_settings: Default::default(),
             pipes_as_concat: true,
             enable_cleartext_plugin: false,
+            server_public_key: None,
+            allow_public_key_retrieval: true,
             no_engine_substitution: true,
             timezone: Some(String::from("+00:00")),
             set_names: true,
@@ -182,6 +215,21 @@ impl MySqlConnectOptions {
     /// Requires VerifyCa or VerifyIdentity. The setting is not serialized to URLs.
     pub fn ssl_versions(mut self, versions: crate::net::tls::TlsVersions) -> Self {
         self.ssl_versions = Some(versions);
+        self
+    }
+
+    /// Use this trusted key for full SHA-2 authentication over a non-TLS connection.
+    /// The parsed public key takes precedence over server key retrieval.
+    pub fn server_public_key_pem(mut self, pem: &[u8]) -> Result<Self, crate::Error> {
+        self.server_public_key = Some(parse_server_key(pem)?);
+        Ok(self)
+    }
+
+    /// Permit requesting the RSA key from the server (default true).
+    /// A retrieved key cannot authenticate the server. Prefer verified TLS
+    /// or provision a trusted key with `server_public_key_pem`.
+    pub fn allow_public_key_retrieval(mut self, allow: bool) -> Self {
+        self.allow_public_key_retrieval = allow;
         self
     }
 

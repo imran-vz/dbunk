@@ -17,6 +17,9 @@ pub struct ErrPacket {
 
 impl ProtocolDecode<'_, Capabilities> for ErrPacket {
     fn decode_with(mut buf: Bytes, capabilities: Capabilities) -> Result<Self, Error> {
+        if buf.len() < 3 {
+            return Err(err_protocol!("truncated MySQL error packet"));
+        }
         let header = buf.get_u8();
         if header != 0xff {
             return Err(err_protocol!(
@@ -31,6 +34,9 @@ impl ProtocolDecode<'_, Capabilities> for ErrPacket {
         if capabilities.contains(Capabilities::PROTOCOL_41) {
             // If the next byte is '#' then we have a SQL STATE
             if buf.starts_with(b"#") {
+                if buf.len() < 6 {
+                    return Err(err_protocol!("truncated MySQL error state"));
+                }
                 buf.advance(1);
                 sql_state = Some(buf.get_str(5)?);
             }

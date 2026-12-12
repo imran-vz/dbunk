@@ -16,6 +16,9 @@ pub struct AuthSwitchRequest {
 
 impl ProtocolDecode<'_, bool> for AuthSwitchRequest {
     fn decode_with(mut buf: Bytes, enable_cleartext_plugin: bool) -> Result<Self, Error> {
+        if buf.is_empty() {
+            return Err(err_protocol!("missing MySQL authentication switch"));
+        }
         let header = buf.get_u8();
         if header != 0xfe {
             return Err(err_protocol!(
@@ -50,10 +53,9 @@ impl ProtocolDecode<'_, bool> for AuthSwitchRequest {
         }
 
         // See: https://github.com/mysql/mysql-server/blob/ea7d2e2d16ac03afdd9cb72a972a95981107bf51/sql/auth/sha2_password.cc#L942
-        if buf.len() != 21 {
+        if buf.len() != 21 || buf.last() != Some(&0) {
             return Err(err_protocol!(
-                "expected 21 bytes but found {} bytes",
-                buf.len()
+                "expected a NUL-terminated 20-byte MySQL authentication challenge"
             ));
         }
         let data = buf.get_bytes(20);

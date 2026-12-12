@@ -1,5 +1,4 @@
-use bytes::buf::Buf;
-use bytes::Bytes;
+use super::auth::Authentication;
 
 use crate::collation::{CharSet, Collation};
 use crate::common::StatementCache;
@@ -71,9 +70,9 @@ impl<'a> DoHandshake<'a> {
         // https://dev.mysql.com/doc/internals/en/connection-phase.html
         // https://mariadb.com/kb/en/connection/
 
-        let handshake: Handshake = stream.recv_packet().await?.decode()?;
+        let handshake: Handshake = stream.recv_login_packet().await?.decode()?;
 
-        let mut plugin = handshake.auth_plugin;
+        let plugin = handshake.auth_plugin;
         let nonce = handshake.auth_plugin_data;
 
         // FIXME: server version parse is a bit ugly
@@ -119,11 +118,8 @@ impl<'a> DoHandshake<'a> {
             return Err(err_protocol!("mysql_cleartext_plugin disabled"));
         }
 
-        let auth_response = if let (Some(plugin), Some(password)) = (plugin, &options.password) {
-            Some(plugin.scramble(&mut stream, password, &nonce).await?)
-        } else {
-            None
-        };
+        let mut auth = Authentication::new(options, stream.is_tls, nonce);
+        let auth_response = plugin.map(|plugin| auth.scramble(plugin)).transpose()?;
 
         stream.write_packet(HandshakeResponse {
             collation: stream.collation as u8,
@@ -137,48 +133,25 @@ impl<'a> DoHandshake<'a> {
         stream.flush().await?;
 
         loop {
-            let packet = stream.recv_packet().await?;
-            match packet[0] {
-                0x00 => {
-                    let _ok = packet.ok()?;
-
+            let packet = stream.recv_login_packet().await?;
+            let response = match packet.first() {
+                Some(0x00) => {
+                    // Login OK has zero affected rows and insert id, followed
+                    // by protocol 4.1 status and warning words.
+                    if packet.len() < 7 || !packet.starts_with(&[0, 0, 0]) {
+                        return Err(err_protocol!("invalid MySQL login acknowledgement"));
+                    }
                     break;
                 }
-
-                0xfe => {
+                Some(0xfe) => {
                     let switch: AuthSwitchRequest = packet.decode_with(allow_cleartext)?;
-
-                    plugin = Some(switch.plugin);
-                    let nonce = switch.data.chain(Bytes::new());
-
-                    let response = switch
-                        .plugin
-                        .scramble(
-                            &mut stream,
-                            options.password.as_deref().unwrap_or_default(),
-                            &nonce,
-                        )
-                        .await?;
-
-                    stream.write_packet(AuthSwitchResponse(response))?;
-                    stream.flush().await?;
+                    Some(auth.switch(switch.plugin, switch.data)?)
                 }
-
-                id => {
-                    if let (Some(plugin), Some(password)) = (plugin, &options.password) {
-                        if plugin.handle(&mut stream, packet, password, &nonce).await? {
-                            // plugin signaled authentication is ok
-                            break;
-                        }
-
-                        // plugin signaled to continue authentication
-                    } else {
-                        return Err(err_protocol!(
-                            "unexpected packet 0x{:02x} during authentication",
-                            id
-                        ));
-                    }
-                }
+                _ => auth.more_data(&packet)?,
+            };
+            if let Some(response) = response {
+                stream.write_packet(AuthSwitchResponse(response))?;
+                stream.flush().await?;
             }
         }
 

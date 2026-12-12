@@ -29,8 +29,15 @@ pub(crate) struct Handshake {
 
 impl ProtocolDecode<'_> for Handshake {
     fn decode_with(mut buf: Bytes, _: ()) -> Result<Self, Error> {
+        if buf.is_empty() {
+            return Err(err_protocol!("missing MySQL greeting"));
+        }
         let protocol_version = buf.get_u8(); // int<1>
         let server_version = buf.get_str_nul()?; // string<NUL>
+                                                 // Fixed fields through the end of the reserved capability bytes.
+        if buf.len() < 31 {
+            return Err(err_protocol!("truncated MySQL greeting"));
+        }
         let connection_id = buf.get_u32_le(); // int<4>
         let auth_plugin_data_1 = buf.get_bytes(8); // string<8>
 

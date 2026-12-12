@@ -126,7 +126,7 @@ impl<S: Socket> MySqlStream<S> {
             .write_with(Packet(payload), (self.capabilities, &mut self.sequence_id))
     }
 
-    async fn recv_packet_part(&mut self) -> Result<Bytes, Error> {
+    async fn recv_packet_part(&mut self, limit: usize) -> Result<Bytes, Error> {
         // https://dev.mysql.com/doc/dev/mysql-server/8.0.12/page_protocol_basic_packets.html
         // https://mariadb.com/kb/en/library/0-packet/#standard-packet
 
@@ -135,6 +135,9 @@ impl<S: Socket> MySqlStream<S> {
         // cannot overflow
         #[allow(clippy::cast_possible_truncation)]
         let packet_size = header.get_uint_le(3) as usize;
+        if packet_size > limit {
+            return Err(err_protocol!("oversized MySQL authentication packet"));
+        }
         let sequence_id = header.get_u8();
 
         self.sequence_id = sequence_id.wrapping_add(1);
@@ -149,7 +152,16 @@ impl<S: Socket> MySqlStream<S> {
     // receive the next packet from the database server
     // may block (async) on more data from the server
     pub(crate) async fn recv_packet(&mut self) -> Result<Packet<Bytes>, Error> {
-        let payload = self.recv_packet_part().await?;
+        self.recv_packet_bounded(0xFF_FF_FF).await
+    }
+
+    /// Bound the greeting and key exchange before allocating the payload.
+    pub(super) async fn recv_login_packet(&mut self) -> Result<Packet<Bytes>, Error> {
+        self.recv_packet_bounded(64 * 1024).await
+    }
+
+    async fn recv_packet_bounded(&mut self, part_limit: usize) -> Result<Packet<Bytes>, Error> {
+        let payload = self.recv_packet_part(part_limit).await?;
         let payload = if payload.len() < 0xFF_FF_FF {
             payload
         } else {
@@ -160,7 +172,7 @@ impl<S: Socket> MySqlStream<S> {
 
             let mut last_read = 0xFF_FF_FF;
             while last_read == 0xFF_FF_FF {
-                let part = self.recv_packet_part().await?;
+                let part = self.recv_packet_part(part_limit).await?;
                 last_read = part.len();
                 final_payload.extend_from_slice(&part);
             }
