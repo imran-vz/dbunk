@@ -3,7 +3,7 @@
 //! There is no lock between the last check and the mutation. Concurrent
 //! writers can still affect the result, and cancellation cannot roll it back.
 use super::*;
-use crate::backend::grid_changes::{Action, Change, Outcome, Review};
+use crate::backend::grid_changes::{Action, Change, Outcome, Review, INSERT_BATCH};
 use crate::clickhouse::temporal;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
@@ -193,7 +193,8 @@ fn schema_sql(change: &Change) -> String {
 
 struct Plan {
     schema: String,
-    sql: String,
+    statements: Vec<String>,
+    counts: Vec<usize>,
     check: Option<String>,
 }
 
@@ -285,7 +286,7 @@ impl ClickHouseSession {
             .wait(async {
                 let _guard = self.0.grid.read(remaining(deadline)?).await?;
                 let plan = self.grid_plan(&change, &id, deadline).await?;
-                Review::new(self.data_epoch(), change, plan.schema, vec![plan.sql])
+                Review::new(self.data_epoch(), change, plan.schema, plan.statements)
                     .map_err(ClickHouseError::refused)
             })
             .await
@@ -298,6 +299,8 @@ impl ClickHouseSession {
         let deadline = Instant::now() + QUERY_TIMEOUT;
         let running = Running::new(&self.0, id).map_err(|e| e.message)?;
         let mut dispatched = false;
+        let mut applied = 0;
+        let total = review.count();
         let result = running
             .wait(async {
                 let _guard = self.0.grid.write(remaining(deadline)?).await?;
@@ -305,49 +308,39 @@ impl ClickHouseSession {
                     return Err(ClickHouseError::refused(STALE));
                 }
                 let plan = self.grid_plan(review.change(), id, deadline).await?;
-                if review.schema() != plan.schema || review.statements() != [plan.sql] {
+                if review.schema() != plan.schema || review.statements() != plan.statements {
                     return Err(ClickHouseError::refused(STALE));
                 }
-                let driver = self.admit()?;
-                let limits = Limits {
-                    max_rows: 1,
-                    max_bytes: MAX_SQL,
-                    timeout: remaining(deadline)?,
-                };
                 self.invalidate_grid();
-                dispatched = true;
-                // Generated SQL carries its own synchronous write settings. Editor
-                // settings and native VALUES conversion must not rewrite the review.
-                let rows = bounded::run(driver, &review.statements()[0], Some(id), limits).await?;
-                if rows.truncated.is_some()
-                    || !rows.rows.is_empty()
-                    || !rows.columns.is_empty()
-                    || (matches!(review.change().action, Action::Insert)
-                        && rows
-                            .written_rows
-                            .is_some_and(|n| n != review.change().rows.len() as u64))
-                {
-                    return Err(ClickHouseError::new(
-                        ClickHouseErrorKind::Protocol,
-                        "Unexpected ClickHouse write response",
-                    ));
+                // Never replay a batch. A timeout after dispatch leaves that
+                // batch uncertain, even when the earlier counts are known.
+                for (sql, count) in review.statements().iter().zip(plan.counts) {
+                    let driver = self.admit()?;
+                    let limits = Limits {
+                        max_rows: 1,
+                        max_bytes: MAX_SQL,
+                        timeout: remaining(deadline)?,
+                    };
+                    dispatched = true;
+                    let rows = bounded::run(driver, sql, Some(id), limits).await?;
+                    if rows.truncated.is_some()
+                        || !rows.rows.is_empty()
+                        || !rows.columns.is_empty()
+                        || (matches!(review.change().action, Action::Insert)
+                            && rows.written_rows.is_some_and(|n| n != count as u64))
+                    {
+                        return Err(ClickHouseError::new(
+                            ClickHouseErrorKind::Protocol,
+                            "Unexpected ClickHouse write response",
+                        ));
+                    }
+                    applied += count;
+                    dispatched = false;
                 }
                 Ok(())
             })
             .await;
-        if let Err(error) = result {
-            if !dispatched {
-                return Err(error.message);
-            }
-            let message = "ClickHouse could not confirm this write. Check the table and system.mutations before retrying";
-            return Ok(Outcome {
-                applied: 0,
-                total: 1,
-                error: Some(message.into()),
-                uncertain: true,
-            });
-        }
-        if audit == AuditDisposition::RequiredAfterSuccess {
+        if (applied > 0 || dispatched) && audit == AuditDisposition::RequiredAfterSuccess {
             gate::record_override(
                 &self.0.pool,
                 &self.0.id,
@@ -356,11 +349,17 @@ impl ClickHouseSession {
             )
             .await;
         }
+        let error = match result {
+            Err(error) if applied == 0 && !dispatched => return Err(error.message),
+            Err(_) if dispatched => Some("ClickHouse could not confirm this write. Check the table and system.mutations before retrying".into()),
+            Err(error) => Some(error.message),
+            Ok(()) => None,
+        };
         Ok(Outcome {
-            applied: 1,
-            total: 1,
-            error: None,
-            uncertain: false,
+            applied,
+            total,
+            error,
+            uncertain: dispatched,
         })
     }
 }
@@ -575,24 +574,23 @@ fn typed(
     let nullable = inner(ty, "Nullable");
     let kind = Scalar::parse(nullable.unwrap_or(ty)).ok_or(BAD_TYPE)?;
     let text = match value {
-        Some(s) => literal(&kind.validate(s, original, native)?)
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t"),
+        Some(s) => {
+            let normalized = kind.validate(s, original, native)?;
+            match kind {
+                Scalar::Timestamp {
+                    scale: Some(scale), ..
+                } => temporal::datetime64_expr(&normalized, scale).ok_or(BAD_VALUE)?,
+                Scalar::Timestamp { scale: None, .. } => {
+                    format!("toDateTime('{normalized}', 'UTC')")
+                }
+                _ => literal(&normalized)
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r")
+                    .replace('\t', "\\t"),
+            }
+        }
         None if nullable.is_some() => "NULL".into(),
         None => return Err("NULL requires a Nullable ClickHouse column".into()),
-    };
-    // Parse UTC once, then change the display zone through the column cast.
-    // Parsing the same wall time directly in the target zone can change ticks.
-    let text = match (kind, value) {
-        (
-            Scalar::Timestamp {
-                scale: Some(scale), ..
-            },
-            Some(_),
-        ) => format!("toDateTime64({text}, {scale}, 'UTC')"),
-        (Scalar::Timestamp { scale: None, .. }, Some(_)) => format!("toDateTime({text}, 'UTC')"),
-        _ => text,
     };
     Ok(format!("CAST({text}, {})", literal(ty)))
 }
@@ -635,26 +633,46 @@ fn build(
             append(&mut sql, &format!("tupleElement(r, {i})"))?;
         }
         append(&mut sql, " FROM (SELECT arrayJoin([")?;
-        for (i, row) in change.rows.iter().enumerate() {
-            if i > 0 {
-                append(&mut sql, ", ")?;
-            }
-            append(&mut sql, "tuple(")?;
-            for (j, (column, value)) in columns.iter().zip(row).enumerate() {
-                if j > 0 {
+        let prefix = sql;
+        let suffix = "]) AS r) SETTINGS async_insert = 0, insert_null_as_default = 0, timeout_overflow_mode = 'throw'";
+        let mut statements = Vec::new();
+        let mut counts = Vec::new();
+        let mut bytes = 0;
+        let mut remaining_rows = change.rows.as_slice();
+        while !remaining_rows.is_empty() {
+            let mut sql = prefix.clone();
+            let mut count = 0;
+            for row in remaining_rows.iter().take(INSERT_BATCH) {
+                let mut tuple = String::from("tuple(");
+                for (j, (column, value)) in columns.iter().zip(row).enumerate() {
+                    if j > 0 {
+                        append(&mut tuple, ", ")?;
+                    }
+                    append(&mut tuple, &typed(column, value.as_deref(), false, native)?)?;
+                }
+                append(&mut tuple, ")")?;
+                if count > 0 {
+                    if sql.len() + tuple.len() + suffix.len() + 2 > 192 * 1024 {
+                        break;
+                    }
                     append(&mut sql, ", ")?;
                 }
-                append(&mut sql, &typed(column, value.as_deref(), false, native)?)?;
+                append(&mut sql, &tuple)?;
+                count += 1;
             }
-            append(&mut sql, ")")?;
+            append(&mut sql, suffix)?;
+            bytes += sql.len() + 1;
+            if bytes > change.sql_limit() {
+                return Err("ClickHouse insert review exceeds 8 MiB".into());
+            }
+            statements.push(sql);
+            counts.push(count);
+            remaining_rows = &remaining_rows[count..];
         }
-        append(
-            &mut sql,
-            "]) AS r) SETTINGS async_insert = 0, insert_null_as_default = 0, timeout_overflow_mode = 'throw'",
-        )?;
         return Ok(Plan {
             schema,
-            sql,
+            statements,
+            counts,
             check: None,
         });
     }
@@ -725,7 +743,8 @@ fn build(
     )?;
     Ok(Plan {
         schema,
-        sql,
+        statements: vec![sql],
+        counts: vec![1],
         check: Some(check),
     })
 }
@@ -816,17 +835,16 @@ mod tests {
         });
         let cols = columns(&change, &metadata()).unwrap();
         let plan = build(&change, &cols, String::new(), true).unwrap();
-        assert!(plan.sql.starts_with("ALTER TABLE `sales`.`odd\\`name` UPDATE `label` = CAST('O\\'Brien', 'Nullable(String)') WHERE "));
-        assert!(plan
-            .sql
+        assert!(plan.statements[0].starts_with("ALTER TABLE `sales`.`odd\\`name` UPDATE `label` = CAST('O\\'Brien', 'Nullable(String)') WHERE "));
+        assert!(plan.statements[0]
             .contains("(`id` = CAST('18446744073709551615', 'UInt64') AND isNull(`label`)) OR "));
-        assert!(plan.sql.contains("it\\'s \\\\ snow 雪"));
-        assert!(plan.sql.ends_with("SETTINGS mutations_sync = 2"));
+        assert!(plan.statements[0].contains("it\\'s \\\\ snow 雪"));
+        assert!(plan.statements[0].ends_with("SETTINGS mutations_sync = 2"));
         let check = plan.check.unwrap();
         assert_eq!(check.matches("countIf(").count(), 2);
         assert!(check.contains("system.row_policies") && check.contains("system.mutations"));
         assert!(check.contains(
-            plan.sql
+            plan.statements[0]
                 .split_once(" WHERE ")
                 .unwrap()
                 .1
@@ -918,10 +936,16 @@ mod tests {
         let edit = change(Action::Insert);
         let cols = columns(&edit, &metadata()).unwrap();
         let plan = build(&edit, &cols, String::new(), false).unwrap();
-        assert!(plan.sql.contains("CAST(NULL, 'Nullable(String)')"));
-        assert!(plan.sql.contains("arrayJoin([tuple("));
-        assert!(plan.sql.contains("async_insert = 0"));
+        assert!(plan.statements[0].contains("CAST(NULL, 'Nullable(String)')"));
+        assert!(plan.statements[0].contains("arrayJoin([tuple("));
+        assert!(plan.statements[0].contains("async_insert = 0"));
         assert!(plan.check.is_none());
+        let mut large = edit;
+        large.rows.resize(1001, large.rows[0].clone());
+        let plan = build(&large, &cols, String::new(), false).unwrap();
+        assert_eq!(plan.counts, [500, 500, 1]);
+        let review = Review::new(Uuid::new_v4(), large, plan.schema, plan.statements).unwrap();
+        assert_eq!(review.count(), 1001);
     }
 
     #[test]
@@ -970,8 +994,8 @@ mod tests {
         let ty = "DateTime64(4, 'America/New_York')";
         let earlier = render(ty, "2024-11-03T01:30:00.0030-04:00", true).unwrap();
         let later = render(ty, "2024-11-03T01:30:00.0030-05:00", true).unwrap();
-        assert!(earlier.contains("toDateTime64('2024-11-03 05:30:00.0030', 4, 'UTC')"));
-        assert!(later.contains("toDateTime64('2024-11-03 06:30:00.0030', 4, 'UTC')"));
+        assert!(earlier.contains("toDateTime64('2024-11-03 05:30:00.0030',4,'UTC')"));
+        assert!(later.contains("toDateTime64('2024-11-03 06:30:00.0030',4,'UTC')"));
         assert!(render(ty, "2024-11-03 01:30:00", false).is_err());
         assert!(render(ty, "2024-03-10 02:30:00", false).is_err());
         assert!(render("DateTime64(3)", "2025-03-20 00:00:00", false).is_err());

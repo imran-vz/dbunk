@@ -2,13 +2,14 @@
 //! semantics and bound input before creating the editable snapshot.
 use super::{
     dataset::{self, Dataset},
+    grid_changes::{IMPORT_CELLS, IMPORT_ROWS},
     result_files::Cancellation,
 };
 use crate::postgres::transfer::csv::{CsvCell, CsvOptions, Parser};
 use std::{collections::HashSet, path::Path};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
-pub(super) const LIMIT: &str = "Select at most 1 MiB, 1000 rows and 100,000 cells for review";
+pub(super) const LIMIT: &str = "Select at most 1 MiB, 10,000 rows and 100,000 cells for review";
 
 pub struct ReviewedInput {
     pub text: String,
@@ -39,8 +40,8 @@ pub fn read_range(
         };
         let first = parse(start)?;
         let last = parse(end)?;
-        if first > last || last - first >= 1000 {
-            return Err("Choose 1 to 1000 consecutive data rows".into());
+        if first > last || last - first >= IMPORT_ROWS as u64 {
+            return Err("Choose 1 to 10,000 consecutive data rows".into());
         }
         Some(first..=last)
     };
@@ -82,8 +83,8 @@ pub fn editable(data: &Dataset, tab: bool) -> Result<String, String> {
     if data.truncated
         || data.columns.is_empty()
         || data.rows.is_empty()
-        || data.rows.len() > 1000
-        || data.columns.len().saturating_mul(data.rows.len()) > 100_000
+        || data.rows.len() > IMPORT_ROWS
+        || data.columns.len().saturating_mul(data.rows.len()) > IMPORT_CELLS
     {
         return Err(LIMIT.into());
     }
@@ -147,7 +148,9 @@ pub fn parse(input: &[u8], tab: bool) -> Result<Dataset, String> {
                     result.rows.len() + 2
                 ));
             }
-            if result.rows.len() >= 1000 || (result.rows.len() + 1) * cells.len() > 100_000 {
+            if result.rows.len() >= IMPORT_ROWS
+                || (result.rows.len() + 1) * cells.len() > IMPORT_CELLS
+            {
                 return Err(LIMIT.into());
             }
             result.rows.push(
@@ -227,7 +230,9 @@ mod tests {
             ]
         );
         assert_eq!(read("1002").unwrap().last, 1002);
-        for invalid in ["", "1-1001", "10-9", "0", "1-", "1000-1003", "1-2-3"] {
+        assert_eq!(read("").unwrap().last, 1002);
+        assert_eq!(read("2-1002").unwrap().first, 2);
+        for invalid in ["1-10001", "10-9", "0", "1-", "1000-1003", "1-2-3"] {
             assert!(read(invalid).is_err());
         }
         bytes.pop();

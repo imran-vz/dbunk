@@ -5,15 +5,25 @@ use super::batch::Statement;
 use super::*;
 use std::collections::HashSet;
 
-const MAX_ROWS: usize = 1000;
+use crate::backend::grid_changes::{IMPORT_CELLS, IMPORT_ROWS, IMPORT_SQL_BYTES};
 const TOO_LARGE: &str = "The review exceeds 1 MiB. Select fewer rows or columns";
 const KEY_REQUIRED: &str = "Every primary-key column must be loaded and non-NULL";
 const LOCKED: &str =
     "Primary keys, generated, identity, masked and static columns cannot be changed";
 
 pub(super) fn validate_bounds(change: &RowsChange) -> Result<(), String> {
-    if change.rows.is_empty() || change.rows.len() > MAX_ROWS {
-        return Err(format!("Review between 1 and {MAX_ROWS} rows at a time"));
+    let max_rows = if matches!(change.action, RowsAction::Insert) {
+        IMPORT_ROWS
+    } else {
+        1000
+    };
+    if change.rows.is_empty() || change.rows.len() > max_rows {
+        return Err(format!("Review between 1 and {max_rows} rows at a time"));
+    }
+    if matches!(change.action, RowsAction::Insert)
+        && change.rows.len().saturating_mul(change.columns.len()) > IMPORT_CELLS
+    {
+        return Err("Review up to 100,000 cells at once".into());
     }
     if change.columns.is_empty()
         || change.columns.len() > CATALOG.max_rows
@@ -346,7 +356,12 @@ pub(super) fn render(
         }
         let start = source.len() + usize::from(!source.is_empty());
         let end = start + statement.len();
-        if end > MAX_SQL {
+        if end > IMPORT_SQL_BYTES {
+            return Err("The insert review exceeds 8 MiB. Select fewer rows".into());
+        }
+        if statement.len() > MAX_SQL
+            || (end > MAX_SQL && !matches!(change.action, RowsAction::Insert))
+        {
             return Err(TOO_LARGE.into());
         }
         if !source.is_empty() {

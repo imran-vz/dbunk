@@ -271,6 +271,7 @@ pub(in crate::backend) fn review_rows(
     cancel: &Cancellation,
 ) -> Result<(super::Dataset, u64), String> {
     use crate::backend::delimited::{LIMIT, MAX_BYTES};
+    use crate::backend::grid_changes::{IMPORT_CELLS, IMPORT_ROWS};
     check(cancel)?;
     let file = Source::open(path)?;
     let options = CsvOptions {
@@ -294,7 +295,10 @@ pub(in crate::backend) fn review_rows(
             continue;
         }
         bytes += record.iter().map(|c| c.value.len() + 1).sum::<usize>();
-        if bytes > MAX_BYTES || rows.len() >= 1000 || (rows.len() + 1) * columns.len() > 100_000 {
+        if bytes > MAX_BYTES
+            || rows.len() >= IMPORT_ROWS
+            || (rows.len() + 1) * columns.len() > IMPORT_CELLS
+        {
             return Err(LIMIT.into());
         }
         rows.push(

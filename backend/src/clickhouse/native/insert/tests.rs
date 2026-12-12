@@ -151,7 +151,7 @@ fn integer_columns_use_the_full_256_bit_domain_or_refuse_to_wrap() {
 fn typed_literals_are_validated_at_every_nested_position() {
     let input = "INSERT INTO t VALUES (toDate32('1969-12-31'), [toDateTime64('1969-12-31 23:59:59.9999',4,'UTC')], toTime64('-25:01:00.000001',6), map(toIPv4('127.0.0.1'), toDecimal128('123456789012345678901.2300',4)))";
     let sql = prepare(input).unwrap();
-    assert!(sql.contains("toDateTime64('1969-12-31 23:59:59.9999',4,'UTC')"));
+    assert!(sql.contains("fromUnixTimestamp64Nano(-100000,'UTC')"));
     assert!(sql.contains("map(toIPv4('127.0.0.1'),toDecimal128('123456789012345678901.2300',4))"));
     assert!(sql.contains("toTime64('-25:01:00.000001',6)"));
     let folded = prepare(

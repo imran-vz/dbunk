@@ -24,7 +24,7 @@ fn timestamp(value: &str, precision: Option<usize>, zone: &str) -> Parsed<(Strin
     let (ty, instant) = match precision {
         Some(p) => (
             format!("DateTime64({p},'{zone}')"),
-            format!("toDateTime64('{utc}',{p},'UTC')"),
+            temporal::datetime64_expr(&utc, p).ok_or(INVALID)?,
         ),
         None => (
             format!("DateTime('{zone}')"),

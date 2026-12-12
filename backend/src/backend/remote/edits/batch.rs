@@ -151,7 +151,7 @@ impl RemoteSession {
         let intent = WriteIntent::RowMutation;
         let auth = assert_permitted(&self.0.policy, &intent, true)
             .map_err(|_| "This connection does not allow row changes")?;
-        if sql.len() > MAX_SQL
+        if sql.len() > crate::backend::grid_changes::IMPORT_SQL_BYTES
             || count != plan.statements.len()
             || plan.token != Review::new(self.data_epoch().ok_or(STALE)?, &sql)
             || self.edit_shape(&plan.database, &plan.table, id).await? != plan.shape

@@ -52,6 +52,20 @@ pub(crate) fn utc(value: &str, scale: Option<usize>, zone: Option<Tz>) -> Option
     Some(text)
 }
 
+/// The server text parser can subtract the fraction of a negative Unix
+/// second. Use signed epoch ticks there to avoid reflecting the fraction.
+pub(crate) fn datetime64_expr(utc: &str, scale: usize) -> Option<String> {
+    if utc < "1970" {
+        let dt = chrono::NaiveDateTime::parse_from_str(utc, "%Y-%m-%d %H:%M:%S%.f").ok()?;
+        let ticks = dt.and_utc().timestamp_nanos_opt()?;
+        Some(format!(
+            "CAST(fromUnixTimestamp64Nano({ticks},'UTC') AS DateTime64({scale},'UTC'))"
+        ))
+    } else {
+        Some(format!("toDateTime64('{utc}',{scale},'UTC')"))
+    }
+}
+
 /// Time64 is a signed duration, not a 24-hour clock. HTTP serializes
 /// overflowing values at the boundary, so those originals are ambiguous.
 pub(crate) fn clock(value: &str, scale: usize, http_original: bool) -> bool {

@@ -176,7 +176,11 @@ impl Worker {
             _ => unreachable!("grid request"),
         };
         let shape = catalog::capture(&mut self.connection, change, session).await?;
-        let plan::Plan { statements, checks } = plan::build(change, &shape).map_err(refuse)?;
+        let plan::Plan {
+            statements,
+            checks,
+            counts,
+        } = plan::build(change, &shape).map_err(refuse)?;
         let review = match request {
             Request::GridReview(_, change) => {
                 let review =
@@ -191,7 +195,10 @@ impl Worker {
         }
         let total = review.count();
         for (index, sql) in review.statements().iter().enumerate() {
-            if let Err(error) = self.write_row(sql, checks[index].as_deref()).await {
+            if let Err(error) = self
+                .write_statement(sql, checks[index].as_deref(), counts[index])
+                .await
+            {
                 let Failure::Request(error) = error else {
                     return Err(error);
                 };
@@ -200,7 +207,7 @@ impl Worker {
                     total,
                     uncertain: false,
                     error: Some(format!(
-                        "Change {} failed. MySQL rolled back the grid transaction. {error}",
+                        "Statement {} failed. MySQL rolled back the grid transaction. {error}",
                         index + 1
                     )),
                 }));
@@ -214,13 +221,18 @@ impl Worker {
         }))
     }
 
-    async fn write_row(&mut self, sql: &str, check: Option<&str>) -> Result<(), Failure> {
+    async fn write_statement(
+        &mut self,
+        sql: &str,
+        check: Option<&str>,
+        expected: usize,
+    ) -> Result<(), Failure> {
         let result = self
             .connection
             .execute(sql)
             .await
             .map_err(Failure::from_sqlx)?;
-        if result.rows_affected() != 1 {
+        if result.rows_affected() != expected as u64 {
             return Err(refuse(CONFLICT));
         }
         // Non-strict sql_mode can silently truncate or coerce a value. Read

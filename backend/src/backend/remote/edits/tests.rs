@@ -252,9 +252,13 @@ fn incomplete_metadata_and_oversized_reviews_fail_before_any_write() {
     assert!(sql_shape(incomplete).is_err());
     let mut edit: RowsChange = change().into();
     edit.action = RowsAction::Insert;
-    edit.rows = vec![edit.rows[0].clone(); 1001];
+    edit.rows = vec![edit.rows[0].clone(); 10_000];
+    assert!(plan::validate_bounds(&edit).is_ok());
+    edit.rows.push(edit.rows[0].clone());
     assert!(plan::validate_bounds(&edit).is_err());
-    edit.rows = (0..16)
+    // Quoted values double in size in the generated CQL. The statement
+    // budget applies to the complete review, even across batch boundaries.
+    edit.rows = (0..65)
         .map(|i| {
             vec![
                 Some("'".repeat(MAX_VALUE)),

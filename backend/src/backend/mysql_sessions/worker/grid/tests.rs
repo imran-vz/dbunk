@@ -118,12 +118,14 @@ fn inserts_may_omit_generated_ids_but_never_required_values() {
     edit.rows[0].remove(0);
     edit.rows
         .push(vec![None, Some("7".into()), Some("5".into())]);
-    let statements = plan::build(&edit, &shape()).unwrap().statements;
-    assert_eq!(statements.len(), 2);
-    assert_eq!(
-        statements[1],
-        "INSERT INTO `a``b`.`t` (`s``tr`, `tenant`, `price`) VALUES (NULL, 7, 5);"
-    );
+    let batch = plan::build(&edit, &shape()).unwrap();
+    assert_eq!(batch.counts, [2]);
+    assert!(batch.statements[0]
+        .starts_with("INSERT INTO `a``b`.`t` (`s``tr`, `tenant`, `price`) VALUES ("));
+    assert!(batch.statements[0].ends_with("), (NULL, 7, 5);"));
+    edit.rows.resize(1001, edit.rows[1].clone());
+    let batch = plan::build(&edit, &shape()).unwrap();
+    assert_eq!(batch.counts, [500, 500, 1]);
     edit.columns.pop();
     for row in &mut edit.rows {
         row.pop();

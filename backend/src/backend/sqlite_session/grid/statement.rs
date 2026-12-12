@@ -174,6 +174,7 @@ pub(super) struct Statement {
     pub(super) preview: String,
     sql: String,
     args: Vec<Value>,
+    insert: bool,
     returned: usize,
     zeros: Option<(String, Vec<usize>)>,
 }
@@ -245,6 +246,7 @@ impl Statement {
         let mut returned = Vec::new();
         match action {
             Action::Insert => {
+                stmt.insert = true;
                 returned = table
                     .columns
                     .iter()
@@ -295,7 +297,9 @@ impl Statement {
     }
 
     fn bind<'a>(&'a self, sql: &'a str) -> Query<'a, Sqlite, SqliteArguments<'a>> {
-        let mut query = sqlx::query(sql).persistent(false);
+        // Inserts bind every value. Reuse the prepared statement while
+        // checking each RETURNING row independently inside the transaction.
+        let mut query = sqlx::query(sql).persistent(self.insert);
         for arg in &self.args {
             query = match arg {
                 Value::Null => query.bind(None::<i64>),

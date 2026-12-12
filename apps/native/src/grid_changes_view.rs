@@ -502,6 +502,13 @@ impl GridChanges {
                     Ok(review) => {
                         this.status = if review.count() == 1 {
                             "Review one change before applying".into()
+                        } else if matches!(this.session, Some(Driver::ClickHouse(..)))
+                            && edit.kind == Edit::Insert
+                        {
+                            format!(
+                                "{} rows. Earlier batches stay committed if a later batch fails.",
+                                review.count()
+                            )
                         } else if !matches!(this.session, Some(Driver::Remote(..))) {
                             format!("Review {} changes before applying", review.count())
                         } else {

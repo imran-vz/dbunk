@@ -1,5 +1,6 @@
 use super::catalog::{table, Column, Shape};
 use super::{Action, Change, STALE};
+use crate::backend::grid_changes::INSERT_BATCH;
 use crate::quote_backtick;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -13,6 +14,7 @@ pub(super) struct Plan {
     // SQLx negotiates CLIENT_FOUND_ROWS. Verify the new values as well
     // as the match count before committing an update.
     pub checks: Vec<Option<String>>,
+    pub counts: Vec<usize>,
 }
 
 struct Projection<'a> {
@@ -102,8 +104,7 @@ impl<'a> Projection<'a> {
         Ok(predicates.join(" AND "))
     }
 
-    fn insert(&self, row: &[Option<String>]) -> Result<String, &'static str> {
-        let mut names = Vec::new();
+    fn insert_values(&self, row: &[Option<String>]) -> Result<String, &'static str> {
         let mut values = Vec::new();
         let mut bytes = 0;
         for ((name, spec), cell) in self.columns.iter().zip(row) {
@@ -115,15 +116,18 @@ impl<'a> Projection<'a> {
             if bytes > MAX_BYTES {
                 return Err(LIMIT);
             }
-            names.push(name.as_str());
             values.push(value);
         }
-        Ok(format!(
-            "INSERT INTO {} ({}) VALUES ({});",
-            self.object,
-            names.join(", "),
-            values.join(", ")
-        ))
+        Ok(format!("({})", values.join(", ")))
+    }
+
+    fn insert_prefix(&self) -> String {
+        let names = self
+            .columns
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        format!("INSERT INTO {} ({}) VALUES ", self.object, names.join(", "))
     }
 
     fn update(
@@ -189,14 +193,39 @@ pub(super) fn build(change: &Change, shape: &Shape) -> Result<Plan, String> {
     change.validate()?;
     let table = Projection::new(change, shape)?;
     let mut seen = HashSet::new();
-    let mut statements = Vec::new();
+    let mut statements: Vec<String> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let prefix = matches!(change.action, Action::Insert).then(|| table.insert_prefix());
     let mut checks = Vec::new();
     let mut bytes = 0;
     for (i, row) in change.rows.iter().enumerate() {
         let error = |reason: &str| format!("Row {}: {reason}", i + 1);
         let key = table.key(row).map_err(error)?;
+        if !key.is_empty() && !seen.insert(key.clone()) {
+            return Err(error("Duplicate primary key"));
+        }
         let (sql, check) = match &change.action {
-            Action::Insert => (table.insert(row).map_err(error)?, None),
+            Action::Insert => {
+                let values = table.insert_values(row).map_err(error)?;
+                if let (Some(sql), Some(count)) = (statements.last_mut(), counts.last_mut()) {
+                    if *count < INSERT_BATCH && sql.len() + values.len() + 2 <= MAX_BYTES {
+                        sql.pop(); // Replace the generated statement terminator.
+                        sql.push_str(", ");
+                        sql.push_str(&values);
+                        sql.push(';');
+                        *count += 1;
+                        bytes += values.len() + 2;
+                        if bytes > change.sql_limit() {
+                            return Err("MySQL insert review exceeds 8 MiB".into());
+                        }
+                        continue;
+                    }
+                }
+                (
+                    format!("{}{values};", prefix.as_deref().ok_or(STALE)?),
+                    None,
+                )
+            }
             Action::Update { values } => {
                 let Some((sql, check)) = table.update(&key, row, values).map_err(error)? else {
                     continue;
@@ -205,18 +234,20 @@ pub(super) fn build(change: &Change, shape: &Shape) -> Result<Plan, String> {
             }
             Action::Delete => (table.delete(&key, row).map_err(error)?, None),
         };
-        if !key.is_empty() && !seen.insert(key) {
-            return Err(error("Duplicate primary key"));
-        }
         bytes += sql.len() + 1;
-        if bytes > MAX_BYTES {
-            return Err(LIMIT.into());
+        if sql.len() > MAX_BYTES || bytes > change.sql_limit() {
+            return Err("Review at most 1 MiB per MySQL statement and 8 MiB per import".into());
         }
+        counts.push(1);
         statements.push(sql);
         checks.push(check);
     }
     if statements.is_empty() {
         return Err("The selected values have not changed".into());
     }
-    Ok(Plan { statements, checks })
+    Ok(Plan {
+        statements,
+        checks,
+        counts,
+    })
 }

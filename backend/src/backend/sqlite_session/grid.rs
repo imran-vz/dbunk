@@ -215,7 +215,7 @@ impl Table {
                 continue;
             };
             bytes += statement.preview.len() + 1;
-            if bytes > SQLITE_MAX_SQL_BYTES {
+            if statement.preview.len() > SQLITE_MAX_SQL_BYTES || bytes > change.sql_limit() {
                 return Err("Review fewer SQLite rows at a time".into());
             }
             statements.push(statement);

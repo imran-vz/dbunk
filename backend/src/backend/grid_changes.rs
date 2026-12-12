@@ -4,9 +4,13 @@
 use std::collections::HashSet;
 use uuid::Uuid;
 
+pub(crate) const IMPORT_ROWS: usize = 10_000;
+pub(crate) const IMPORT_CELLS: usize = 100_000;
+pub(crate) const IMPORT_SQL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const INSERT_BATCH: usize = 500;
 const LIMIT: usize = 1024 * 1024;
 const LARGE: &str =
-    "Review at most 1,000 rows, 100,000 cells, 64 KiB per value and 1 MiB of statements";
+    "Review up to 10,000 inserts or 1,000 edits, 100,000 cells and 64 KiB per value";
 const SHAPE: &str = "Select a named table and complete rows with unique column names";
 
 #[derive(Clone)]
@@ -28,6 +32,13 @@ pub struct Change {
 }
 
 impl Change {
+    pub(crate) fn sql_limit(&self) -> usize {
+        if matches!(self.action, Action::Insert) {
+            IMPORT_SQL_BYTES
+        } else {
+            LIMIT
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
         let width = self.columns.len();
         let mut unique = HashSet::new();
@@ -41,7 +52,12 @@ impl Change {
         {
             return Err(SHAPE.into());
         }
-        if self.rows.len() > 1000 || self.rows.len() * width > 100_000 {
+        let max_rows = if matches!(self.action, Action::Insert) {
+            IMPORT_ROWS
+        } else {
+            1000
+        };
+        if self.rows.len() > max_rows || self.rows.len().saturating_mul(width) > IMPORT_CELLS {
             return Err(LARGE.into());
         }
         let mut bytes = 0;
@@ -108,7 +124,7 @@ impl Review {
         if statements
             .iter()
             .fold(0usize, |n, s| n.saturating_add(s.len() + 1))
-            > LIMIT
+            > change.sql_limit()
             || schema.len() > 8 * LIMIT
         {
             return Err(LARGE.into());
@@ -126,7 +142,11 @@ impl Review {
         &self.sql
     }
     pub fn count(&self) -> usize {
-        self.statements.len()
+        if matches!(self.change.action, Action::Insert) {
+            self.change.rows.len()
+        } else {
+            self.statements.len()
+        }
     }
     pub(crate) fn change(&self) -> &Change {
         &self.change
