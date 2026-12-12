@@ -26,6 +26,7 @@ pub(super) enum Toggle {
     RedisVerify,
     RedisResp3,
     PgTicket,
+    PgGssEncryption,
     PgPassfile,
     BalanceMySql,
     ClearPasswordMySql,
@@ -62,6 +63,7 @@ pub(super) struct Toggles {
     pub(super) redis_verify: bool,
     redis_resp3: bool,
     pub(super) pg_ticket: bool,
+    pub(super) pg_gss_encryption: bool,
     pub(super) pg_passfile: bool,
     pub(super) sql_strict: bool,
     pub(super) always_encrypted: bool,
@@ -97,6 +99,7 @@ impl Default for Toggles {
             redis_verify: true,
             redis_resp3: false,
             pg_ticket: false,
+            pg_gss_encryption: false,
             pg_passfile: false,
             sql_strict: false,
             always_encrypted: false,
@@ -168,6 +171,7 @@ impl Toggles {
             }
             DevelopmentEngineConnection::PostgreSQL(pg) => {
                 toggles.pg_passfile = pg.driver_options.passfile.is_some();
+                toggles.pg_gss_encryption = pg.driver_options.gss_encryption;
                 toggles.pg_ticket = pg.driver_options.kerberos_service.is_some()
             }
         }
@@ -199,6 +203,7 @@ impl Toggles {
             Toggle::BalanceMySql => self.mysql_balance,
             Toggle::ClearPasswordMySql => self.mysql_clear_password,
             Toggle::PgTicket => self.pg_ticket,
+            Toggle::PgGssEncryption => self.pg_gss_encryption,
             Toggle::PgPassfile => self.pg_passfile,
             Toggle::AlwaysEncrypted => self.always_encrypted,
             Toggle::SqlStrict => self.sql_strict,
@@ -235,7 +240,9 @@ impl Toggles {
                 self.mysql_clear_password =
                     value && self.mysql_mode() == MySqlTlsMode::VerifyIdentity
             }
+            Toggle::PgGssEncryption => self.pg_gss_encryption = self.pg_ticket && value,
             Toggle::PgTicket => {
+                self.pg_gss_encryption = false;
                 self.pg_ticket = value;
                 if value {
                     self.pg_passfile = false;
@@ -245,6 +252,7 @@ impl Toggles {
                 self.pg_passfile = value;
                 if value {
                     self.pg_ticket = false;
+                    self.pg_gss_encryption = false;
                 }
             }
             Toggle::AlwaysEncrypted => {
@@ -252,10 +260,7 @@ impl Toggles {
                 if value {
                     self.sql_tls = true;
                     self.sql_verify = true;
-                    self.aad_token = false;
                     self.kerberos = false;
-                    self.azure_cli = false;
-                    self.managed_identity = false;
                     self.azure_redirect = false;
                 }
             }
@@ -329,6 +334,11 @@ impl Toggles {
             "sql-keystore" | "sql-key-alias" | "sql-key-password" | "sql-vault-key"
             | "sql-vault-tenant" | "sql-enclave-hgs" => self.always_encrypted,
             "pg-kerberos" => self.pg_ticket,
+            "pg-negotiation" | "channel-binding" | "root-cert"
+                if engine == Engine::Postgres && self.pg_gss_encryption =>
+            {
+                false
+            }
             "pg-passfile" => !self.pg_ticket,
             "password" if engine == Engine::Postgres && self.pg_passfile => false,
             "cql-bundle" => self.cql_bundle,
@@ -469,12 +479,14 @@ impl Engine {
             | "cipher-iter"
             | "cipher-kdf"
             | "cipher-hmac"
+            | "sqlite-extensions"
             | "attachments"
             | "attachment-keys"
             | "copy-source"
             | "copy-key"
             | "copy-cipher" => self == Self::Sqlite,
-            "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => {
+            "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" | "mysql-connect"
+            | "mysql-statement" | "mysql-idle" | "mysql-read" | "mysql-write" => {
                 self == Self::MySql
             }
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
@@ -490,7 +502,9 @@ impl Engine {
             }
             "ch-threads" | "ch-time" | "ch-memory" => self == Self::ClickHouse,
             "cql-bundle" | "local-dc" | "peers" | "rack" | "cql-page-size" | "cql-keepalive"
-            | "consistency" | "serial-consistency" | "compression" => self == Self::Cassandra,
+            | "cql-pool" | "cql-connect" | "cql-request" | "cql-agreement" | "cql-metadata"
+            | "cql-read-policy" | "cql-routing" | "consistency" | "serial-consistency"
+            | "compression" => self == Self::Cassandra,
             "root-cert" => self != Self::Sqlite,
             "client-cert" | "client-key" => !matches!(self, Self::Sqlite | Self::SqlServer),
             "server-name" => matches!(
@@ -577,6 +591,13 @@ pub(super) fn initial_values(
             if let Some(on) = c.options.cipher_use_hmac {
                 values.push(("cipher-use-hmac", if on { "on" } else { "off" }.into()));
             }
+            if !c.options.sqlite_extensions.is_empty() {
+                values.push((
+                    "sqlite-extensions",
+                    serde_json::to_string(&c.options.sqlite_extensions)
+                        .expect("extension metadata serializes"),
+                ));
+            }
             if !c.options.sqlite_attachments.is_empty() {
                 values.push((
                     "attachments",
@@ -623,9 +644,18 @@ pub(super) fn initial_values(
     };
     for (key, n) in [
         ("mysql-lock-wait", options.mysql_lock_wait_secs),
+        ("mysql-connect", options.mysql_connect_timeout_ms),
+        ("mysql-statement", options.mysql_statement_timeout_ms),
+        ("mysql-idle", options.mysql_wait_timeout_secs),
+        ("mysql-read", options.mysql_net_read_timeout_secs),
+        ("mysql-write", options.mysql_net_write_timeout_secs),
         ("sql-lock-timeout", options.sql_lock_timeout_ms),
         ("cql-page-size", options.cassandra_page_size),
         ("cql-keepalive", options.cassandra_keepalive_secs),
+        ("cql-pool", options.cassandra_pool_size),
+        ("cql-connect", options.cassandra_connect_timeout_ms),
+        ("cql-request", options.cassandra_request_timeout_ms),
+        ("cql-agreement", options.cassandra_schema_agreement_ms),
     ] {
         if let Some(n) = n {
             values.push((key, n.to_string()));
@@ -653,6 +683,9 @@ pub(super) fn initial_values(
         ("client-key", &options.client_key),
         ("server-name", &options.server_name),
         ("redis-sentinel", &options.redis_sentinel),
+        ("cql-metadata", &options.cassandra_schema_metadata),
+        ("cql-routing", &options.cassandra_routing),
+        ("cql-read-policy", &options.cassandra_read_policy),
         ("mysql-mode", &options.mysql_sql_mode),
         ("transaction-isolation", &options.transaction_isolation),
         ("sql-vault-key", &options.sql_vault_key),
@@ -813,6 +846,11 @@ pub(super) fn input(
     let options = AdapterOptions {
         mysql_sql_mode: optional("mysql-mode"),
         mysql_lock_wait_secs: number("mysql-lock-wait")?,
+        mysql_connect_timeout_ms: number("mysql-connect")?,
+        mysql_statement_timeout_ms: number("mysql-statement")?,
+        mysql_wait_timeout_secs: number("mysql-idle")?,
+        mysql_net_read_timeout_secs: number("mysql-read")?,
+        mysql_net_write_timeout_secs: number("mysql-write")?,
         transaction_isolation: optional("transaction-isolation"),
         sql_application_name: optional("sql-app"),
         sql_language: optional("sql-language"),
@@ -851,6 +889,13 @@ pub(super) fn input(
         cipher_compatibility: optional("cipher-compatibility")
             .map(|v| v.parse::<u8>().map_err(|_| "Use SQLCipher 1 through 4"))
             .transpose()?,
+        sqlite_extensions: optional("sqlite-extensions")
+            .map(|v| {
+                serde_json::from_str(&v)
+                    .map_err(|_| "Enter trusted extensions as a JSON array with path and sha256")
+            })
+            .transpose()?
+            .unwrap_or_default(),
         sqlite_attachments: optional("attachments")
             .map(|v| {
                 serde_json::from_str(&v)
@@ -884,6 +929,13 @@ pub(super) fn input(
         cassandra_rack: optional("rack"),
         cassandra_page_size: number("cql-page-size")?,
         cassandra_keepalive_secs: number("cql-keepalive")?,
+        cassandra_pool_size: number("cql-pool")?,
+        cassandra_connect_timeout_ms: number("cql-connect")?,
+        cassandra_request_timeout_ms: number("cql-request")?,
+        cassandra_schema_agreement_ms: number("cql-agreement")?,
+        cassandra_schema_metadata: optional("cql-metadata"),
+        cassandra_routing: optional("cql-routing"),
+        cassandra_read_policy: optional("cql-read-policy"),
         cassandra_seeds_only: engine == Engine::Cassandra && toggles.seeds_only,
         consistency: optional("consistency"),
         serial_consistency: optional("serial-consistency"),
@@ -1261,6 +1313,57 @@ mod tests {
                 !matches!(engine, Engine::SqlServer | Engine::Sqlite)
             );
         }
+    }
+
+    #[test]
+    fn encrypted_columns_can_use_each_entra_login_without_changing_identity() {
+        for method in [
+            Toggle::AzureCli,
+            Toggle::EntraToken,
+            Toggle::ManagedIdentity,
+        ] {
+            for order in [
+                [method, Toggle::AlwaysEncrypted],
+                [Toggle::AlwaysEncrypted, method],
+            ] {
+                let mut toggles = Toggles::default();
+                for toggle in order {
+                    toggles.flip(toggle);
+                }
+                assert!(toggles.always_encrypted && toggles.get(method));
+                assert!(toggles.sql_tls && toggles.sql_verify);
+                assert_eq!(
+                    toggles.shows(Engine::SqlServer, "password"),
+                    method == Toggle::EntraToken
+                );
+                assert_eq!(
+                    toggles.shows(Engine::SqlServer, "user"),
+                    method == Toggle::ManagedIdentity
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gss_requires_ticket_and_clears_when_switching_credentials() {
+        let mut toggles = Toggles::default();
+        toggles.flip(Toggle::PgGssEncryption);
+        assert!(!toggles.pg_gss_encryption);
+        toggles.flip(Toggle::PgTicket);
+        toggles.flip(Toggle::PgGssEncryption);
+        assert!(toggles.pg_gss_encryption);
+        for field in [
+            "password",
+            "root-cert",
+            "pg-negotiation",
+            "channel-binding",
+            "pg-passfile",
+        ] {
+            assert!(!toggles.shows(Engine::Postgres, field));
+        }
+        toggles.flip(Toggle::PgPassfile);
+        assert!(!toggles.pg_ticket && !toggles.pg_gss_encryption);
+        assert!(toggles.shows(Engine::Postgres, "root-cert"));
     }
 
     #[test]

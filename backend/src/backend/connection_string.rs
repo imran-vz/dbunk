@@ -369,6 +369,23 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             options.mysql_time_zone = params.take(&["timezone", "connectiontimezone"])?;
             options.mysql_sql_mode = params.take(&["sqlmode"])?;
             options.mysql_lock_wait_secs = params.number("innodblockwaittimeout")?;
+            options.mysql_connect_timeout_ms = params.number("connecttimeoutms")?;
+            options.mysql_statement_timeout_ms = params.number("statementtimeoutms")?;
+            options.mysql_wait_timeout_secs = params.number("waittimeout")?;
+            options.mysql_net_read_timeout_secs = params.number("netreadtimeout")?;
+            options.mysql_net_write_timeout_secs = params.number("netwritetimeout")?;
+            if jdbc && params.0.contains_key("connecttimeout") {
+                if options.mysql_connect_timeout_ms.is_some() {
+                    return Err(CONFLICT.into());
+                }
+                options.mysql_connect_timeout_ms = params.number("connecttimeout")?;
+            }
+            if params.0.contains_key("maxexecutiontime") {
+                if options.mysql_statement_timeout_ms.is_some() {
+                    return Err(CONFLICT.into());
+                }
+                options.mysql_statement_timeout_ms = params.number("maxexecutiontime")?;
+            }
             Form::MySQL(DevelopmentMySqlConnection {
                 options,
                 name,
@@ -531,6 +548,13 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 options.cassandra_rack = params.take(&["rack"])?;
                 options.cassandra_page_size = params.number("pagesize")?;
                 options.cassandra_keepalive_secs = params.number("keepaliveseconds")?;
+                options.cassandra_pool_size = params.number("poolsize")?;
+                options.cassandra_connect_timeout_ms = params.number("connecttimeoutms")?;
+                options.cassandra_request_timeout_ms = params.number("requesttimeoutms")?;
+                options.cassandra_schema_agreement_ms = params.number("schemaagreementms")?;
+                options.cassandra_schema_metadata = params.take(&["schemametadata"])?;
+                options.cassandra_routing = params.take(&["routing"])?;
+                options.cassandra_read_policy = params.take(&["readpolicy"])?;
                 options.cassandra_seeds_only = params.flag(&["seedsonly"])?.unwrap_or(false);
                 options.cassandra_peers = params.take(&["peers"])?;
                 options.consistency = params.take(&["consistency"])?;
@@ -691,6 +715,19 @@ mod tests {
         assert_eq!(form.options.mysql_target.as_deref(), Some("read-only"));
         assert!(form.options.mysql_balance_hosts && !form.read_only);
         assert!(parse("mysql://db/app?target_session_attrs=unknown").is_err());
+        let Form::MySQL(form) = parse(
+            "jdbc:mysql://db/app?connectTimeout=3200&max_execution_time=75&net_read_timeout=65",
+        )
+        .unwrap()
+        .settings
+        else {
+            unreachable!()
+        };
+        assert_eq!(form.options.mysql_connect_timeout_ms, Some(3200));
+        assert_eq!(form.options.mysql_statement_timeout_ms, Some(75));
+        assert_eq!(form.options.mysql_net_read_timeout_secs, Some(65));
+        assert!(parse("mysql://db/app?net_write_timeout=0").is_err());
+        assert!(parse("jdbc:mysql://db/app?connectTimeout=3200&connectTimeoutMs=2400").is_err());
     }
 
     #[test]
@@ -741,13 +778,16 @@ mod tests {
         };
         assert_eq!(c.path, "/tmp/my file.db");
         assert!(c.read_only);
-        let Form::Cassandra(c) = parse("cassandras://user:a@a,b/orders?localDC=dc1&page_size=500")
+        let Form::Cassandra(c) = parse("cassandras://user:a@a,b/orders?localDC=dc1&page_size=500&poolSize=2&requestTimeoutMs=3000&readPolicy=retry")
             .unwrap()
             .settings
         else {
             unreachable!()
         };
         assert_eq!(c.options.cassandra_page_size, Some(500));
+        assert_eq!(c.options.cassandra_pool_size, Some(2));
+        assert_eq!(c.options.cassandra_request_timeout_ms, Some(3000));
+        assert_eq!(c.options.cassandra_read_policy.as_deref(), Some("retry"));
         let Form::ClickHouse(c) = parse("clickhouse+https://ada:pw@db/orders?max_threads=4")
             .unwrap()
             .settings

@@ -52,6 +52,28 @@ pub(super) async fn configure(
             .await
             .map_err(|e| message(&e))?;
     }
+    if let Some(ms) = settings.mysql_statement_timeout_ms {
+        // MariaDB uses fractional seconds. MySQL limits read-only SELECTs
+        // in whole milliseconds. Do not substitute one variable on failure.
+        let version = connection
+            .fetch_one("SELECT VERSION()")
+            .await
+            .map_err(|e| message(&e))?;
+        let version = text_at(&version, 0).ok_or("Could not identify MySQL server")?;
+        let command = if version.to_ascii_lowercase().contains("mariadb") {
+            format!(
+                "SET SESSION max_statement_time = {}.{:03}",
+                ms / 1000,
+                ms % 1000
+            )
+        } else {
+            format!("SET SESSION max_execution_time = {ms}")
+        };
+        connection
+            .execute(command.as_str())
+            .await
+            .map_err(|e| message(&e))?;
+    }
     if read_only {
         connection
             .execute("SET SESSION TRANSACTION READ ONLY")

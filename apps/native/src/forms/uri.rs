@@ -128,17 +128,25 @@ impl Form {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         let mode = imported_tls(
-            self.tls,
+            if self.toggles.pg_gss_encryption {
+                DevelopmentTlsMode::VerifyFull
+            } else {
+                self.tls
+            },
             self.value("channel-binding", cx).trim() == "require",
             Some(parsed.tls.mode),
             parsed.tls_defaulted,
         )?;
+        if parsed.driver_options.gss_encryption && !self.toggles.pg_gss_encryption {
+            return Err("Select Kerberos ticket and GSS encryption before importing");
+        }
         self.toggles.pg_ticket = imported_ticket(
             self.toggles.pg_ticket,
             parsed.driver_options.kerberos_service.as_deref(),
         )?;
         // A pasted path is not consent to read a local credential file.
         self.toggles.pg_passfile = false;
+        self.toggles.pg_gss_encryption = parsed.driver_options.gss_encryption;
         self.read_only |= parsed.read_only;
         self.replace_field("pg-service", service, window, cx);
         let options = parsed.driver_options;
@@ -293,7 +301,11 @@ impl Form {
             }
         };
         let mode = match imported_tls(
-            self.tls,
+            if self.toggles.pg_gss_encryption {
+                DevelopmentTlsMode::VerifyFull
+            } else {
+                self.tls
+            },
             self.value("channel-binding", cx).trim() == "require",
             parsed.tls_mode,
             false,
@@ -306,6 +318,7 @@ impl Form {
             }
         };
         self.toggles.pg_ticket = false;
+        self.toggles.pg_gss_encryption = false;
         // A pasted path is not consent to read a local credential file.
         self.toggles.pg_passfile = false;
         // The complete parse succeeds before any field changes. Fresh buffers

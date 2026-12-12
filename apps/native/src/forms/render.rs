@@ -541,7 +541,7 @@ impl Form {
                 cx,
             )));
         }
-        if engine == Engine::SqlServer && !self.toggles.always_encrypted {
+        if engine == Engine::SqlServer {
             endpoint = endpoint.child(div().col_span(2).child(self.button(
                 "Microsoft Entra token",
                 FormAction::EngineToggle(engine::Toggle::EntraToken),
@@ -559,9 +559,9 @@ impl Form {
                 (engine::Toggle::AlwaysEncrypted, "Always Encrypted"),
             ] {
                 if self.toggles.always_encrypted
-                    && !matches!(
+                    && matches!(
                         toggle,
-                        engine::Toggle::SqlStrict | engine::Toggle::AlwaysEncrypted
+                        engine::Toggle::Kerberos | engine::Toggle::AzureRedirect
                     )
                 {
                     continue;
@@ -640,6 +640,9 @@ impl Form {
                 } else {
                     "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
                 }));
+            if !self.value("sqlite-extensions", cx).trim().is_empty() {
+                section=section.child(hint("Extensions run native code on test and connect. Only use trusted libraries and verify their SHA-256."));
+            }
             if self.toggles.create_file {
                 let pick = self.button("Choose source", FormAction::Pick("copy-source"), false, cx);
                 if let Some(input) = self.text_field_with("copy-source", errors, false, Some(pick))
@@ -693,6 +696,7 @@ impl Form {
         // Transport
         if let Some(view) = self.transport_view(cx) {
             let title = match engine {
+                Engine::Postgres if self.toggles.pg_ticket => "Transport",
                 Engine::Postgres | Engine::MySql => "TLS",
                 _ => "Transport",
             };
@@ -739,6 +743,7 @@ impl Form {
                 "cipher-hmac",
                 "attachments",
                 "attachment-keys",
+                "sqlite-extensions",
             ],
             Engine::MySql => &[
                 "mysql-socket",
@@ -749,6 +754,11 @@ impl Form {
                 "mysql-time-zone",
                 "mysql-mode",
                 "mysql-lock-wait",
+                "mysql-connect",
+                "mysql-statement",
+                "mysql-idle",
+                "mysql-read",
+                "mysql-write",
                 "transaction-isolation",
             ],
             Engine::ClickHouse => &["ch-threads", "ch-time", "ch-memory", "ch-settings"],
@@ -768,6 +778,13 @@ impl Form {
                 "rack",
                 "cql-page-size",
                 "cql-keepalive",
+                "cql-pool",
+                "cql-connect",
+                "cql-request",
+                "cql-agreement",
+                "cql-metadata",
+                "cql-read-policy",
+                "cql-routing",
             ],
         };
         if !driver_fields.is_empty() {

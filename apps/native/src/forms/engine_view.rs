@@ -8,9 +8,21 @@ impl Form {
         let switches: &[(Toggle, &str)] = match self.engine {
             Engine::Sqlite => return None,
             Engine::Postgres if self.toggles.pg_ticket => {
-                return Some(hint(
-                    "Kerberos requires Verify full and a direct connection.",
-                ));
+                let gss = self.toggles.pg_gss_encryption;
+                return Some(
+                    choices("Kerberos transport")
+                        .child(self.button(
+                            "Use GSS encryption",
+                            FormAction::EngineToggle(Toggle::PgGssEncryption),
+                            gss,
+                            cx,
+                        ))
+                        .child(hint(if gss {
+                            "Requires encrypted GSSAPI. No TLS or plaintext fallback."
+                        } else {
+                            "Uses TLS with full certificate verification."
+                        })),
+                );
             }
             Engine::Postgres => {
                 let mut row = chip_row();

@@ -294,6 +294,7 @@ impl Form {
         form.safe = data.safe_mode;
         form.tls = data.tls.mode;
         form.toggles.pg_ticket = data.driver_options.kerberos_service.is_some();
+        form.toggles.pg_gss_encryption = data.driver_options.gss_encryption;
         form.toggles.pg_passfile = data.driver_options.passfile.is_some();
         form.read_only = data.read_only;
         let mut engine_values = Vec::new();
@@ -351,6 +352,25 @@ impl Form {
             ("rack", "Local rack", String::new()),
             ("cql-page-size", "Page size (1 to 5000)", String::new()),
             ("cql-keepalive", "Keepalive (seconds)", String::new()),
+            ("cql-pool", "Connections per host (1 to 16)", String::new()),
+            ("cql-connect", "Connect timeout (ms)", String::new()),
+            ("cql-request", "Request timeout (ms)", String::new()),
+            (
+                "cql-agreement",
+                "Schema agreement timeout (ms)",
+                String::new(),
+            ),
+            (
+                "cql-metadata",
+                "Schema metadata (none, basic, full)",
+                String::new(),
+            ),
+            ("cql-routing", "Routing (local, failover)", String::new()),
+            (
+                "cql-read-policy",
+                "Read policy (none, retry, speculative)",
+                String::new(),
+            ),
             (
                 "pg-target",
                 "Target session (e.g. read-write)",
@@ -362,6 +382,15 @@ impl Form {
                 data.driver_options.load_balance_hosts.unwrap_or_default(),
             ),
             ("mysql-mode", "SQL mode (comma separated)", String::new()),
+            ("mysql-connect", "Connect timeout (ms)", String::new()),
+            ("mysql-statement", "Statement timeout (ms)", String::new()),
+            ("mysql-idle", "Idle timeout (seconds)", String::new()),
+            ("mysql-read", "Server read timeout (seconds)", String::new()),
+            (
+                "mysql-write",
+                "Server write timeout (seconds)",
+                String::new(),
+            ),
             (
                 "mysql-lock-wait",
                 "InnoDB lock wait (seconds)",
@@ -431,6 +460,11 @@ impl Form {
             ("copy-key", "Source key (if encrypted)", String::new()),
             ("copy-cipher", "Source cipher options (JSON)", String::new()),
             ("attachments", "Attachments (JSON)", String::new()),
+            (
+                "sqlite-extensions",
+                "Trusted extensions (JSON)",
+                String::new(),
+            ),
             ("attachment-keys", "Attachment keys (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
             ("mysql-socket", "Unix socket", String::new()),
@@ -740,6 +774,7 @@ impl Form {
                     (false,Some(_))=>return Err("Review the password file path, then select Use password file or clear the path".into()),
                     (false,None)=>None,
                 },
+                gss_encryption: self.toggles.pg_gss_encryption,
                 kerberos_service: if self.toggles.pg_ticket {
                     Some(optional("pg-kerberos").ok_or("Enter the Kerberos service name")?)
                 } else {
@@ -811,7 +846,11 @@ impl Form {
                     .update(cx, |editor, cx| editor.set_text(value, window, cx));
             }
         }
+        if self.toggles.pg_gss_encryption {
+            self.tls = DevelopmentTlsMode::VerifyFull;
+        }
         self.toggles.pg_ticket = false;
+        self.toggles.pg_gss_encryption = false;
         self.toggles.pg_passfile = false;
         self.toggles.cql_bundle = false;
         self.toggles.always_encrypted = false;
@@ -829,6 +868,7 @@ impl Form {
             "sql-enclave-hgs",
             "sql-key-password",
             "attachment-keys",
+            "sqlite-extensions",
             "copy-source",
             "copy-cipher",
             "copy-key",
@@ -1111,8 +1151,12 @@ impl Form {
             FormAction::EngineToggle(toggle) => {
                 let old = self.toggles.clickhouse_port();
                 let was_managed = self.toggles.managed_identity;
+                let was_gss = self.toggles.pg_gss_encryption;
                 self.toggles.flip(toggle);
-                if toggle == engine::Toggle::PgTicket && self.toggles.pg_ticket {
+                if self.toggles.pg_gss_encryption {
+                    self.tls = DevelopmentTlsMode::Disable;
+                } else if was_gss || (toggle == engine::Toggle::PgTicket && self.toggles.pg_ticket)
+                {
                     self.tls = DevelopmentTlsMode::VerifyFull;
                 }
                 if toggle == engine::Toggle::AlwaysEncrypted {

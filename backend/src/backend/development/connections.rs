@@ -72,6 +72,8 @@ pub struct DevelopmentDriverOptions {
     pub ssl_negotiation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kerberos_service: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gss_encryption: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passfile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,7 +612,18 @@ impl Backend {
                     secondary_password,
                 )
                 .await?;
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                let budget = match &connection {
+                    StoredConnection::Cassandra(c)
+                        if c.options.cassandra_connect_timeout_ms.is_some() =>
+                    {
+                        crate::backend::remote::connect_timeout(&connection)
+                    }
+                    StoredConnection::MySQL(c) => {
+                        crate::backend::mysql_sessions::connect_timeout(&c.options)
+                    }
+                    _ => std::time::Duration::from_secs(10),
+                };
+                let deadline = tokio::time::Instant::now() + budget;
                 // C08.a: the route lives until the probe has joined its drivers.
                 let (_route, connection) =
                     match crate::backend::bastions::route_probe(&state, connection, deadline).await
@@ -618,7 +631,12 @@ impl Backend {
                         Ok(routed) => routed,
                         Err(reason) => return Ok(DevelopmentConnectionTest::Failed { reason }),
                     };
-                probe(&tasks, &connection, std::time::Duration::from_secs(10)).await
+                probe(
+                    &tasks,
+                    &connection,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
             }
             .await)
         })
@@ -1167,6 +1185,7 @@ impl DevelopmentPostgresConnection {
                 channel_binding: options.channel_binding,
                 ssl_negotiation: options.ssl_negotiation,
                 kerberos_service: options.kerberos_service,
+                gss_encryption: options.gss_encryption,
                 passfile: options.passfile,
                 target_session_attrs: options.target_session_attrs,
                 load_balance_hosts: options.load_balance_hosts,
@@ -1254,6 +1273,7 @@ impl DevelopmentPostgresConnection {
                 channel_binding: self.driver_options.channel_binding,
                 ssl_negotiation: self.driver_options.ssl_negotiation,
                 kerberos_service: self.driver_options.kerberos_service,
+                gss_encryption: self.driver_options.gss_encryption,
                 passfile: self.driver_options.passfile,
                 target_session_attrs: self.driver_options.target_session_attrs,
                 load_balance_hosts: self.driver_options.load_balance_hosts,

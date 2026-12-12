@@ -46,6 +46,32 @@ pub(super) fn mysql(options: &AdapterOptions) -> Result<Vec<String>, String> {
         }
         commands.push(format!("SET SESSION innodb_lock_wait_timeout = {seconds}"));
     }
+    for (name, value, max) in [
+        (
+            "net_read_timeout",
+            options.mysql_net_read_timeout_secs,
+            31536000,
+        ),
+        (
+            "net_write_timeout",
+            options.mysql_net_write_timeout_secs,
+            31536000,
+        ),
+        ("wait_timeout", options.mysql_wait_timeout_secs, 31536000),
+    ] {
+        if let Some(seconds) = value {
+            if !(1..=max).contains(&seconds) {
+                return Err(format!("MySQL {name} must be 1 to {max} seconds"));
+            }
+            commands.push(format!("SET SESSION {name} = {seconds}"));
+        }
+    }
+    if options
+        .mysql_connect_timeout_ms
+        .is_some_and(|n| !(100..=120000).contains(&n))
+    {
+        return Err("MySQL connect timeout must be 100 to 120000 ms".into());
+    }
     Ok(commands)
 }
 

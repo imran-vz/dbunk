@@ -151,7 +151,12 @@ where
     }
     let mut hosts = mysql_hosts(connection)?;
     shuffle(&mut hosts, balance, &mut rand::thread_rng());
-    let per_host = budget.min(MAX_DIAL_TIME) / hosts.len() as u32;
+    let dial = if connection.options.mysql_connect_timeout_ms.is_some() {
+        budget
+    } else {
+        budget.min(MAX_DIAL_TIME)
+    };
+    let per_host = dial / hosts.len() as u32;
     let mut mismatch = false;
     for (host, port) in hosts {
         let started = tokio::time::Instant::now();

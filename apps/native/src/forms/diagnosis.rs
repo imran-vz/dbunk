@@ -272,6 +272,9 @@ fn detail_text(detail: &NativeStageDetail) -> String {
             if !encrypted {
                 return "Plaintext".into();
             }
+            if protocol.as_deref() == Some("GSSAPI") {
+                return "Encrypted with GSSAPI and authenticated with Kerberos".into();
+            }
             let yes = |value: bool| if value { "yes" } else { "no" };
             format!(
                 "Encrypted; protocol {}; cipher {}; certificate verified {}; hostname verified {}; client certificate presented {}{}",

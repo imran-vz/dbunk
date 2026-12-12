@@ -41,6 +41,12 @@ use crate::{credentials, storage, StoredConnection};
 
 /// Connect, including the SSH route, must finish within this budget.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) fn connect_timeout(options: &crate::AdapterOptions) -> Duration {
+    options
+        .mysql_connect_timeout_ms
+        .map(|ms| Duration::from_millis(ms.into()))
+        .unwrap_or(CONNECT_TIMEOUT)
+}
 /// Catalog, browse, structure and definition requests. Expiry fails the
 /// request and interrupts it with `KILL QUERY`; the session stays open.
 const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
@@ -905,9 +911,10 @@ impl Backend {
                 let secrets = credentials::read_all_cached(&state.credentials, mode)
                     .await
                     .map_err(MySqlSessionError::Unavailable)?;
+                let budget = connect_timeout(&profile.options);
                 let mut connection = connection;
                 connection.set_password(secrets.get(&connection_id).cloned().unwrap_or_default());
-                let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+                let deadline = tokio::time::Instant::now() + budget;
                 let (route, resolved) = super::bastions::route_probe(&state, connection, deadline)
                     .await
                     .map_err(|reason| unavailable(route_message(&reason)))?;
