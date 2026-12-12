@@ -98,7 +98,7 @@ fn legacy_time(time: NaiveTime) -> Result<String, String> {
     Ok(format!("{}.{ms:03}", time.format("%H:%M:%S")))
 }
 
-pub(super) fn sql(ty: &str, value: &str, scale: u8) -> Result<String, String> {
+pub(in crate::backend::remote) fn sql(ty: &str, value: &str, scale: u8) -> Result<String, String> {
     check_input(value)?;
     if scale > 7 {
         return Err(STALE.into());

@@ -96,6 +96,16 @@ public final class AlwaysEncryptedFixture {
                             ENCRYPTION_TYPE = RANDOMIZED,
                             ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256') NOT NULL)
                     """);
+                String cipher = " ENCRYPTED WITH (COLUMN_ENCRYPTION_KEY = dbunk_ae_cek," +
+                    " ENCRYPTION_TYPE = RANDOMIZED, ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256') NULL";
+                command(out, in, "CREATE TABLE dbo.dbunk_ae_types (id int NOT NULL PRIMARY KEY," +
+                    "amount decimal(38,9)" + cipher + ", exact_n numeric(5,3)" + cipher +
+                    ", day_value date" + cipher + ", point_in_time datetime2(7)" + cipher +
+                    ", local_offset datetimeoffset(7)" + cipher + ", byte_value tinyint" + cipher +
+                    ", short_value smallint" + cipher + ", measurement real" + cipher +
+                    ", estimate float" + cipher + ", stamp datetime" + cipher +
+                    ", bill money" + cipher + ", small_bill smallmoney" + cipher +
+                    ", short_day smalldatetime" + cipher + ", wall time(7)" + cipher + ")");
                 command(out, in, "INSERT INTO dbo.dbunk_ae_fixture (id,secret,quantity) VALUES (1,?,?)",
                         "nvarchar", "fixture \u03c0", "int", "42");
             }

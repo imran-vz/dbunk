@@ -3,7 +3,7 @@
 mod batch;
 mod collection;
 mod plan;
-mod temporal;
+pub(super) mod temporal;
 use super::catalog::{bracket, cell, check_names, literal};
 use super::{gate, Limits, RemoteSession, Request, Review, Rows};
 use crate::safety::policy::{assert_permitted, AuditDisposition, SafetyRefusal, WriteIntent};

@@ -230,9 +230,14 @@ For an encrypted filter or write, use one statement with positional `?` markers.
 [{"sqlType":"nvarchar","value":"sample"}]
 ```
 
-Each value must be a string or an explicit JSON null. Types include `int`, `bigint`, `bit`, `nvarchar`, ASCII `varchar`, `uniqueidentifier` and `varbinary` (hex with a `0x` prefix). For integer and bit parameters, use a non-null value. The input accepts up to 256 parameters and 1 MiB. Each parameter requires encryption. A plaintext destination fails the statement.
+Enter each value as a string. The input accepts up to 256 parameters and 1 MiB. Each parameter requires encryption. A plaintext destination fails the statement. Match the [JDBC parameter type and precision](https://learn.microsoft.com/en-us/sql/connect/jdbc/using-always-encrypted-with-the-jdbc-driver) to the column.
 
-Parameter values are visible during review and clear after the run. Keep them out of SQL text and query history. Results and exports can include decrypted data. The grid does not edit encrypted columns. Vault providers, Windows certificate stores and secure enclave workflows are unavailable.
+- `nvarchar`, ASCII `varchar`, `uniqueidentifier` and `varbinary` (hex with a `0x` prefix) also accept JSON null.
+- Use `tinyint`, `smallint`, `int`, `bigint`, `bit`, `real`, `float`, `money` or `smallmoney` for numeric values. Money values accept up to four decimal places.
+- For `decimal(p,s)` and `numeric(p,s)`, include the precision and scale with no spaces. For example, `{"sqlType":"decimal(12,2)","value":"1099.95"}`. The app rejects extra decimal places and values too large for the bundled driver's encrypted format. The absolute value after scaling to an integer must be less than 2^119.
+- Use ISO dates and times, such as `2024-02-29`, `2025-03-09T02:30:00.1234567` or `2025-03-09T02:30:00.7654321+05:30`. Supported types include `date`, `datetime`, `smalldatetime`, `datetime2(s)`, `datetimeoffset(s)` and `time(s)`. Specify the column scale from 0 to 7 where shown. The encrypted time-only binding supports milliseconds. Use whole minutes for `smalldatetime`.
+
+Parameter values are visible during review and clear after the run. Keep them out of SQL text and query history. Results and exports can include decrypted data. Use parameterized SQL to edit encrypted columns. The grid cannot edit them directly. Windows certificate stores and Azure Attestation are unavailable.
 
 ## Cassandra
 

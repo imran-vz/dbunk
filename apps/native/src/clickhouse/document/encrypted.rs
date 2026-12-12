@@ -11,8 +11,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 const JSON_HINT: &str = r#"[{"sqlType":"int","value":"42"},{"sqlType":"nvarchar","value":null}]"#;
 const BAD_JSON: &str =
     "Use a JSON array with sqlType and value for each placeholder. Values must be strings or null.";
-const TYPES: &str =
-    "Use int, bigint, bit, nvarchar, varchar (ASCII), uniqueidentifier or varbinary (0x hex).";
+const TYPES: &str = "Match each encrypted column type. Include precision and scale, such as decimal(12,2) or datetime2(7).";
 
 fn parse(sql: &str, json: &str) -> Result<Vec<EncryptedParameter>, String> {
     if json.len() > MAX_BYTES {

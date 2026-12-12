@@ -1740,6 +1740,68 @@ async fn main() -> Result<(), String> {
                     sql_type: ty.into(),
                     value: Some(value.into()),
                 };
+                let typed_insert =
+                    "INSERT INTO dbo.dbunk_ae_types VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                let exact = "664613997892457936451903530.140172287";
+                let typed = || {
+                    vec![
+                        param("decimal(38,9)", exact),
+                        param("numeric(5,3)", "-12.340"),
+                        param("date", "2024-02-29"),
+                        param("datetime2(7)", "2025-03-09T02:30:00.1234567"),
+                        param("datetimeoffset(7)", "2025-03-09T02:30:00.7654321+05:30"),
+                        param("tinyint", "255"),
+                        param("smallint", "-32768"),
+                        param("real", "1.5"),
+                        param("float", "-2.25"),
+                        param("datetime", "2025-03-09T02:30:00.003"),
+                        param("money", "-1048576.0001"),
+                        param("smallmoney", "214748.3647"),
+                        param("smalldatetime", "2025-03-09T02:30:00"),
+                        param("time(7)", "12:34:56.1230000"),
+                    ]
+                };
+                let QueryOutcome::NeedsConfirmation(_, ticket) = session
+                    .query_encrypted(typed_insert, typed(), None, &id())
+                    .await?
+                else {
+                    return Err("Expected review for typed encrypted write".into());
+                };
+                session
+                    .query_encrypted(typed_insert, typed(), Some(ticket), &id())
+                    .await?;
+                let QueryOutcome::Results(types) = session
+                    .query("SELECT * FROM dbo.dbunk_ae_types", None, &id())
+                    .await?
+                else {
+                    return Err("Missing encrypted typed row".into());
+                };
+                let row = &types[0].rows[0];
+                for (index, expected) in [
+                    exact,
+                    "-12.340",
+                    "2024-02-29",
+                    "2025-03-09 02:30:00.1234567",
+                    "2025-03-09 02:30:00.7654321 +05:30",
+                    "255",
+                    "-32768",
+                    "1.5",
+                    "-2.25",
+                    "2025-03-09 02:30:00.003",
+                    "-1048576.0001",
+                    "214748.3647",
+                    "2025-03-09 02:30:00.0",
+                    "12:34:56.1230000",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    assert_eq!(
+                        row[index + 1].as_deref(),
+                        Some(expected),
+                        "encrypted field {index}"
+                    );
+                }
                 let sql = "SELECT id,secret,quantity FROM dbo.dbunk_ae_fixture WHERE secret = ?";
                 let QueryOutcome::Results(sets) = session
                     .query_encrypted(sql, vec![param("nvarchar", "fixture π")], None, &id())

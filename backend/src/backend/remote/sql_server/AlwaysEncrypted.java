@@ -3,6 +3,8 @@
 import com.microsoft.sqlserver.jdbc.SQLServerDriver;
 import com.microsoft.sqlserver.jdbc.SQLServerColumnEncryptionKeyStoreProvider;
 import java.io.*;
+import java.math.BigDecimal;
+import java.time.*;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -146,6 +148,7 @@ public final class AlwaysEncrypted {
         // Explicit setNString still sends Unicode. setString must stay
         // VARCHAR for the driver's exact encrypted column type matching.
         p.setProperty("sendStringParametersAsUnicode", "false");
+        p.setProperty("sendTimeAsDatetime", "false");
         return p;
     }
 
@@ -356,7 +359,77 @@ public final class AlwaysEncrypted {
         String method;
         Class<?> argument;
         Object data;
+        if (type.startsWith("decimal(") || type.startsWith("numeric(")) {
+            int comma = type.indexOf(',');
+            int precision = Integer.parseInt(type.substring(8, comma));
+            int scale = Integer.parseInt(type.substring(comma + 1, type.length() - 1));
+            check(precision >= 1 && precision <= 38 && scale >= 0 && scale <= precision);
+            BigDecimal exact = new BigDecimal(value).setScale(scale, java.math.RoundingMode.UNNECESSARY);
+            check(exact.precision() <= precision && exact.unscaledValue().abs().bitLength() <= 119);
+            api.getMethod("setBigDecimal", int.class, BigDecimal.class, int.class, int.class, boolean.class)
+                .invoke(stmt, index, exact, precision, scale, true);
+            return;
+        }
+        if (type.startsWith("time(")) {
+            int scale = Integer.parseInt(type.substring(5, type.length()-1));
+            check(scale >= 0 && scale <= 7);
+            // JDBC 13.6.3 only accepts java.sql.Time here. Preserve its
+            // millisecond component instead of truncating via Time.valueOf.
+            LocalTime wall = LocalTime.parse(value);
+            check(wall.getNano() % 1_000_000 == 0);
+            api.getMethod("setTime", int.class, Time.class, int.class, boolean.class)
+                .invoke(stmt, index, new Time(wall.toNanoOfDay() / 1_000_000), scale, true);
+            return;
+        }
+        if (type.startsWith("datetime2(") || type.startsWith("datetimeoffset(")) {
+            int scale = Integer.parseInt(type.substring(type.indexOf('(')+1, type.length()-1));
+            check(scale >= 0 && scale <= 7);
+            if (type.startsWith("datetime2(")) {
+                LocalDateTime local = LocalDateTime.parse(value);
+                Timestamp timestamp = Timestamp.valueOf(local);
+                check(timestamp.toLocalDateTime().equals(local));
+                method = "setTimestamp"; argument = Timestamp.class; data = timestamp;
+            } else {
+                method = "setDateTimeOffset";
+                argument = api.getClassLoader().loadClass("microsoft.sql.DateTimeOffset");
+                data = argument.getMethod("valueOf", OffsetDateTime.class)
+                    .invoke(null, OffsetDateTime.parse(value));
+            }
+            api.getMethod(method, int.class, argument, int.class, boolean.class)
+                .invoke(stmt, index, data, scale, true);
+            return;
+        }
         switch (type) {
+            case "datetime", "smalldatetime" -> {
+                method = type.equals("datetime") ? "setDateTime" : "setSmallDateTime";
+                argument = Timestamp.class; data = Timestamp.valueOf(LocalDateTime.parse(value));
+            }
+            case "money", "smallmoney" -> {
+                method = type.equals("money") ? "setMoney" : "setSmallMoney";
+                argument = BigDecimal.class; data = new BigDecimal(value);
+            }
+            case "date" -> {
+                LocalDate day = LocalDate.parse(value);
+                java.sql.Date date = java.sql.Date.valueOf(day);
+                check(date.toLocalDate().equals(day));
+                api.getMethod("setDate", int.class, java.sql.Date.class, Calendar.class, boolean.class)
+                    .invoke(stmt, index, date, Calendar.getInstance(), true);
+                return;
+            }
+            case "tinyint" -> {
+                int number = Integer.parseInt(value);
+                check(number >= 0 && number <= 255);
+                method = "setByte"; argument = byte.class; data = (byte) number;
+            }
+            case "smallint" -> {
+                method = "setShort"; argument = short.class; data = Short.valueOf(value);
+            }
+            case "real" -> {
+                method = "setFloat"; argument = float.class; data = Float.valueOf(value);
+            }
+            case "float" -> {
+                method = "setDouble"; argument = double.class; data = Double.valueOf(value);
+            }
             case "int" -> {
                 method = "setInt"; argument = int.class; data = Integer.valueOf(value);
             }
@@ -505,6 +578,8 @@ public final class AlwaysEncrypted {
         try {
             LogManager.getLogManager().reset();
             Locale.setDefault(Locale.ROOT);
+            // Bind wall times without applying the desktop's DST rules.
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
             try (DriverLoader loader = new DriverLoader(); Connection db = connect(loader)) {
                 out.writeByte('K');
                 out.flush();
