@@ -180,35 +180,7 @@ impl Plan<'_> {
                     keys.sql()?
                 ))
             }
-            Dialect::Cassandra => {
-                if data.get("method")? != "COMPOSITES" {
-                    return None;
-                }
-                let mut options = Tokens::new(self.db, data.get("expression")?.as_str()?)?;
-                options.require("{")?;
-                options.require("'target'")?;
-                options.require(":")?;
-                options.require("'")?;
-                let value = options.quoted('\'')?;
-                options.require("}")?;
-                if !options.end() {
-                    return None;
-                }
-                let mut target = Tokens::new(self.db, &value)?;
-                let column = target.identifier()?;
-                let info = self.columns.get(column.as_str())?;
-                if !target.end()
-                    || info.key_member
-                    || info.data_type.ends_with(" STATIC")
-                    || info.data_type.contains('<')
-                {
-                    return None;
-                }
-                Some(format!(
-                    "CREATE INDEX {ident} ON {table} ({});",
-                    self.column(&column)?
-                ))
-            }
+            Dialect::Cassandra => self.cql_index(&ident, data),
             Dialect::ClickHouse => {
                 let engine = &self.source.items.get(&Kind::Table)?.get("kind")?.data;
                 if !serde_json::from_slice::<String>(engine)

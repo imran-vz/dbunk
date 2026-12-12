@@ -1,7 +1,7 @@
 //! Only rebuild complete supported declarations and constants. Quote target
 //! identifiers separately. Do not copy expressions or DDL from the catalog.
 mod literal;
-use super::{Dialect, Snapshot};
+use super::{Dialect, Kind, Snapshot};
 use crate::backend::{
     clickhouse::quote_identifier,
     remote::schema::{self, Change},
@@ -41,17 +41,18 @@ impl Scalar {
                     postgres(&ty)?
                 }
             }
-            Dialect::Cassandra
-                if ty.bytes().all(|b| {
+            Dialect::Cassandra => {
+                let base = ty.strip_suffix(" STATIC").unwrap_or(ty);
+                if !base.bytes().all(|b| {
                     b.is_ascii_lowercase()
                         || b.is_ascii_digit()
                         || matches!(b, b'<' | b'>' | b',' | b' ')
-                }) =>
-            {
+                }) {
+                    return None;
+                }
                 ty.into()
             }
             Dialect::SqlServer => ty.strip_suffix(" NULL").unwrap_or(ty).into(),
-            _ => return None,
         };
         Some(Self {
             position,
@@ -67,8 +68,8 @@ impl Scalar {
         self.spec.len() + self.default.as_ref().map_or(0, String::len)
     }
 
-    pub(super) fn is_collection(&self) -> bool {
-        self.spec.contains('<')
+    pub(super) fn needs_matching_keys(&self) -> bool {
+        self.spec.contains('<') || self.spec.ends_with(" STATIC")
     }
 
     // Limit previews to widening within one type family. An ALTER can
@@ -77,26 +78,50 @@ impl Scalar {
         if self.position != old.position {
             return None;
         }
-        let (new_type, new_args) = parameters(&self.spec)?;
+        let integers = match engine {
+            Dialect::Postgres => &["int2", "int4", "int8"][..],
+            Dialect::SqlServer => &["tinyint", "smallint", "int", "bigint"][..],
+            _ => return None,
+        };
+        if let Some(before) = integers.iter().position(|&ty| ty == old.spec) {
+            let after = integers.iter().position(|&ty| ty == self.spec)?;
+            return (after > before).then_some(());
+        }
         let (old_type, old_args) = parameters(&old.spec)?;
+        if engine == Dialect::Postgres
+            && self.spec == old_type
+            && matches!(old_type, "varchar" | "numeric")
+        {
+            return Some(());
+        }
+        let (new_type, new_args) = parameters(&self.spec)?;
         if old_type != new_type {
             return None;
         }
-        let (before, after) = match (engine, new_type) {
-            (Dialect::Postgres, "varchar") | (Dialect::SqlServer, "varbinary") => {
-                (integer(old_args)?, integer(new_args)?)
+        match (engine, new_type) {
+            (Dialect::SqlServer, "varbinary") if new_args == "max" => {
+                (1..=8000).contains(&integer(old_args)?).then_some(())
+            }
+            (Dialect::Postgres, "varchar" | "time" | "timetz" | "timestamp" | "timestamptz")
+            | (Dialect::SqlServer, "varbinary" | "time" | "datetime2" | "datetimeoffset") => {
+                (integer(new_args)? > integer(old_args)?).then_some(())
             }
             (Dialect::Postgres, "numeric") | (Dialect::SqlServer, "decimal" | "numeric") => {
-                let (p, s) = old_args.split_once(',')?;
-                let (new_p, new_s) = new_args.split_once(',')?;
-                if integer(s)? != integer(new_s)? {
-                    return None;
-                }
-                (integer(p)?, integer(new_p)?)
+                // Both sides of the decimal point must retain their capacity.
+                let capacity = |args: &str| {
+                    let (p, s) = args.split_once(',')?;
+                    let (precision, scale) = (integer(p)?, integer(s)?);
+                    Some((precision.checked_sub(scale)?, scale))
+                };
+                let (whole, fraction) = capacity(old_args)?;
+                let (new_whole, new_fraction) = capacity(new_args)?;
+                (new_whole >= whole
+                    && new_fraction >= fraction
+                    && (new_whole > whole || new_fraction > fraction))
+                    .then_some(())
             }
-            _ => return None,
-        };
-        (after > before).then_some(())
+            _ => None,
+        }
     }
 
     pub(super) fn statement(
@@ -136,6 +161,12 @@ impl Scalar {
                         quote_backtick(table),
                         quote_backtick(column)
                     ),
+                    Dialect::ClickHouse => format!(
+                        "ALTER TABLE {}.{} MODIFY COLUMN {} DEFAULT {value};",
+                        quote_identifier(ns),
+                        quote_identifier(table),
+                        quote_identifier(column)
+                    ),
                     Dialect::SqlServer => {
                         schema::statement("SQL Server", ns, table, Change::AddColumn, column, spec)
                             .ok()?;
@@ -165,13 +196,26 @@ impl Scalar {
             return Some((self.position, sql));
         }
         let mut sql = match meta.engine {
-            Dialect::Cassandra | Dialect::SqlServer => {
-                let engine = if meta.engine == Dialect::Cassandra {
-                    "Cassandra"
+            Dialect::Cassandra => {
+                let base = spec.strip_suffix(" STATIC");
+                let statement = schema::statement(
+                    "Cassandra",
+                    ns,
+                    table,
+                    Change::AddColumn,
+                    column,
+                    base.unwrap_or(spec),
+                )
+                .ok()?;
+                if base.is_some() {
+                    target.items.get(&Kind::ClusteringKey)?.get("clustering")?;
+                    format!("{} STATIC;", statement.strip_suffix(';')?)
                 } else {
-                    "SQL Server"
-                };
-                schema::statement(engine, ns, table, Change::AddColumn, column, spec).ok()?
+                    statement
+                }
+            }
+            Dialect::SqlServer => {
+                schema::statement("SQL Server", ns, table, Change::AddColumn, column, spec).ok()?
             }
             Dialect::Sqlite => format!(
                 "ALTER TABLE {}.{} ADD COLUMN {} {spec};",
@@ -348,13 +392,21 @@ fn postgres(spec: &str) -> Option<String> {
         "timestamp with time zone" => "timestamptz",
         "text" | "date" | "bytea" | "uuid" | "inet" | "cidr" | "json" | "jsonb" | "numeric" => spec,
         _ => {
+            for (suffix, zone) in [(" with time zone", "tz"), (" without time zone", "")] {
+                if let Some(timed) = spec.strip_suffix(suffix) {
+                    let (base, arg) = parameters(timed)?;
+                    let digits = integer(arg)?;
+                    return (matches!(base, "time" | "timestamp") && digits <= 6)
+                        .then(|| format!("{base}{zone}({digits})"));
+                }
+            }
             return match parameters(spec)? {
                 ("numeric", args) => Some(format!("numeric({})", precision(args, 1000, 1000)?)),
                 ("character varying", args) if (1..=10_485_760).contains(&integer(args)?) => {
                     Some(format!("varchar({})", integer(args)?))
                 }
                 _ => None,
-            }
+            };
         }
     };
     Some(builtin.to_owned())

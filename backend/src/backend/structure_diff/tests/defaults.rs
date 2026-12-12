@@ -198,3 +198,191 @@ fn cassandra_collections_need_compatible_keys_and_known_element_types() {
     let changed_key = Snapshot::tabular("Cassandra", "ks", "s", &shape).unwrap();
     assert!(compare(&changed_key, &target).unwrap().migration.is_none());
 }
+
+#[test]
+fn numeric_widening_protects_integral_and_fractional_digits() {
+    let pg = |data_type: &str| {
+        let mut shape = postgres_shape();
+        shape.columns[0].data_type = data_type.to_owned();
+        Snapshot::postgres("public", "t", &shape).unwrap()
+    };
+    for (old, new, ty) in [
+        ("smallint", "bigint", "int8"),
+        ("character varying(30)", "character varying", "varchar"),
+        ("numeric(7,2)", "numeric", "numeric"),
+        ("numeric(7,2)", "numeric(9,4)", "numeric(9,4)"),
+        (
+            "timestamp(0) with time zone",
+            "timestamp(6) with time zone",
+            "timestamptz(6)",
+        ),
+    ] {
+        let (old, new) = (pg(old), pg(new));
+        assert_eq!(
+            compare(&new, &old).unwrap().migration.unwrap(),
+            format!(
+                "ALTER TABLE ONLY \"public\".\"t\" ALTER COLUMN \"id\" TYPE pg_catalog.{ty};\n"
+            )
+        );
+        assert!(compare(&old, &new).unwrap().migration.is_none());
+    }
+    for (old, new) in [
+        ("numeric(7,2)", "numeric(8,4)"),
+        ("numeric(7,2)", "numeric(12,1)"),
+        ("integer", "real"),
+        (
+            "timestamp(1) with time zone",
+            "timestamp(6) without time zone",
+        ),
+        ("time(1) with time zone", "time(7) with time zone"),
+    ] {
+        assert!(compare(&pg(new), &pg(old)).unwrap().migration.is_none());
+    }
+
+    let sql = |types: [&str; 4]| {
+        let shape = ClickHouseStructure {
+            engine: "USER TABLE".into(),
+            columns: ["id", "amount", "clock", "payload"]
+                .into_iter()
+                .zip(types)
+                .map(|(name, ty)| column(name, ty))
+                .collect(),
+            ..Default::default()
+        };
+        Snapshot::tabular("SQL Server", "dbo", "t", &shape).unwrap()
+    };
+    let base = sql(["tinyint", "decimal(12,2)", "datetime2(3)", "varbinary(256)"]);
+    let larger = sql(["int", "decimal(15,5)", "datetime2(7)", "varbinary(max)"]);
+    let diff = compare(&larger, &base).unwrap();
+    assert_eq!(diff.manual, 0);
+    assert_eq!(
+        diff.migration.unwrap(),
+        concat!(
+            "ALTER TABLE [dbo].[t] ALTER COLUMN [id] int NULL;\n",
+            "ALTER TABLE [dbo].[t] ALTER COLUMN [amount] decimal(15,5) NULL;\n",
+            "ALTER TABLE [dbo].[t] ALTER COLUMN [clock] datetime2(7) NULL;\n",
+            "ALTER TABLE [dbo].[t] ALTER COLUMN [payload] varbinary(max) NULL;\n",
+        )
+    );
+    assert!(compare(&base, &larger).unwrap().migration.is_none());
+}
+
+#[test]
+fn sqlite_finite_reals_and_sql_server_binary_defaults_preserve_literal_values() {
+    let mut shape = sqlite();
+    let target = Snapshot::sqlite("main", "t", &shape).unwrap();
+    let overflow = "9".repeat(400);
+    for (name, raw) in [
+        ("ratio", "(-1.25)"),
+        ("bad", "2 UNION SELECT 1"),
+        ("over", overflow.as_str()),
+    ] {
+        shape.columns.push(SqliteColumn {
+            default_value: Some(raw.to_string()),
+            ..sqlite_column(name, "REAL")
+        });
+    }
+    let diff = compare(&Snapshot::sqlite("main", "t", &shape).unwrap(), &target).unwrap();
+    assert_eq!(
+        diff.migration.as_deref(),
+        Some("ALTER TABLE \"main\".\"t\" ADD COLUMN \"ratio\" REAL DEFAULT -1.25;\n")
+    );
+    assert_eq!(diff.manual, 2);
+    let mut shape = ClickHouseStructure {
+        engine: "USER TABLE".into(),
+        columns: vec![column("id", "int")],
+        ..Default::default()
+    };
+    let baseline = Snapshot::tabular("SQL Server", "dbo", "t", &shape).unwrap();
+    for (name, raw) in [
+        ("stamp", "(0xABcd)"),
+        ("overflow", "0x123456"),
+        ("odd", "0x1"),
+        ("invalid", "0xFA OR 1"),
+    ] {
+        shape.columns.push(ClickHouseStructureColumn {
+            default: Some(raw.into()),
+            ..column(name, "varbinary(2)")
+        });
+    }
+    let diff = compare(
+        &Snapshot::tabular("SQL Server", "dbo", "t", &shape).unwrap(),
+        &baseline,
+    )
+    .unwrap();
+    assert_eq!(diff.manual, 3);
+    assert_eq!(
+        diff.migration.as_deref(),
+        Some("ALTER TABLE [dbo].[t] ADD [stamp] varbinary(2) NULL DEFAULT 0xABCD;\n")
+    );
+}
+
+#[test]
+fn clickhouse_wide_defaults_never_pass_through_floating_point() {
+    let mut shape = ClickHouseStructure {
+        engine: "MergeTree".into(),
+        columns: vec![column("attempts", "Nullable(Int128)")],
+        ..Default::default()
+    };
+    let target = Snapshot::tabular("ClickHouse", "db", "t", &shape).unwrap();
+    shape.columns[0].default = Some("DEFAULT 123".into());
+    let max = "340282366920938463463374607431768211455";
+    for (name, raw) in [
+        ("wide", max),
+        ("negative", "-1"),
+        ("overflow", "340282366920938463463374607431768211456"),
+    ] {
+        shape.columns.push(ClickHouseStructureColumn {
+            default: Some(format!("DEFAULT {raw}")),
+            ..column(name, "Nullable(UInt128)")
+        });
+    }
+    let diff = compare(
+        &Snapshot::tabular("ClickHouse", "db", "s", &shape).unwrap(),
+        &target,
+    )
+    .unwrap();
+    assert_eq!(diff.manual, 2);
+    assert_eq!(diff.migration.unwrap(),format!("ALTER TABLE `db`.`t` MODIFY COLUMN `attempts` DEFAULT 123;\nALTER TABLE `db`.`t` ADD COLUMN `wide` Nullable(UInt128) DEFAULT CAST('{max}' AS UInt128);\n"));
+}
+
+#[test]
+fn static_columns_require_the_same_clustered_partition() {
+    let mut shape = ClickHouseStructure {
+        engine: "Cassandra".into(),
+        columns: vec![
+            column("id", "int"),
+            ClickHouseStructureColumn {
+                in_sorting_key: true,
+                ..column("ts", "timestamp")
+            },
+        ],
+        partition_by: Some("\"id\"".into()),
+        sorting_key: vec!["\"ts\" DESC".into()],
+        ..Default::default()
+    };
+    let snapshot =
+        |shape: &ClickHouseStructure| Snapshot::tabular("Cassandra", "ks", "t", shape).unwrap();
+    let target = snapshot(&shape);
+    shape.columns.push(column("notes", "text STATIC"));
+    assert_eq!(
+        compare(&snapshot(&shape), &target)
+            .unwrap()
+            .migration
+            .as_deref(),
+        Some("ALTER TABLE \"ks\".\"t\" ADD \"notes\" text STATIC;\n")
+    );
+    shape.sorting_key[0] = "\"ts\" ASC".into();
+    assert!(compare(&snapshot(&shape), &target)
+        .unwrap()
+        .migration
+        .is_none());
+    shape.sorting_key.clear();
+    shape.columns.remove(1);
+    let source = snapshot(&shape);
+    shape.columns.pop();
+    assert!(compare(&source, &snapshot(&shape))
+        .unwrap()
+        .migration
+        .is_none());
+}

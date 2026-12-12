@@ -328,7 +328,7 @@ fn describe<'a>(
                 && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&occurrences))
             {
                 let candidate = from.and_then(|item| item.add_type.as_ref()).and_then(|ty| {
-                    if !compatible_keys && ty.is_collection() {
+                    if !compatible_keys && ty.needs_matching_keys() {
                         return None;
                     }
                     let old = match to {

@@ -43,63 +43,144 @@ impl Plan<'_> {
         ))
     }
 
-    // Recognize one column and one integer or null test. Rebuild the test
-    // from typed pieces, discarding all original syntax and whitespace.
+    // This parser accepts only numeric and null tests joined by AND/OR.
+    // Parenthesize every compound result so the same precedence survives
+    // reconstruction in CHECK clauses and partial-index predicates.
     pub(super) fn predicate(&self, mut expr: Tokens<'_>) -> Option<String> {
-        let mut depth = 0usize;
-        while expr.take("(") {
-            depth += 1;
+        let mut budget = super::MAX_PARTS;
+        let sql = self.condition(&mut expr, 0, &mut budget)?;
+        expr.end().then_some(sql)
+    }
+
+    fn condition(
+        &self,
+        input: &mut Tokens<'_>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Option<String> {
+        if depth > 16 {
+            return None;
         }
-        let name = expr.identifier()?;
-        let column = self.column(&name)?;
-        while expr.take(")") {
-            depth = depth.checked_sub(1)?;
+        let mut alternatives = Vec::new();
+        loop {
+            let mut terms = Vec::new();
+            loop {
+                // (id) > 0 and (id > 0) have different group boundaries.
+                let mut trial = *input;
+                let term = if let Some(name) = wrapped(&mut trial, |t| t.identifier()) {
+                    *input = trial;
+                    *budget = budget.checked_sub(1)?;
+                    self.test(input, &name)?
+                } else {
+                    input.require("(")?;
+                    let nested = self.condition(input, depth + 1, budget)?;
+                    input.require(")")?;
+                    nested
+                };
+                terms.push(term);
+                if !input.keyword("AND") {
+                    break;
+                }
+            }
+            alternatives.push(join(terms, " AND ")?);
+            if !input.keyword("OR") {
+                break;
+            }
         }
-        let test = if expr.keyword("IS") {
+        join(alternatives, " OR ")
+    }
+
+    fn test(&self, expr: &mut Tokens<'_>, name: &str) -> Option<String> {
+        let column = self.column(name)?;
+        if expr.keyword("IS") {
             let not = if expr.keyword("NOT") { "NOT " } else { "" };
-            if !expr.keyword("NULL") {
-                return None;
-            }
-            format!("{column} IS {not}NULL")
-        } else {
-            let op = [">=", "<=", "<>", "!=", ">", "<", "="]
-                .into_iter()
-                .find(|op| expr.take(op))?;
-            while expr.take("(") {
-                depth += 1;
-            }
-            let value = expr.integer()?;
-            let ty = &self.columns.get(name.as_str())?.data_type;
-            let ty = ty
-                .strip_prefix("Nullable(")
-                .unwrap_or(ty)
-                .to_ascii_lowercase();
-            if !matches!(
-                ty.split(['(', ')', ' ']).next()?,
-                "int"
-                    | "integer"
-                    | "tinyint"
-                    | "smallint"
-                    | "mediumint"
-                    | "bigint"
-                    | "decimal"
-                    | "numeric"
-                    | "int8"
-                    | "int16"
-                    | "int32"
-                    | "int64"
-                    | "uint8"
-                    | "uint16"
-                    | "uint32"
-                    | "uint64"
-            ) {
-                return None;
-            }
-            format!("{column} {op} {value}")
-        };
-        for _ in 0..depth {
-            expr.require(")")?;
+            return expr
+                .keyword("NULL")
+                .then(|| format!("{column} IS {not}NULL"));
         }
-        expr.end().then_some(test)
+        let ty = &self.columns.get(name)?.data_type;
+        let ty = ty
+            .strip_prefix("Nullable(")
+            .unwrap_or(ty)
+            .to_ascii_lowercase();
+        if !matches!(
+            ty.split(['(', ')', ' ']).next()?,
+            "int"
+                | "integer"
+                | "tinyint"
+                | "smallint"
+                | "mediumint"
+                | "bigint"
+                | "decimal"
+                | "numeric"
+                | "int8"
+                | "int16"
+                | "int32"
+                | "int64"
+                | "uint8"
+                | "uint16"
+                | "uint32"
+                | "uint64"
+        ) {
+            return None;
+        }
+        let not = if expr.keyword("NOT") { "NOT " } else { "" };
+        if expr.keyword("BETWEEN") {
+            let min = wrapped(expr, |t| t.integer())?;
+            if !expr.keyword("AND") {
+                return None;
+            }
+            let max = wrapped(expr, |t| t.integer())?;
+            return Some(format!("{column} {not}BETWEEN {min} AND {max}"));
+        }
+        if expr.keyword("IN") {
+            expr.require("(")?;
+            let mut values = Vec::new();
+            loop {
+                if values.len() >= super::MAX_PARTS {
+                    return None;
+                }
+                values.push(wrapped(expr, |t| t.integer())?.to_string());
+                if !expr.take(",") {
+                    break;
+                }
+            }
+            expr.require(")")?;
+            return Some(format!("{column} {not}IN ({})", values.join(", ")));
+        }
+        if !not.is_empty() {
+            return None;
+        }
+        let op = [">=", "<=", "<>", "!=", ">", "<", "="]
+            .into_iter()
+            .find(|op| expr.take(op))?;
+        let value = wrapped(expr, |t| t.integer())?;
+        Some(format!("{column} {op} {value}"))
+    }
+}
+
+fn wrapped<T>(
+    input: &mut Tokens<'_>,
+    read: impl FnOnce(&mut Tokens<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut depth = 0;
+    while input.take("(") {
+        depth += 1;
+        if depth > 16 {
+            return None;
+        }
+    }
+    let result = read(input)?;
+    for _ in 0..depth {
+        input.require(")")?;
+    }
+    Some(result)
+}
+
+fn join(mut terms: Vec<String>, op: &str) -> Option<String> {
+    if terms.len() == 1 {
+        terms.pop()
+    } else {
+        Some(format!("({})", terms.join(op)))
     }
 }

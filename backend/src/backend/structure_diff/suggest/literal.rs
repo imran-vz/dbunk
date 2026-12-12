@@ -33,8 +33,37 @@ pub(super) fn rebuild(db: Dialect, spec: &str, raw: &str) -> Option<String> {
         };
         value = inner.trim();
     }
+    if value.eq_ignore_ascii_case("NULL")
+        && matches!(
+            db,
+            Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse
+        )
+    {
+        return Some("NULL".into());
+    }
     let scalar = ty.split(['(', ' ']).next()?;
     match (db, scalar) {
+        (Dialect::Sqlite, "REAL") => {
+            let v = decimal(ty, value)?;
+            v.parse::<f64>().ok()?.is_finite().then_some(v)
+        }
+        (Dialect::SqlServer, "varbinary" | "binary") => {
+            let (_, size) = super::parameters(ty)?;
+            let hex = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))?;
+            if !hex.len().is_multiple_of(2)
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || (size != "max" && hex.len() / 2 > size.parse::<usize>().ok()?)
+            {
+                return None;
+            }
+            Some(format!("0x{}", hex.to_ascii_uppercase()))
+        }
+        (Dialect::ClickHouse, "Int128" | "Int256" | "UInt128" | "UInt256") => {
+            wide_integer(scalar, value)
+        }
+
         (Dialect::Postgres, "bool") | (Dialect::ClickHouse, "Bool") => {
             if value.eq_ignore_ascii_case("true") {
                 Some("true".into())
@@ -132,6 +161,35 @@ fn decimal(ty: &str, value: &str) -> Option<String> {
         }
     }
     Some(value.into())
+}
+
+// Large ClickHouse numeric tokens may be rounded through Float64. Reconstruct
+// a typed conversion from canonical digits, after checking the entire range.
+fn wide_integer(ty: &str, value: &str) -> Option<String> {
+    use num_bigint::BigInt;
+    if value.len() > 79
+        || !value
+            .strip_prefix('-')
+            .unwrap_or(value)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value = value.parse::<BigInt>().ok()?;
+    let width = if ty.ends_with("128") { 128usize } else { 256 };
+    let signed = ty.starts_with("Int");
+    let limit = BigInt::from(1) << (width - usize::from(signed));
+    let min = if signed { -&limit } else { BigInt::from(0) };
+    if value < min || value >= limit {
+        return None;
+    }
+    let digits = value.to_string();
+    if digits.parse::<i64>().is_ok() {
+        Some(digits)
+    } else {
+        Some(format!("CAST('{digits}' AS {ty})"))
+    }
 }
 
 fn integer(db: Dialect, ty: &str, scalar: &str, value: &str) -> Option<String> {

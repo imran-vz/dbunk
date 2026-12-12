@@ -2,6 +2,7 @@
 //! No comments, operators in identifiers, function calls or fallback to raw SQL.
 use super::{Dialect, MAX_TEXT};
 
+#[derive(Clone, Copy)]
 pub(super) struct Tokens<'a> {
     text: &'a str,
     db: Dialect,

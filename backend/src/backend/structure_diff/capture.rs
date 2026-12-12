@@ -442,7 +442,7 @@ impl Snapshot {
                     "Partition and clustering keys are distinct. Other columns can be absent.",
                     "Table options, default TTL and dropped columns are unavailable.",
                     "Verify both objects are base tables. View status is unavailable.",
-                    "Static columns and counter tables require manual review.",
+                    "Static additions require matching partition and clustering keys. Counter tables require manual review.",
                 ],
                 ddl,
                 partition.is_some()

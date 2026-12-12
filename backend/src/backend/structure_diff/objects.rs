@@ -2,6 +2,7 @@
 //! target columns, including any that the preceding column preview will add.
 //! Never copy SQL fragments from catalog results into a migration.
 mod check;
+mod cql;
 mod foreign;
 mod indexes;
 mod tokens;

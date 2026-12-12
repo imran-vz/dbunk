@@ -423,3 +423,105 @@ fn pg_non_btree_and_partial_indexes_must_match_both_catalog_representations() {
         "CREATE INDEX \"ix\" ON \"public\".\"t\" USING brin (\"id\");\n"
     );
 }
+
+#[test]
+fn checks_and_partial_indexes_resolve_every_branch_with_bounded_precedence() {
+    let mut shape = postgres_shape();
+    shape.columns.push(pg_column("qty", 2));
+    let target = Snapshot::postgres("public", "t", &shape).unwrap();
+    let preview = |shape: &TableStructureSnapshot| {
+        compare(&Snapshot::postgres("public", "t", shape).unwrap(), &target).unwrap()
+    };
+    let predicate = "id IS NULL OR (id) >= (0) AND (qty < 10)";
+    shape.constraints.push(StructureConstraint {
+        name: "ck".into(),
+        definition: format!("CHECK (({predicate}))"),
+        ..pg_check()
+    });
+    shape.indexes.push(StructureIndex {
+        predicate: Some("(id IS NULL) OR ((id >= 0) AND (qty < 10))".into()),
+        definition: format!("CREATE INDEX ix ON public.t USING btree (id) WHERE ({predicate})"),
+        ..pg_index()
+    });
+    let diff = preview(&shape);
+    assert_eq!(diff.manual, 0);
+    assert_eq!(diff.migration.unwrap(), concat!(
+        "CREATE INDEX \"ix\" ON \"public\".\"t\" USING btree (\"id\") WHERE (\"id\" IS NULL OR (\"id\" >= 0 AND \"qty\" < 10));\n",
+        "ALTER TABLE ONLY \"public\".\"t\" ADD CONSTRAINT \"ck\" CHECK ((\"id\" IS NULL OR (\"id\" >= 0 AND \"qty\" < 10)));\n"
+    ));
+    shape.indexes[0].predicate = Some("(id IS NULL OR id >= 0) AND qty < 10".into());
+    let too_many = ["id > 0"; 33].join(" AND ");
+    for invalid in [
+        "id IS NULL OR unknown > 0",
+        "id > 0 AND id < (SELECT 100)",
+        "id > 0 OR current_user IS NULL",
+        "id BETWEEN 0 AND 42; DROP TABLE t",
+        "id IN (0, (1+2))",
+        "id >= 0 AND",
+        &too_many,
+    ] {
+        shape.constraints[0].definition = format!("CHECK ({invalid})");
+        assert!(preview(&shape).migration.is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn mysql_reconstructs_integer_sets_and_ranges_from_catalog_checks() {
+    let mut shape = MySqlStructure {
+        primary_key: vec!["id".into()],
+        columns: vec![mysql_column("id", "int")],
+        ..Default::default()
+    };
+    let target = Snapshot::mysql("db", "t", &shape).unwrap();
+    shape.constraints.push(MySqlConstraint {
+        name: "ck".into(),
+        kind: "CHECK".into(),
+        definition: "(`id` BETWEEN -1 AND 10) AND (`id` NOT IN (2, 4))".into(),
+    });
+    assert_eq!(compare(&Snapshot::mysql("db","s",&shape).unwrap(), &target).unwrap().migration.as_deref(),
+        Some("ALTER TABLE `db`.`t` ADD CONSTRAINT `ck` CHECK ((`id` BETWEEN -1 AND 10 AND `id` NOT IN (2, 4)));\n"));
+}
+
+#[test]
+fn cql_indexes_restrict_the_provider_options_and_collection_selectors() {
+    let mut shape = ClickHouseStructure {
+        engine: "Cassandra".into(),
+        columns: vec![
+            column("id", "int"),
+            column("label", "text"),
+            column("counts", "map<text, int>"),
+        ],
+        partition_by: Some("\"id\"".into()),
+        ..Default::default()
+    };
+    let target = Snapshot::tabular("Cassandra", "ks", "t", &shape).unwrap();
+    let mut preview = |method: &str, options: &str| {
+        shape.skip_indexes = vec![ClickHouseSkipIndex {
+            name: "ix".into(),
+            kind: method.into(),
+            expression: options.into(),
+        }];
+        compare(
+            &Snapshot::tabular("Cassandra", "src", "t", &shape).unwrap(),
+            &target,
+        )
+        .unwrap()
+        .migration
+    };
+    assert_eq!(preview("CUSTOM","{'target':'label','normalize':'true','class_name':'org.apache.cassandra.index.sai.StorageAttachedIndex'}").as_deref(),
+        Some("CREATE CUSTOM INDEX \"ix\" ON \"ks\".\"t\" (\"label\") USING 'StorageAttachedIndex' WITH OPTIONS = {'normalize': 'true'};\n"));
+    assert_eq!(
+        preview("COMPOSITES", "{'target':'keys(counts)'}").as_deref(),
+        Some("CREATE INDEX \"ix\" ON \"ks\".\"t\" (KEYS(\"counts\"));\n")
+    );
+    for invalid in [
+        "{'target':'label','class_name':'untrusted.Class'}",
+        "{'target':'keys(label)','class_name':'StorageAttachedIndex'}",
+        "{'target':'label','target':'id','class_name':'StorageAttachedIndex'}",
+        "{'target':'label','class_name':'StorageAttachedIndex','normalize':'true;DROP'}",
+        "{'target':'label','class_name':'StorageAttachedIndex','other':'true'}",
+        "{'target':'entries(counts); DROP','class_name':'StorageAttachedIndex'}",
+    ] {
+        assert!(preview("CUSTOM", invalid).is_none(), "{invalid}");
+    }
+}
