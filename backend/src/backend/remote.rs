@@ -5,6 +5,8 @@ mod catalog;
 mod edits;
 pub mod schema;
 pub use edits::{CellChange, CellReview, RowsAction, RowsChange, RowsOutcome, RowsReview};
+mod parameters;
+pub use parameters::{validate as validate_encrypted_parameters, EncryptedParameter};
 mod sql_server;
 mod statement;
 pub use statement::single_editor_statement;
@@ -51,11 +53,18 @@ struct Endpoint {
     sql_startup: String,
     sql_azure_cli: bool,
     sql_managed_identity: bool,
+    sql_strict: bool,
+    sql_keystore: Option<String>,
+    sql_keystore_sha256: Option<String>,
+    sql_key_alias: Option<String>,
+    sql_keystore_password: String,
     sql_kerberos: bool,
     sql_azure_redirect: bool,
     local_dc: Option<String>,
     cassandra_peers: Option<String>,
     cassandra_seeds_only: bool,
+    cassandra_bundle: Option<String>,
+    cassandra_bundle_sha256: Option<String>,
     cassandra_rack: Option<String>,
     cassandra_page_size: Option<u32>,
     cassandra_keepalive_secs: Option<u32>,
@@ -93,11 +102,18 @@ impl Endpoint {
             sql_startup: super::session_settings::sql_server(o)?,
             sql_azure_cli: o.sql_azure_cli,
             sql_managed_identity: o.sql_managed_identity,
+            sql_strict: o.sql_strict,
+            sql_keystore: o.sql_keystore.clone(),
+            sql_keystore_sha256: o.sql_keystore_sha256.clone(),
+            sql_key_alias: o.sql_key_alias.clone(),
+            sql_keystore_password: c.sql_keystore_password.clone(),
             sql_kerberos: o.sql_kerberos,
             sql_azure_redirect: o.sql_azure_redirect,
             local_dc: o.local_dc.clone(),
             cassandra_peers: o.cassandra_peers.clone(),
             cassandra_seeds_only: o.cassandra_seeds_only,
+            cassandra_bundle: o.cassandra_bundle.clone(),
+            cassandra_bundle_sha256: o.cassandra_bundle_sha256.clone(),
             cassandra_rack: o.cassandra_rack.clone(),
             cassandra_page_size: o.cassandra_page_size,
             cassandra_keepalive_secs: o.cassandra_keepalive_secs,
@@ -106,6 +122,51 @@ impl Endpoint {
             compression: o.compression.clone(),
         })
     }
+}
+
+/// Never trust a client-provided digest. Keep the path and digest in metadata,
+/// and leave the archive's private key in the selected file.
+pub(super) async fn pin_material(
+    form: &mut super::DevelopmentEngineConnection,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    if let super::DevelopmentEngineConnection::SqlServer(c) = form {
+        c.options.sql_keystore_sha256 = if let Some(path) = c.options.sql_keystore.clone() {
+            sql_server::validate_key_path(&path)?;
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let bytes = crate::dispatch::transport::read_pem(&path)?;
+                    Ok::<_, String>(format!("{:x}", Sha256::digest(&bytes)))
+                })
+                .await
+                .map_err(|_| "Could not open the SQL Server keystore")??,
+            )
+        } else {
+            None
+        };
+        return Ok(());
+    }
+    let super::DevelopmentEngineConnection::Cassandra(c) = form else {
+        return Ok(());
+    };
+    let Some(path) = c.options.cassandra_bundle.clone() else {
+        c.options.cassandra_bundle_sha256 = None;
+        return Ok(());
+    };
+    if path.len() > 4096
+        || !std::path::Path::new(&path).is_absolute()
+        || path.chars().any(char::is_control)
+    {
+        return Err("Choose a local Cassandra secure connect bundle by absolute path".into());
+    }
+    let hash = tokio::task::spawn_blocking(move || {
+        let bytes = cassandra::read_bundle(&path)?;
+        Ok::<_, String>(format!("{:x}", Sha256::digest(&bytes)))
+    })
+    .await
+    .map_err(|_| "Could not read the Cassandra bundle")??;
+    c.options.cassandra_bundle_sha256 = Some(hash);
+    Ok(())
 }
 
 pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
@@ -118,7 +179,8 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
                 "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
             );
         }
-        if (endpoint.sql_managed_identity
+        if (endpoint.sql_keystore.is_some()
+            || endpoint.sql_managed_identity
             || endpoint.sql_azure_cli
             || endpoint.sql_kerberos
             || endpoint.sql_azure_redirect)
@@ -130,6 +192,11 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
         }
         sql_server::validate(&endpoint)
     } else {
+        if endpoint.cassandra_bundle.is_some()
+            && connection.ssh_tunnel().is_some_and(|route| route.enabled)
+        {
+            return Err("Cassandra secure connect bundles require a direct connection".into());
+        }
         if connection.ssh_tunnel().is_some_and(|route| route.enabled)
             && (!endpoint.cassandra_seeds_only
                 || endpoint.cassandra_peers.is_some()
@@ -210,7 +277,7 @@ impl Rows {
 enum Request {
     Export(super::table_stream::Sink),
     Query,
-    User(Option<Review>),
+    User(Option<Review>, Vec<EncryptedParameter>),
     Metadata,
     Page { offset: u64, limit: usize },
 }
@@ -243,13 +310,16 @@ impl Client {
                 }
                 Ok(Rows::default())
             }
-            (Self::SqlServer(client), Request::User(_)) => client.script(sql, limits).await,
+            (Self::SqlServer(client), Request::User(_, params)) if !params.is_empty() => {
+                client.execute_encrypted(sql, &params, limits, None).await
+            }
+            (Self::SqlServer(client), Request::User(..)) => client.script(sql, limits).await,
             (Self::SqlServer(client), _) => client.query(sql, limits).await,
             (Self::Cassandra(client), Request::Metadata) => client.catalog(sql, limits).await,
             (Self::Cassandra(client), Request::Page { offset, limit }) => {
                 client.browse(sql, offset, limit).await
             }
-            (Self::Cassandra(client), Request::Query | Request::User(_)) => {
+            (Self::Cassandra(client), Request::Query | Request::User(..)) => {
                 client.query(sql, limits).await
             }
         }
@@ -346,6 +416,7 @@ impl Drop for Route {
 }
 
 struct Session {
+    always_encrypted: bool,
     id: String,
     engine: DatabaseEngine,
     pool: sqlx::SqlitePool,
@@ -394,7 +465,9 @@ impl Backend {
                 let mode = crate::app::current_credential_mode(&state).await?;
                 let secrets = credentials::read_all_cached(&state.credentials, mode).await?;
                 connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
+                credentials::hydrate_keystore(&mut connection,&secrets);
                 let session = Arc::new(Session {
+                    always_encrypted:matches!(&connection,StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some()),
                     id,
                     engine: connection.engine(),
                     pool: state.pool.clone(),
@@ -506,9 +579,10 @@ impl RemoteSession {
         if *closed.borrow() {
             return Err("Session closed. Reconnect to continue".into());
         }
-        if let Request::User(review) = &request {
+        if let Request::User(review, params) = &request {
             let socket = slot.as_mut().ok_or("Session is unavailable")?;
-            if review.is_some_and(|review| review != Review::new(socket.generation, sql)) {
+            if review.is_some_and(|review| review != Review::bound(socket.generation, sql, params))
+            {
                 return Err("Statement or session changed. Run again to review.".into());
             }
             socket.generation = uuid::Uuid::new_v4();
@@ -527,7 +601,7 @@ impl RemoteSession {
             .expect("the request owns this socket");
         let timeout = if matches!(request, Request::Export(_)) {
             3600
-        } else if matches!(request, Request::Query | Request::User(_)) {
+        } else if matches!(request, Request::Query | Request::User(..)) {
             300
         } else {
             30
@@ -604,6 +678,34 @@ impl RemoteSession {
         review: Option<Review>,
         id: &str,
     ) -> Result<QueryOutcome, String> {
+        self.query_inner(sql, Vec::new(), review, id).await
+    }
+
+    pub fn always_encrypted(&self) -> bool {
+        self.0.always_encrypted
+    }
+
+    pub async fn query_encrypted(
+        &self,
+        sql: &str,
+        parameters: Vec<EncryptedParameter>,
+        review: Option<Review>,
+        id: &str,
+    ) -> Result<QueryOutcome, String> {
+        if !self.always_encrypted() {
+            return Err("Open an Always Encrypted connection first".into());
+        }
+        parameters::validate(sql, &parameters)?;
+        self.query_inner(sql, parameters, review, id).await
+    }
+
+    async fn query_inner(
+        &self,
+        sql: &str,
+        params: Vec<EncryptedParameter>,
+        review: Option<Review>,
+        id: &str,
+    ) -> Result<QueryOutcome, String> {
         let classes = statement::classify(self.engine(), sql)?;
         let read_only = matches!(
             classes.as_slice(),
@@ -619,13 +721,13 @@ impl RemoteSession {
                     .ok_or("Session closed. Reconnect to continue")?;
                 return Ok(QueryOutcome::NeedsConfirmation(
                     statements,
-                    Review::new(socket.generation, sql),
+                    Review::bound(socket.generation, sql, &params),
                 ));
             }
             Ok(auth) => auth,
         };
         let mut rows = self
-            .run(sql, QUERY_LIMITS, id, Request::User(review))
+            .run(sql, QUERY_LIMITS, id, Request::User(review, params))
             .await?;
         if rows.truncated && self.is_closed() && !read_only {
             return Err(

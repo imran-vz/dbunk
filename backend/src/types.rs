@@ -491,6 +491,8 @@ pub struct AdapterOptions {
     pub mysql_tls: Option<MySqlTlsMode>,
     pub mysql_socket: Option<String>,
     pub mysql_hosts: Option<String>,
+    pub mysql_balance_hosts: bool,
+    pub mysql_target: Option<String>,
     pub mysql_sql_mode: Option<String>,
     pub mysql_lock_wait_secs: Option<u32>,
     pub transaction_isolation: Option<String>,
@@ -524,6 +526,9 @@ pub struct AdapterOptions {
     pub local_dc: Option<String>,
     pub cassandra_peers: Option<String>,
     pub cassandra_seeds_only: bool,
+    pub cassandra_bundle: Option<String>,
+    /// Bound to the credential destination. Recomputed by the backend on save/test.
+    pub cassandra_bundle_sha256: Option<String>,
     pub cassandra_rack: Option<String>,
     pub cassandra_page_size: Option<u32>,
     pub cassandra_keepalive_secs: Option<u32>,
@@ -533,6 +538,10 @@ pub struct AdapterOptions {
     pub aad_token: bool,
     pub sql_azure_cli: bool,
     pub sql_managed_identity: bool,
+    pub sql_strict: bool,
+    pub sql_keystore: Option<String>,
+    pub sql_keystore_sha256: Option<String>,
+    pub sql_key_alias: Option<String>,
     pub sql_kerberos: bool,
     pub sql_azure_redirect: bool,
     pub redis_sentinel: Option<String>,
@@ -542,7 +551,7 @@ pub struct AdapterOptions {
     pub tunnel_server_name: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoteStoredConnection {
     pub id: String,
@@ -553,6 +562,8 @@ pub(crate) struct RemoteStoredConnection {
     pub user: String,
     #[serde(skip)]
     pub password: String,
+    #[serde(skip)]
+    pub sql_keystore_password: String,
     pub role: String,
     pub environment: Environment,
     pub safe_mode: SafeMode,
@@ -564,6 +575,13 @@ pub(crate) struct RemoteStoredConnection {
     pub verify_tls_cert: bool,
     pub options: AdapterOptions,
     pub ssh_tunnel: SshTunnelConfig,
+}
+impl std::fmt::Debug for RemoteStoredConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteStoredConnection")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// `StoredConnection` is a per-engine tagged union — the backend's
@@ -816,6 +834,8 @@ pub(crate) struct PgDriverOptions {
     pub alternate_hosts: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

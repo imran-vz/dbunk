@@ -301,7 +301,16 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
     options.client_cert = params.take(&["sslcert", "clientcert"])?;
     options.client_key = params.take(&["sslkey", "clientkey"])?;
     options.server_name = params.take(&["servername", "hostnameincertificate", "tlsservername"])?;
-    let tls = if matches!(scheme.as_str(), "mysql" | "mariadb") {
+    let tls = if matches!(scheme.as_str(), "sqlserver" | "mssql")
+        && params
+            .0
+            .get("encrypt")
+            .is_some_and(|s| s.eq_ignore_ascii_case("strict"))
+    {
+        params.take(&["encrypt", "tls", "ssl", "secure"])?;
+        options.sql_strict = true;
+        Some(true)
+    } else if matches!(scheme.as_str(), "mysql" | "mariadb") {
         params.flag(&["tls", "ssl", "secure", "encrypt", "usessl"])?
     } else {
         params.flag(&["tls", "ssl", "secure", "encrypt"])?
@@ -338,6 +347,15 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
                 _ => return Err("Unsupported MySQL SSL mode".into()),
             };
             options.mysql_tls = Some(mode);
+            options.mysql_target = params.take(&["targetsessionattrs", "mysqltarget"])?;
+            options.mysql_balance_hosts = match params
+                .take(&["loadbalancehosts", "mysqlbalancehosts"])?
+                .as_deref()
+            {
+                None | Some("disable" | "false" | "0") => false,
+                Some("random" | "true" | "1") => true,
+                _ => return Err("Use random or disable for MySQL host balancing".into()),
+            };
             options.mysql_hosts = (!others.is_empty()).then(|| others.join(","));
             options.mysql_socket = params.take(&["socket", "unixsocket"])?;
             let jdbc_encoding = jdbc && params.0.contains_key("characterencoding");
@@ -643,6 +661,34 @@ mod tests {
         );
     }
     #[test]
+    fn strict_sql_server_import_never_turns_into_optional_encryption() {
+        for raw in [
+            "Server=tcp:db.example,1433;Encrypt=Strict",
+            "jdbc:sqlserver://db.example:1433;encrypt=strict;trustServerCertificate=false",
+        ] {
+            let Form::SqlServer(c) = parse(raw).unwrap().settings else {
+                panic!()
+            };
+            assert!(c.options.sql_strict && c.use_tls && c.verify_tls_cert);
+        }
+    }
+
+    #[test]
+    fn mysql_import_preserves_selection_without_changing_access_policy() {
+        let Form::MySQL(form) = parse(
+            "mysql://db1,db2:3307/app?load_balance_hosts=random&target_session_attrs=read-only",
+        )
+        .unwrap()
+        .settings
+        else {
+            unreachable!()
+        };
+        assert_eq!(form.options.mysql_target.as_deref(), Some("read-only"));
+        assert!(form.options.mysql_balance_hosts && !form.read_only);
+        assert!(parse("mysql://db/app?target_session_attrs=unknown").is_err());
+    }
+
+    #[test]
     fn sql_server_quoted_delimiters_never_enter_settings() {
         let parsed=parse(r#"Server=tcp:db.example,1500;Initial Catalog=app;User Id=writer;Password="secret;pa""ss";Encrypt=True;TrustServerCertificate=False;Application Intent=ReadOnly"#).unwrap();
         assert_eq!(parsed.password, "secret;pa\"ss");
@@ -735,7 +781,8 @@ mod tests {
             "mysql://x:secret@db?ssl-mode=required&sslMode=disabled",
             "Server=db;PWD=secret;Password=x",
             "Server=db;password={secret",
-            "mssql://x:secret@db?encrypt=strict",
+            "mssql://x:secret@db?encrypt=strict&trustServerCertificate=true",
+            "mssql://x:secret@db?encrypt=strict&tls=false",
             "redis://x:secret@db?unknown=x",
             "cassandra://x:secret%0a@a",
             "sqlserver://db?password=secret&IntegratedSecurity=SSPI",

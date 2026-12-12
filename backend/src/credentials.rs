@@ -492,10 +492,28 @@ pub async fn delete(
     // reversible by id — the managed-server rollback relies on it.
     let mut all = read_all(context, mode).await?;
     let sentinel = all.remove(&sentinel_secret_id(connection_id));
-    if all.remove(connection_id).is_none() && sentinel.is_none() {
+    let keystore = all.remove(&keystore_secret_id(connection_id));
+    if all.remove(connection_id).is_none() && sentinel.is_none() && keystore.is_none() {
         return Ok(());
     }
     write_all(context, mode, &all).await
+}
+
+pub(crate) fn keystore_secret_id(id: &str) -> String {
+    format!("sql-keystore:{id}")
+}
+pub(crate) fn hydrate_keystore(
+    connection: &mut StoredConnection,
+    secrets: &std::collections::HashMap<String, String>,
+) {
+    if let StoredConnection::SqlServer(c) = connection {
+        if c.options.sql_keystore.is_some() {
+            c.sql_keystore_password = secrets
+                .get(&keystore_secret_id(&c.id))
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
 }
 
 pub(crate) fn sentinel_secret_id(id: &str) -> String {
@@ -617,8 +635,14 @@ pub async fn hydrate(
     let all = read_all_cached(context, mode).await?;
     let id = connection.id().to_string();
     connection.set_password(all.get(&id).cloned().unwrap_or_default());
+    hydrate_keystore(connection, &all);
     hydrate_sentinel(connection, &all);
     Ok(())
+}
+
+#[cfg(feature = "isolated-profile")]
+pub(crate) fn uses_pg_ticket(connection: &StoredConnection) -> bool {
+    matches!(connection,StoredConnection::PostgreSQL(pg) if pg.driver_options.as_ref().is_some_and(|o|o.kerberos_service.is_some()))
 }
 
 /// Reusing a stored password is safe only while the caller-controlled
@@ -645,7 +669,15 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
             || a.server_name != b.server_name
             || a.tunnel_server_name != b.tunnel_server_name
             || a.mysql_hosts != b.mysql_hosts
+            || a.mysql_balance_hosts != b.mysql_balance_hosts
+            || a.mysql_target != b.mysql_target
             || a.cassandra_peers != b.cassandra_peers
+            || a.cassandra_bundle != b.cassandra_bundle
+            || a.cassandra_bundle_sha256 != b.cassandra_bundle_sha256
+            || a.sql_strict != b.sql_strict
+            || a.sql_keystore != b.sql_keystore
+            || a.sql_keystore_sha256 != b.sql_keystore_sha256
+            || a.sql_key_alias != b.sql_key_alias
             || a.cassandra_seeds_only != b.cassandra_seeds_only
             || a.redis_cluster != b.redis_cluster
             || a.redis_sentinel_user != b.redis_sentinel_user
@@ -679,6 +711,12 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
                     == b.driver_options
                         .as_ref()
                         .and_then(|o| o.channel_binding.as_ref())
+                && a.driver_options
+                    .as_ref()
+                    .and_then(|o| o.kerberos_service.as_deref())
+                    == b.driver_options
+                        .as_ref()
+                        .and_then(|o| o.kerberos_service.as_deref())
                 && crate::postgres::tls::ResolvedTls::from_postgres(a)
                     == crate::postgres::tls::ResolvedTls::from_postgres(b)
         }

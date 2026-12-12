@@ -103,11 +103,40 @@ pub(crate) async fn mutate(
         } => {
             let previous = all.iter().find(|old| old.id() == connection.id());
             let changed = previous.is_some_and(|old| !destination_matches(connection, old));
-            let remove = matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
+            if super::uses_pg_ticket(connection) && !password.is_empty() {
+                return Err("Clear the password before using a Kerberos ticket".into());
+            }
+            if matches!(connection,StoredConnection::Cassandra(c) if c.options.cassandra_bundle.is_some())
+                && password.is_empty()
+                && !secrets.contains_key(copy_from.as_deref().unwrap_or(connection.id()))
+            {
+                return Err("Enter the database token for this Cassandra bundle".into());
+            }
+            let remove = super::uses_pg_ticket(connection)
+                || matches!(connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
                 || matches!(connection, StoredConnection::SQLite(sql) if !sql.options.sqlcipher
                     && previous.is_some_and(|old| old.adapter_options().is_some_and(|o| o.sqlcipher)));
             if changed && !remove && password.is_empty() && secrets.contains_key(connection.id()) {
                 return Err("Enter the password again after changing the connection endpoint or transport security settings.".into());
+            }
+            if let StoredConnection::SqlServer(sql) = connection {
+                let key = keystore_secret_id(&sql.id);
+                if sql.options.sql_keystore.is_none() {
+                    secrets.remove(&key);
+                } else if let Some(source) = copy_from {
+                    let value = secrets
+                        .get(&keystore_secret_id(source))
+                        .cloned()
+                        .ok_or("Missing SQL Server keystore password")?;
+                    secrets.insert(key, value);
+                } else if !sql.sql_keystore_password.is_empty() {
+                    secrets.insert(key, sql.sql_keystore_password.clone());
+                } else if changed || !secrets.contains_key(&key) {
+                    return Err(
+                        "Re-enter the keystore password for this Always Encrypted connection"
+                            .into(),
+                    );
+                }
             }
             if let StoredConnection::Redis(redis) = connection {
                 let target = sentinel_secret_id(&redis.id);
@@ -142,6 +171,7 @@ pub(crate) async fn mutate(
         Change::Delete { id } => {
             secrets.remove(id);
             secrets.remove(&sentinel_secret_id(id));
+            secrets.remove(&keystore_secret_id(id));
         }
         Change::SaveBastion { bastion, patch } => {
             secrets = apply_bastion_secret_patch(secrets, patch);
@@ -259,6 +289,9 @@ pub(crate) async fn mutate(
     Ok(match change {
         Change::Save { mut connection, .. } => {
             connection.set_password(String::new());
+            if let StoredConnection::SqlServer(c) = &mut connection {
+                c.sql_keystore_password.clear();
+            }
             if let StoredConnection::Redis(c) = &mut connection {
                 c.sentinel_password.clear();
             }

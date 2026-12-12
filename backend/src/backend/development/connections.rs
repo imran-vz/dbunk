@@ -69,6 +69,8 @@ pub struct DevelopmentDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_binding: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kerberos_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_session_attrs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_balance_hosts: Option<String>,
@@ -310,13 +312,13 @@ impl Backend {
         id: Option<String>,
         form: DevelopmentEngineConnection,
         password: String,
-        sentinel_password: String,
+        secondary_password: String,
         organization: DevelopmentConnectionOrganization,
     ) -> Result<DevelopmentConnection, String> {
         validate_text(&organization.folder, 256)?;
         validate_text(&organization.color, 64)?;
         validate_text(&organization.project, 256)?;
-        self.save_native_connection(id, form, password, sentinel_password, Some(organization))
+        self.save_native_connection(id, form, password, secondary_password, Some(organization))
             .await
     }
 
@@ -325,11 +327,13 @@ impl Backend {
         id: Option<String>,
         form: DevelopmentEngineConnection,
         password: String,
-        sentinel_password: String,
+        secondary_password: String,
         organization: Option<DevelopmentConnectionOrganization>,
     ) -> Result<DevelopmentConnection, String> {
         let authority = self.development()?;
         let inner = self.0.clone();
+        let mut form = form;
+        crate::backend::remote::pin_material(&mut form).await?;
         self.development_call(move |state| async move {
             Ok(async {
                 if let DevelopmentEngineConnection::SQLite(sqlite) = &form {
@@ -399,10 +403,10 @@ impl Backend {
                                     crate::backend::sqlite_files::validate_raw_key(&password)?;
                                 }
                             }
-                            if let StoredConnection::Redis(redis) = &mut connection {
-                                if redis.options.redis_sentinel.is_some() {
-                                    redis.sentinel_password = sentinel_password;
-                                }
+                            match &mut connection {
+                                StoredConnection::Redis(c) if c.options.redis_sentinel.is_some()=>c.sentinel_password=secondary_password,
+                                StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some()=>c.sql_keystore_password=secondary_password,
+                                _=>{}
                             }
                             if let Some(organization) = organization {
                                 *connection.organization_mut() = crate::ConnectionOrganization {
@@ -583,7 +587,7 @@ impl Backend {
         id: Option<String>,
         form: DevelopmentEngineConnection,
         password: String,
-        sentinel_password: String,
+        secondary_password: String,
     ) -> Result<DevelopmentConnectionTest, String> {
         let authority = self.development()?;
         let tasks = self.0.tasks.child();
@@ -592,9 +596,15 @@ impl Backend {
                 // Serialize credential snapshots with edits/reset throughout this
                 // bounded probe. It cannot outlive a later credential change.
                 let _guard = credentials::mutation_guard(&state.credentials).await;
-                let connection =
-                    prepare_engine_probe(&state, &authority, id, form, password, sentinel_password)
-                        .await?;
+                let connection = prepare_engine_probe(
+                    &state,
+                    &authority,
+                    id,
+                    form,
+                    password,
+                    secondary_password,
+                )
+                .await?;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
                 // C08.a: the route lives until the probe has joined its drivers.
                 let (_route, connection) =
@@ -646,6 +656,7 @@ impl Backend {
                     let secrets = crate::credentials::read_all_cached(&state.credentials, mode).await?;
                     connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
                     credentials::hydrate_sentinel(&mut connection,&secrets);
+                    credentials::hydrate_keystore(&mut connection,&secrets);
                     // A tunnelled connection needs its owned route; direct ones
                     // pass through. The route outlives the gate with the probe.
                     let deadline =
@@ -766,7 +777,7 @@ async fn prepare_engine_probe(
     id: Option<String>,
     form: DevelopmentEngineConnection,
     password: String,
-    sentinel_password: String,
+    secondary_password: String,
 ) -> Result<StoredConnection, String> {
     let rows = storage::read_native_connections(&state.pool).await?;
     if rows
@@ -785,6 +796,8 @@ async fn prepare_engine_probe(
         .as_ref()
         .map(|id| supported(&all, id, authority))
         .transpose()?;
+    let mut form = form;
+    crate::backend::remote::pin_material(&mut form).await?;
     let mut connection = form.into_stored(
         id.clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -793,7 +806,11 @@ async fn prepare_engine_probe(
     require_supported(&connection, authority)?;
     // A new authentication boundary must never receive an old credential.
     // A ticket or plain file does not use the credential it replaces.
-    let passwordless = matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
+    if credentials::uses_pg_ticket(&connection) && !password.is_empty() {
+        return Err("Clear the password before using a Kerberos ticket".into());
+    }
+    let passwordless = credentials::uses_pg_ticket(&connection)
+        || matches!(&connection, StoredConnection::SqlServer(sql) if sql.options.sql_kerberos || sql.options.sql_azure_cli || sql.options.sql_managed_identity)
         || matches!(&connection, StoredConnection::SQLite(file) if !file.options.sqlcipher);
     if !passwordless
         && password.is_empty()
@@ -807,14 +824,20 @@ async fn prepare_engine_probe(
     let mode = crate::app::current_credential_mode(state).await?;
     // read_all also checks interrupted native credential journals.
     let secrets = credentials::read_all(&state.credentials, mode).await?;
-    if let StoredConnection::Redis(redis) = &mut connection {
-        if redis.options.redis_sentinel.is_some() {
-            if !sentinel_password.is_empty() {
-                redis.sentinel_password = sentinel_password;
-            } else if previous.is_some_and(|old| credentials::destination_matches(&connection, old))
-            {
-                credentials::hydrate_sentinel(&mut connection, &secrets);
+    if secondary_password.is_empty() {
+        if previous.is_some_and(|old| credentials::destination_matches(&connection, old)) {
+            credentials::hydrate_sentinel(&mut connection, &secrets);
+            credentials::hydrate_keystore(&mut connection, &secrets);
+        }
+    } else {
+        match &mut connection {
+            StoredConnection::Redis(c) if c.options.redis_sentinel.is_some() => {
+                c.sentinel_password = secondary_password
             }
+            StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some() => {
+                c.sql_keystore_password = secondary_password
+            }
+            _ => {}
         }
     }
     connection.set_password(if passwordless {
@@ -1127,6 +1150,7 @@ impl DevelopmentPostgresConnection {
             driver_options: DevelopmentDriverOptions {
                 alternate_hosts: options.alternate_hosts,
                 channel_binding: options.channel_binding,
+                kerberos_service: options.kerberos_service,
                 target_session_attrs: options.target_session_attrs,
                 load_balance_hosts: options.load_balance_hosts,
                 application_name: options.application_name,
@@ -1211,6 +1235,7 @@ impl DevelopmentPostgresConnection {
                 tls_name_override: false,
                 alternate_hosts: self.driver_options.alternate_hosts,
                 channel_binding: self.driver_options.channel_binding,
+                kerberos_service: self.driver_options.kerberos_service,
                 target_session_attrs: self.driver_options.target_session_attrs,
                 load_balance_hosts: self.driver_options.load_balance_hosts,
                 application_name: self.driver_options.application_name,

@@ -5,7 +5,9 @@ SQL Server requires --accept-sql-server-eula. No existing server or volume is re
 """
 
 import argparse
+import asyncio
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -14,6 +16,9 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from ae_fixture import prepare
+from bundle_fixture import check_bundle
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
@@ -32,7 +37,7 @@ CASES = {
     "mysql": (
         "mysql:8.4",
         [3306],
-        ["mysql", "mysql-tls", "mysql-failover", "mysql-socket"],
+        ["mysql", "mysql-tls", "mysql-failover", "mysql-socket", "mysql-route"],
     ),
     "mariadb": ("mariadb:11.4", [3306], ["mariadb"]),
     "clickhouse": (
@@ -52,12 +57,17 @@ CASES = {
     "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
     "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
     "redis-cluster": ("redis:7-alpine", [6379], ["redis-cluster"]),
-    "cassandra-auth": ("cassandra:5.0", [9042], ["cassandra-auth"]),
+    "cassandra-auth": ("cassandra:5.0", [9042], ["cassandra-auth", "cassandra-bundle"]),
     "cassandra": ("cassandra:5.0", [9042], ["cassandra"]),
     "sqlserver-tls": (
         "mcr.microsoft.com/mssql/server:2022-latest",
         [1433],
-        ["sqlserver-verified"],
+        ["sqlserver-verified", "sqlserver-ae"],
+    ),
+    "sqlserver-strict-tls": (
+        "mcr.microsoft.com/mssql/server:2025-latest",
+        [1433],
+        ["sqlserver-strict"],
     ),
     "sqlserver": (
         "mcr.microsoft.com/mssql/server:2022-latest",
@@ -175,6 +185,54 @@ def run_probe(binary, probe, port, env, secret):
     if result.returncode:
         failures.append(probe)
     return result
+
+
+def mysql_route(binary, primary, env, secret):
+    # A second independent server is sufficient to verify read_only selection.
+    # No replication configuration or persistent volume is required.
+    name = "dbunk-test-" + uuid.uuid4().hex
+    variables = {
+        "MYSQL_DATABASE": "dbunk",
+        "MYSQL_USER": "dbunk",
+        "MYSQL_PASSWORD": secret,
+        "MYSQL_ROOT_PASSWORD": secrets.token_hex(18),
+    }
+    flags = [part for key in variables for part in ("-e", key)]
+    replica = docker(
+        "create",
+        "--name",
+        name,
+        "--label",
+        "dbunk.adapter-test=" + name,
+        "-p",
+        "127.0.0.1::3306",
+        *flags,
+        CASES["mysql"][0],
+        env={**os.environ, **variables},
+    )
+    try:
+        docker("start", replica)
+        port = docker("port", replica, "3306/tcp").removeprefix("127.0.0.1:")
+        for _ in range(90):
+            ready = docker(
+                "exec",
+                replica,
+                "sh",
+                "-ec",
+                'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -h 127.0.0.1 -uroot -Nse "SET GLOBAL read_only=ON; SELECT @@global.read_only"',
+                check=False,
+                timeout=10,
+            )
+            if ready == "1":
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("MySQL read-only peer failed to start")
+        run_probe(
+            binary, "mysql-route", primary, {**env, "DBUNK_REPLICA_PORT": port}, secret
+        )
+    finally:
+        docker("rm", "-f", "-v", replica)
 
 
 def run(kind, binary):
@@ -312,13 +370,17 @@ wait""",
         try:
             if tls:
                 cert(tmp)
-                if kind == "sqlserver-tls":
+                if kind in ("sqlserver-tls", "sqlserver-strict-tls"):
                     cfg = Path(tmp) / "mssql.conf"
                     cfg.write_text(
                         "[network]\ntlscert = /tmp/tls.crt\ntlskey = /tmp/tls.key\ntlsprotocols = 1.2\nforceencryption = 1\n"
                     )
+                    if kind == "sqlserver-strict-tls":
+                        cfg.write_text(
+                            cfg.read_text().replace("tlsprotocols = 1.2\n", "")
+                        )
                     docker("cp", str(cfg), container + ":/var/opt/mssql/mssql.conf")
-                if kind in ("mysql-tls", "sqlserver-tls"):
+                if kind in ("mysql-tls", "sqlserver-tls", "sqlserver-strict-tls"):
                     (Path(tmp) / "tls.key").chmod(0o644)
                 if kind == "clickhouse-tls":
                     cfg = Path(tmp) / "secure.xml"
@@ -385,6 +447,16 @@ client_encryption_options:
                 for file in ("tls.crt", "tls.key", "ca.crt"):
                     docker("cp", str(Path(tmp) / file), container + ":/tmp/" + file)
                 env["DBUNK_CA"] = str(Path(tmp) / "ca.crt")
+                if kind in ("sqlserver-tls", "sqlserver-strict-tls"):
+                    other = Path(tmp) / "other"
+                    other.mkdir()
+                    cert(other)
+                    roots = Path(tmp) / "roots.pem"
+                    roots.write_bytes(
+                        (other / "ca.crt").read_bytes()
+                        + (Path(tmp) / "ca.crt").read_bytes()
+                    )
+                    env["DBUNK_CA"] = str(roots)
                 if kind == "redis-tls":
                     env["DBUNK_CLIENT_CERT"] = str(Path(tmp) / "client.crt")
                     env["DBUNK_CLIENT_KEY"] = str(Path(tmp) / "client.key")
@@ -580,8 +652,50 @@ client_encryption_options:
                 )
                 time.sleep(3)
             for i, probe in enumerate(probes):
+                if probe == "mysql-route":
+                    mysql_route(binary, mapped[0], env, secret)
+                    continue
+                if probe == "cassandra-bundle":
+                    cert(tmp)
+                    node = docker(
+                        "exec",
+                        container,
+                        "sh",
+                        "-ec",
+                        'cqlsh -u dbunk -p "$TEST_CQL_PASSWORD" -e "SELECT host_id FROM system.local"',
+                    )
+                    host_id = re.search(
+                        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", node
+                    )
+                    if not host_id:
+                        raise RuntimeError("Missing disposable Cassandra host ID")
+                    asyncio.run(
+                        check_bundle(
+                            Path(tmp),
+                            host_id.group(),
+                            int(mapped[0]),
+                            lambda path, probe=probe: run_probe(
+                                binary,
+                                probe,
+                                mapped[0],
+                                {**env, "DBUNK_CQL_BUNDLE": str(path)},
+                                secret,
+                            ),
+                        )
+                    )
+                    continue
+                probe_env = env
+                if probe == "sqlserver-ae":
+                    docker(
+                        "exec",
+                        container,
+                        "sh",
+                        "-ec",
+                        'export SQLCMDPASSWORD="$MSSQL_SA_PASSWORD"; exec /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -d master -C -l 4 -b -Q "CREATE DATABASE dbunk_ae"',
+                    )
+                    probe_env = prepare(Path(tmp), mapped[0], env, secret)
                 result = run_probe(
-                    binary, probe, mapped[min(i, len(mapped) - 1)], env, secret
+                    binary, probe, mapped[min(i, len(mapped) - 1)], probe_env, secret
                 )
                 if kind == "sentinel" and not result.returncode:
                     for port in (primary, replacement):

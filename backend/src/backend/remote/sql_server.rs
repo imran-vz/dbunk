@@ -1,6 +1,7 @@
 //! SQL Server over TDS. A connection is reusable only after a complete response.
 //! Cancellation or a partial stream must never leave unread tokens on a
 //! socket that might later run another statement.
+mod ae;
 mod auth;
 mod azure;
 pub(super) mod batches;
@@ -23,7 +24,66 @@ const MAX_RESULT_SETS: usize = 64;
 
 type Socket = tiberius::Client<Compat<TcpStream>>;
 
-pub(super) struct Client(Option<Box<Socket>>);
+pub(super) enum Client {
+    Native(Option<Box<Socket>>),
+    Encrypted(Option<Box<ae::Client>>),
+}
+
+pub(super) fn validate_key_path(path: &str) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    if !file.is_absolute()
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+        || !file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jks" | "p12" | "pfx"))
+    {
+        return Err("Choose a local .jks, .p12 or .pfx keystore".into());
+    }
+    Ok(())
+}
+fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), String> {
+    let Some(path) = &endpoint.sql_keystore else {
+        if endpoint.sql_keystore_sha256.is_some() || endpoint.sql_key_alias.is_some() {
+            return Err("Choose an Always Encrypted keystore first".into());
+        }
+        return Ok(());
+    };
+    validate_key_path(path)?;
+    if !endpoint.tls
+        || !endpoint.verify
+        || endpoint.sql_kerberos
+        || endpoint.aad_token
+        || endpoint.sql_azure_cli
+        || endpoint.sql_managed_identity
+        || endpoint.sql_azure_redirect
+        || instance.is_some()
+    {
+        return Err(
+            "Always Encrypted requires direct SQL login with a fixed port and verified TLS".into(),
+        );
+    }
+    if !endpoint.sql_key_alias.as_deref().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return Err(
+            "Enter one trusted keystore alias using letters, digits, dots, underscores or hyphens"
+                .into(),
+        );
+    }
+    if !endpoint
+        .sql_keystore_sha256
+        .as_deref()
+        .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("Save the connection to pin the keystore".into());
+    }
+    Ok(())
+}
 
 /// Retain custom-only trust when the user supplies a bundle. Read it once
 /// with the same no-follow and 1 MiB bounds as the other native adapters.
@@ -60,6 +120,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
     let target = browser::target(&endpoint.host, endpoint.port)?;
+    validate_keystore(endpoint, target.1)?;
     azure::validate(endpoint, target.0, target.1)?;
     auth::validate(endpoint, target.0, target.1)?;
     let server = endpoint.server_name.as_deref().unwrap_or(target.0);
@@ -141,20 +202,24 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         let (host, instance) = validated_target(endpoint)?;
-        let mut config = config(endpoint, host).await?;
-        let tcp = match instance {
-            Some(instance) => {
-                let address = browser::resolve(host, instance).await?;
-                config.port(address.port());
-                TcpStream::connect(address).await
+        let mut session = if endpoint.sql_keystore.is_some() {
+            Self::Encrypted(Some(Box::new(ae::Client::connect(endpoint).await?)))
+        } else {
+            let mut config = config(endpoint, host).await?;
+            let tcp = match instance {
+                Some(instance) => {
+                    let address = browser::resolve(host, instance).await?;
+                    config.port(address.port());
+                    TcpStream::connect(address).await
+                }
+                None => TcpStream::connect((host, endpoint.port)).await,
             }
-            None => TcpStream::connect((host, endpoint.port)).await,
-        }
-        .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
-        tcp.set_nodelay(true).map_err(|error| error.to_string())?;
+            .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
+            tcp.set_nodelay(true).map_err(|error| error.to_string())?;
 
-        let client = auth::connect(endpoint, host, config, tcp).await?;
-        let mut session = Self(Some(Box::new(client)));
+            let client = auth::connect(endpoint, host, config, tcp).await?;
+            Self::Native(Some(Box::new(client)))
+        };
         if !endpoint.sql_startup.is_empty() {
             session
                 .query(&endpoint.sql_startup, super::QUERY_LIMITS)
@@ -164,7 +229,25 @@ impl Client {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.0.is_none()
+        matches!(self, Self::Encrypted(None) | Self::Native(None))
+    }
+
+    pub(super) async fn execute_encrypted(
+        &mut self,
+        sql: &str,
+        params: &[super::EncryptedParameter],
+        limits: Limits,
+        sink: Option<Sink>,
+    ) -> Result<Rows, String> {
+        let Self::Encrypted(slot) = self else {
+            return Err("This session does not support encrypted parameters".into());
+        };
+        let mut client = slot.take().ok_or("Always Encrypted session closed")?;
+        let result = client.execute(sql, params, limits, sink).await?;
+        if !result.truncated {
+            *slot = Some(client);
+        }
+        Ok(result)
     }
 
     /// Stream one generated table SELECT. Taking the socket before the
@@ -174,8 +257,13 @@ impl Client {
         if sink.cancelled() {
             return Err("Table export cancelled".into());
         }
-        let mut client = self
-            .0
+        let Self::Native(slot) = self else {
+            return self
+                .execute_encrypted(sql, &[], super::QUERY_LIMITS, Some(sink))
+                .await
+                .map(drop);
+        };
+        let mut client = slot
             .take()
             .ok_or("SQL Server session closed. Reconnect to continue")?;
         let result = AssertUnwindSafe(async {
@@ -186,14 +274,16 @@ impl Client {
         .await
         .map_err(|_| "SQL Server export could not decode the response. Reconnect to continue")?;
         if result.is_ok() {
-            self.0 = Some(client);
+            *slot = Some(client);
         }
         result
     }
 
     pub(super) async fn query(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
-        let mut client = self
-            .0
+        let Self::Native(slot) = self else {
+            return self.execute_encrypted(sql, &[], limits, None).await;
+        };
+        let mut client = slot
             .take()
             .ok_or("SQL Server session closed. Reconnect to continue")?;
         // Unsupported TDS tokens and a few value types can panic during decode.
@@ -213,7 +303,7 @@ impl Client {
             _ => false,
         };
         if reusable {
-            self.0 = Some(client);
+            *slot = Some(client);
         }
         result.map(|(rows, _)| rows).map_err(query_error)
     }

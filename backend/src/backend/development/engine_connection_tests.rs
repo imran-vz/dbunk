@@ -451,6 +451,8 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
         .configure_development_credentials(DevelopmentStorageMode::PlainSqlite, None)
         .await
         .unwrap();
+    #[cfg(target_os = "macos")]
+    verify_pg_ticket_credentials(&backend).await;
     let database = root.join("app.sqlite");
     std::fs::write(&database, []).unwrap();
     let missing = root.join("missing.sqlite");
@@ -741,4 +743,92 @@ fn cql_ssh_only_allows_one_pinned_endpoint() {
         c.options.cassandra_seeds_only = restricted;
         assert!(crate::backend::remote::validate(&saved).is_err());
     }
+}
+
+/// Switching identity must remove a stored password, even if the ticket
+/// path is never opened. No external authentication is used by this test.
+#[cfg(target_os = "macos")]
+async fn verify_pg_ticket_credentials(backend: &Backend) {
+    use crate::backend::{
+        DevelopmentPostgresConnection, DevelopmentTlsMode, DevelopmentTlsOptions,
+    };
+    let mut pg = DevelopmentPostgresConnection {
+        name: "SSO".into(),
+        host: "db.example.invalid".into(),
+        port: 5432,
+        database: "sales".into(),
+        user: "reader".into(),
+        environment: DevelopmentEnvironment::Test,
+        safe_mode: DevelopmentSafeMode::Strict,
+        read_only: true,
+        driver_options: Default::default(),
+        ssh_tunnel: None,
+        tls: DevelopmentTlsOptions {
+            mode: DevelopmentTlsMode::VerifyFull,
+            ..Default::default()
+        },
+    };
+    let saved = backend
+        .save_development_connection(None, pg.clone(), "sample".into())
+        .await
+        .unwrap();
+    pg.driver_options.kerberos_service = Some("postgres".into());
+    assert!(backend
+        .save_development_connection(Some(saved.id.clone()), pg.clone(), "sample".into())
+        .await
+        .is_err());
+    let updated = backend
+        .save_development_connection(Some(saved.id.clone()), pg, String::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        updated
+            .postgres
+            .unwrap()
+            .driver_options
+            .kerberos_service
+            .as_deref(),
+        Some("postgres")
+    );
+    let secrets = credentials::read_all(
+        &backend.0.state.credentials,
+        crate::CredentialStorageMode::PlainSqlite,
+    )
+    .await
+    .unwrap();
+    assert!(!secrets.contains_key(&saved.id));
+    backend
+        .delete_development_connection(saved.id)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn switching_strict_encryption_or_replacing_a_bundle_invalidates_the_credential() {
+    let mut sql = remote("db.example", 1433);
+    let baseline = DevelopmentEngineConnection::SqlServer(sql.clone())
+        .into_stored("profile".into(), None)
+        .unwrap();
+    sql.options.sql_strict = true;
+    let strict = DevelopmentEngineConnection::SqlServer(sql)
+        .into_stored("profile".into(), None)
+        .unwrap();
+    assert!(!credentials::destination_matches(&strict, &baseline));
+    let mut changed = strict.clone();
+    if let StoredConnection::SqlServer(c) = &mut changed {
+        c.verify_tls_cert = false;
+    }
+    assert!(crate::backend::remote::validate(&changed).is_err());
+    let mut form = remote("bundle.invalid", 9042);
+    form.options.ca_path = None;
+    form.options.cassandra_bundle = Some("/tmp/prod.zip".into());
+    form.options.cassandra_bundle_sha256 = Some("0".repeat(64));
+    let cql = |c| {
+        DevelopmentEngineConnection::Cassandra(c)
+            .into_stored("profile".into(), None)
+            .unwrap()
+    };
+    let original = cql(form.clone());
+    form.options.cassandra_bundle_sha256 = Some("1".repeat(64));
+    assert!(!credentials::destination_matches(&original, &cql(form)));
 }

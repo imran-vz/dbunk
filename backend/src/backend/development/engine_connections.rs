@@ -206,6 +206,12 @@ impl DevelopmentEngineConnection {
                 database: c.database.clone(),
                 user: c.user.clone(),
             },
+            Self::Cassandra(c) if c.options.cassandra_bundle.is_some() => DevelopmentEndpoint {
+                host: "Secure connect bundle".into(),
+                port: None,
+                database: c.database.clone(),
+                user: c.user.clone(),
+            },
             Self::SqlServer(c) | Self::Cassandra(c) => {
                 network(&c.host, c.port, c.database.clone(), &c.user)
             }
@@ -338,6 +344,7 @@ impl DevelopmentEngineConnection {
                     database: form.database.trim().into(),
                     port: form.port,
                     user: form.user,
+                    sql_keystore_password: String::new(),
                     password: String::new(),
                     role,
                     environment: stored_environment(form.environment),
@@ -538,6 +545,8 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.max_memory_usage.is_some()))
         || (engine != E::MySQL
             && (o.mysql_hosts.is_some()
+                || o.mysql_balance_hosts
+                || o.mysql_target.is_some()
                 || o.mysql_tls.is_some()
                 || o.mysql_socket.is_some()
                 || o.mysql_charset.is_some()
@@ -550,6 +559,8 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
             && (o.local_dc.is_some()
                 || o.cassandra_peers.is_some()
                 || o.cassandra_seeds_only
+                || o.cassandra_bundle.is_some()
+                || o.cassandra_bundle_sha256.is_some()
                 || o.cassandra_rack.is_some()
                 || o.cassandra_page_size.is_some()
                 || o.cassandra_keepalive_secs.is_some()
@@ -560,6 +571,10 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
             && (o.aad_token
                 || o.sql_azure_cli
                 || o.sql_managed_identity
+                || o.sql_strict
+                || o.sql_keystore.is_some()
+                || o.sql_key_alias.is_some()
+                || o.sql_keystore_sha256.is_some()
                 || o.sql_kerberos
                 || o.sql_azure_redirect
                 || o.sql_application_name.is_some()

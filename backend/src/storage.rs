@@ -980,6 +980,7 @@ fn row_to_connection_with_logging(
                 host,
                 port,
                 user,
+                sql_keystore_password: String::new(),
                 password: String::new(),
                 role,
                 environment,
@@ -1123,6 +1124,7 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
         &[
             "alternateHosts",
             "channelBinding",
+            "kerberosService",
             "targetSessionAttrs",
             "loadBalanceHosts",
             "applicationName",

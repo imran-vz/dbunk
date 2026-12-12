@@ -387,7 +387,7 @@ impl Snapshot {
                 table,
                 &[Table, Column, PrimaryKey, Index, Constraint],
                 &[
-                    "Column types include identity and nullability flags.",
+                    "Column types include identity, nullability, masking and encryption flags. Key identities are not compared.",
                     "Computed expressions share the default-expression field.",
                     "Only visible CHECK definitions are included as constraints.",
                     "Foreign keys, triggers, collations and permissions are unavailable.",
@@ -486,7 +486,13 @@ impl Snapshot {
                 }
                 _ => unreachable!(),
             }
-            snapshot.column(&c.name, column, i, true)?;
+            // A generated ADD must never drop the protection applied by
+            // the source database or copy a server-managed column as plain data.
+            let eligible = dialect != Dialect::SqlServer
+                || ![" ENCRYPTED ", " MASKED", " GENERATED ALWAYS", " HIDDEN"]
+                    .iter()
+                    .any(|marker| ty.contains(marker));
+            snapshot.column(&c.name, column, i, eligible)?;
         }
         snapshot.complete()
     }

@@ -322,7 +322,7 @@ fn sql_structure_query(database: &str, table: &str) -> String {
     format!(
         r#"
 DECLARE @object_id int = OBJECT_ID(N{name});
-SELECT c.name, t.name +
+SELECT c.name, t.name COLLATE DATABASE_DEFAULT +
     CASE
         WHEN t.is_user_defined = 1 THEN ''
         WHEN t.name IN ('varchar','nvarchar','binary','varbinary','char','nchar') THEN
@@ -336,6 +336,13 @@ SELECT c.name, t.name +
         ELSE ''
     END +
     CASE WHEN c.is_identity = 1 THEN ' IDENTITY' ELSE '' END +
+    CASE WHEN c.encryption_type IS NOT NULL THEN
+        CONCAT(' ENCRYPTED ', c.encryption_type_desc COLLATE DATABASE_DEFAULT,
+               ' (', c.encryption_algorithm_name COLLATE DATABASE_DEFAULT, ')')
+        ELSE '' END +
+    CASE WHEN c.is_masked=1 THEN ' MASKED' ELSE '' END +
+    CASE WHEN c.generated_always_type<>0 THEN ' GENERATED ALWAYS' ELSE '' END +
+    CASE WHEN c.is_hidden=1 THEN ' HIDDEN' ELSE '' END +
     CASE WHEN c.is_nullable = 0 THEN ' NOT NULL' ELSE '' END,
     COALESCE('AS ' + cc.definition, dc.definition)
 FROM sys.columns AS c

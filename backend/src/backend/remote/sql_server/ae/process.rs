@@ -106,7 +106,7 @@ async fn java_home() -> Result<std::path::PathBuf, String> {
         let mut child = Command::new("/usr/libexec/java_home")
             .env_clear()
             .current_dir("/")
-            .args(["-F", "-v", "17+"])
+            .arg("-F")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -132,6 +132,28 @@ async fn java_home() -> Result<std::path::PathBuf, String> {
             || !path.join("bin/java").is_file()
             || !path.join("bin/javac").is_file()
         {
+            return Err(JDK);
+        }
+        let mut release = String::new();
+        tokio::fs::File::open(path.join("release"))
+            .await
+            .map_err(|_| JDK)?
+            .take(65536)
+            .read_to_string(&mut release)
+            .await
+            .map_err(|_| JDK)?;
+        let major = release
+            .lines()
+            .find_map(|line| line.strip_prefix("JAVA_VERSION="))
+            .and_then(|version| {
+                version
+                    .trim_matches('"')
+                    .split(['.', '-', '+'])
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            });
+        if !matches!(major, Some(17..)) {
             return Err(JDK);
         }
         Ok(path.to_owned())

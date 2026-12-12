@@ -75,6 +75,16 @@ async fn main() -> Result<(), String> {
             result,
             sqlite_session::SqliteExecution::Completed { .. }
         ));
+        for (name, sql) in server_tools("SQLite") {
+            let outcome = session
+                .execute(session.ticket(), sql.into(), true)
+                .await
+                .map_err(|e| format!("{name}: {e}"))?;
+            assert!(
+                matches!(outcome, sqlite_session::SqliteExecution::Completed { .. }),
+                "{name}"
+            );
+        }
         exercise_grid(Grid::Sqlite(&session), "main", "items").await?;
         session
             .execute(
@@ -226,7 +236,7 @@ async fn main() -> Result<(), String> {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
         "mysql" | "mysql-socket" | "mysql-tls" | "mysql-verified" | "mariadb"
-        | "mysql-failover" => {
+        | "mysql-failover" | "mysql-route" => {
             json!({"engine":"MySQL","database":"dbunk","ssl":kind=="mysql-tls","options":{"mysqlTls":if kind=="mysql-tls" {"required"} else {"disabled"}}})
         }
         "redis" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster" | "sentinel" => {
@@ -235,15 +245,24 @@ async fn main() -> Result<(), String> {
         "clickhouse" | "clickhouse-tcp" | "clickhouse-tls" | "clickhouse-tcp-tls" => {
             json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192,join_algorithm='direct,hash',date_time_input_format=best_effort"}})
         }
-        "sqlserver" | "sqlserver-tls" | "sqlserver-verified" => {
+        "sqlserver" | "sqlserver-tls" | "sqlserver-verified" | "sqlserver-strict"
+        | "sqlserver-ae" => {
             json!({"engine":"SQL Server","database":"tempdb","user":"sa","useTls":kind=="sqlserver-tls","verifyTlsCert":false})
         }
-        "cassandra" | "cassandra-tls" | "cassandra-auth" => {
+        "cassandra" | "cassandra-tls" | "cassandra-auth" | "cassandra-bundle" => {
             json!({"engine":"Cassandra","database":"","user":"","useTls":kind.ends_with("-tls"),"verifyTlsCert":true,"options":{"cassandraPageSize":128,"cassandraKeepaliveSecs":20,"compression":"lz4","consistency":"LOCAL_ONE"}})
         }
         _ => return Err("Unknown fixture".into()),
     };
-    if kind == "cassandra-auth" {
+    if kind == "cassandra-bundle" {
+        form["host"] = json!("bundle.invalid");
+        let local = root.path().join("bundle.zip");
+        std::fs::copy(env::var("DBUNK_CQL_BUNDLE").unwrap(), &local)
+            .map_err(|_| "Could not copy temporary bundle")?;
+        extra["options"]["cassandraBundle"] = json!(local);
+        extra["useTls"] = json!(true);
+    }
+    if matches!(kind.as_str(), "cassandra-auth" | "cassandra-bundle") {
         extra["user"] = json!("dbunk");
     }
     #[cfg(unix)]
@@ -311,9 +330,18 @@ async fn main() -> Result<(), String> {
         extra["options"]["mysqlLockWaitSecs"] = json!(13);
         extra["options"]["transactionIsolation"] = json!("READ COMMITTED");
     }
-    if kind == "sqlserver-verified" {
+    if matches!(
+        kind.as_str(),
+        "sqlserver-verified" | "sqlserver-strict" | "sqlserver-ae"
+    ) {
+        extra["options"]["sqlStrict"] = json!(kind == "sqlserver-strict");
         extra["useTls"] = json!(true);
         extra["verifyTlsCert"] = json!(true);
+    }
+    if kind == "sqlserver-ae" {
+        extra["options"]["sqlKeystore"] = json!(env::var("DBUNK_AE_FILE").unwrap());
+        extra["options"]["sqlKeyAlias"] = json!("dbunk-fixture");
+        extra["database"] = json!("dbunk_ae");
     }
     if kind == "mysql-verified" {
         extra["ssl"] = json!(true);
@@ -331,6 +359,14 @@ async fn main() -> Result<(), String> {
     }
     if kind == "sentinel" {
         extra["options"]["redisSentinel"] = json!("dbunk");
+    }
+    if kind == "mysql-route" {
+        let other = env::var("DBUNK_REPLICA_PORT")
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        extra["options"]["mysqlTarget"] = json!("read-only");
+        extra["options"]["mysqlHosts"] = json!(format!("127.0.0.1:{other}"));
     }
     if kind == "mysql-failover" {
         form["port"] = json!(env::var("DBUNK_REFUSED_PORT")
@@ -353,6 +389,40 @@ async fn main() -> Result<(), String> {
             DevelopmentConnectionTest::Failed { .. }
         ));
     }
+    if kind == "mysql-route" {
+        for (target, balanced, both, expected) in [
+            ("read-only", false, false, false),
+            ("read-only", true, true, true),
+            ("read-write", true, true, true),
+        ] {
+            let mut candidate = form.clone();
+            if !both {
+                candidate["options"]["mysqlHosts"] = json!(null);
+            }
+            candidate["options"]["mysqlBalanceHosts"] = json!(balanced);
+            candidate["options"]["mysqlTarget"] = json!(target);
+            let outcome = backend
+                .test_development_engine_connection(
+                    None,
+                    serde_json::from_value(candidate).unwrap(),
+                    secret.clone(),
+                )
+                .await?;
+            assert_eq!(
+                matches!(outcome, DevelopmentConnectionTest::Reachable { .. }),
+                expected,
+                "{outcome:?}"
+            );
+        }
+        let failure = backend
+            .test_development_engine_connection(
+                None,
+                serde_json::from_value(form.clone()).unwrap(),
+                id(),
+            )
+            .await?;
+        assert!(matches!(failure, DevelopmentConnectionTest::Failed { .. }));
+    }
     if env::var("DBUNK_CA").is_ok() && !kind.starts_with("postgres-allow") {
         let mut wrong = form.clone();
         let key = if kind == "postgres-tls" {
@@ -363,7 +433,12 @@ async fn main() -> Result<(), String> {
         wrong[key]["serverName"] = json!("wrong-name.invalid");
         let wrong = serde_json::from_value(wrong).map_err(|e| e.to_string())?;
         let rejected = backend
-            .test_development_engine_connection(None, wrong, secret.clone())
+            .test_engine_with_credentials(
+                None,
+                wrong,
+                secret.clone(),
+                env::var("DBUNK_AE_PASS").unwrap_or_default(),
+            )
             .await;
         if !matches!(rejected, Ok(DevelopmentConnectionTest::Failed { .. })) {
             return Err("Wrong TLS identity did not produce a failed connection".into());
@@ -371,7 +446,9 @@ async fn main() -> Result<(), String> {
     }
     let form: DevelopmentEngineConnection =
         serde_json::from_value(form).map_err(|e| e.to_string())?;
-    let sentinel = if kind == "sentinel" {
+    let sentinel = if kind == "sqlserver-ae" {
+        env::var("DBUNK_AE_PASS").unwrap()
+    } else if kind == "sentinel" {
         env::var("DBUNK_SENTINEL_SECRET").unwrap()
     } else {
         String::new()
@@ -411,6 +488,27 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             assert_eq!(rows.rows[0], [Some("42".into()), None, Some("13".into())]);
+            if kind == "mysql-route" {
+                let role = session
+                    .query(
+                        "SELECT @@global.read_only".into(),
+                        None,
+                        false,
+                        session.request_id(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(role.rows[0][0].as_deref(), Some("1"));
+                session.close().await;
+                backend.shutdown().await?;
+                return Ok(());
+            }
+            for (name, sql) in server_tools("MySQL") {
+                session
+                    .query(sql.into(), Some("dbunk".into()), true, session.request_id())
+                    .await
+                    .map_err(|e| format!("{name}: {e}"))?;
+            }
             let table = format!("items_{}", kind.replace('-', "_"));
             session.query(format!("CREATE TABLE {table} (id INT PRIMARY KEY, label VARCHAR(64)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
             exercise_grid(Grid::Mysql(&session), "dbunk", &table).await?;
@@ -728,11 +826,122 @@ async fn main() -> Result<(), String> {
             session.close().await;
         }
         DevelopmentEngineConnection::SqlServer(_) | DevelopmentEngineConnection::Cassandra(_) => {
-            let session = backend.open_remote_session(id_conn).await?;
-            let table = if kind == "sqlserver-tls" {
-                "items_tls"
-            } else {
-                "items"
+            let session = backend.open_remote_session(id_conn.clone()).await?;
+            if kind == "sqlserver-ae" {
+                use remote::EncryptedParameter;
+                assert!(session.always_encrypted());
+                let meta = session.structure("dbo", "dbunk_ae_fixture", &id()).await?;
+                assert!(
+                    meta.columns
+                        .iter()
+                        .any(|c| c.name == "secret"
+                            && c.type_name.contains("ENCRYPTED DETERMINISTIC"))
+                );
+                assert!(meta
+                    .columns
+                    .iter()
+                    .any(|c| c.name == "quantity" && c.type_name.contains("ENCRYPTED RANDOMIZED")));
+                let param = |ty: &str, value: &str| EncryptedParameter {
+                    sql_type: ty.into(),
+                    value: Some(value.into()),
+                };
+                let sql = "SELECT id,secret,quantity FROM dbo.dbunk_ae_fixture WHERE secret = ?";
+                let QueryOutcome::Results(sets) = session
+                    .query_encrypted(sql, vec![param("nvarchar", "fixture π")], None, &id())
+                    .await?
+                else {
+                    return Err("Expected decrypted SELECT".into());
+                };
+                assert_eq!(
+                    sets[0].rows[0],
+                    [
+                        Some("1".into()),
+                        Some("fixture π".into()),
+                        Some("42".into())
+                    ]
+                );
+                let insert = "INSERT INTO dbo.dbunk_ae_fixture (id,secret,quantity) VALUES (2,?,?)";
+                let params = |n: &str| vec![param("nvarchar", "second"), param("int", n)];
+                let QueryOutcome::NeedsConfirmation(_, ticket) = session
+                    .query_encrypted(insert, params("77"), None, &id())
+                    .await?
+                else {
+                    return Err("Expected review for encrypted write".into());
+                };
+                assert!(session
+                    .query_encrypted(insert, params("78"), Some(ticket), &id())
+                    .await
+                    .is_err());
+                session
+                    .query_encrypted(insert, params("77"), Some(ticket), &id())
+                    .await?;
+                let QueryOutcome::Results(sets) = session
+                    .query_encrypted(sql, vec![param("nvarchar", "second")], None, &id())
+                    .await?
+                else {
+                    return Err("Expected encrypted insert".into());
+                };
+                assert_eq!(sets[0].rows[0][2].as_deref(), Some("77"));
+                assert_eq!(
+                    stream_fixture(true, |sink| session.export_table(
+                        "dbo",
+                        "dbunk_ae_fixture",
+                        sink
+                    ))?
+                    .rows,
+                    2
+                );
+                assert!(
+                    session
+                        .query_encrypted(
+                            "SELECT secret FROM dbo.dbunk_ae_fixture WHERE id = ?",
+                            vec![param("int", "1")],
+                            None,
+                            &id()
+                        )
+                        .await
+                        .is_err(),
+                    "driver sent a plaintext parameter"
+                );
+                session.close().await;
+                backend.shutdown().await?;
+                return Ok(());
+            }
+            if kind == "cassandra-bundle" {
+                let QueryOutcome::Results(sets) = session
+                    .query("SELECT host_id FROM system.local", None, &id())
+                    .await?
+                else {
+                    return Err("Missing bundled result".into());
+                };
+                assert_eq!(sets[0].rows.len(), 1);
+                session.close().await;
+                let path = root.path().join("bundle.zip");
+                let mut bytes = std::fs::read(&path).unwrap();
+                // Change only the ZIP comment. The otherwise valid bundle is no longer pinned.
+                assert!(bytes.ends_with(&[0, 0]));
+                let n = bytes.len();
+                bytes[n - 2] = 1;
+                bytes.push(b'a');
+                std::fs::write(&path, bytes).unwrap();
+                assert!(
+                    backend.open_remote_session(id_conn).await.is_err(),
+                    "modified bundle reused a credential"
+                );
+                backend.shutdown().await?;
+                return Ok(());
+            }
+            if kind == "sqlserver-strict" {
+                let QueryOutcome::Results(sets)=session.query("SELECT protocol_version, encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID",None,&id()).await? else{return Err("Could not confirm TDS version".into())};
+                assert_eq!(
+                    sets[0].rows[0],
+                    [Some("134217728".into()), Some("TRUE".into())]
+                );
+            }
+            let table = match kind.as_str() {
+                "sqlserver-tls" => "items_tls",
+                "sqlserver-strict" => "items_strict",
+                _ => "items",
             };
             let (db, setup) = if kind.starts_with("cassandra") {
                 ("dbunk",vec![
@@ -827,7 +1036,7 @@ async fn main() -> Result<(), String> {
             let next = session.browse(db, table, None, 0, 101, &id()).await?;
             assert_eq!(next.rows[0][1].as_deref(), Some("after"));
             exercise_rows(&session, engine, db, table).await?;
-            let file = stream_fixture(|sink| session.export_table(db, table, sink))?;
+            let file = stream_fixture(false, |sink| session.export_table(db, table, sink))?;
             assert_eq!(file.rows, 3);
             if engine == "Cassandra" {
                 exercise_collections(&session).await?;
@@ -1021,6 +1230,7 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
 }
 
 fn stream_fixture<F: std::future::Future<Output = Result<(), String>>>(
+    encrypted: bool,
     produce: impl FnOnce(table_stream::Sink) -> F,
 ) -> Result<table_stream::Published, String> {
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -1037,10 +1247,18 @@ fn stream_fixture<F: std::future::Future<Output = Result<(), String>>>(
     })?;
     let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     assert_eq!(file.bytes, content.len() as u64);
-    assert_eq!(content.lines().next(), Some(r#""id","label""#));
     assert_eq!(content.lines().count() as u64, file.rows + 1);
-    if file.rows == 2 {
-        assert!(content.contains("雪"));
+    if encrypted {
+        assert_eq!(content.lines().next(), Some(r#""id","secret","quantity""#));
+        assert!(content
+            .lines()
+            .any(|line| line == r#""1","fixture π","42""#));
+        assert!(content.lines().any(|line| line == r#""2","second","77""#));
+    } else {
+        assert_eq!(content.lines().next(), Some(r#""id","label""#));
+        if file.rows == 2 {
+            assert!(content.contains("雪"));
+        }
     }
     Ok(file)
 }
@@ -1234,7 +1452,7 @@ enum Grid<'a> {
 
 impl Grid<'_> {
     fn export(&self, namespace: &str, table: &str) -> Result<table_stream::Published, String> {
-        stream_fixture(|sink| async move {
+        stream_fixture(false, |sink| async move {
             match self {
                 Self::Sqlite(s) => s
                     .export_table(s.ticket(), namespace.into(), table.into(), sink)
