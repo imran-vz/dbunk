@@ -60,6 +60,7 @@ fn sqlite_reports_all_objects_and_only_appends_eligible_columns_in_source_order(
         origin: "c".into(),
         partial: true,
         columns: vec!["<expression>".into()],
+        key_options: vec![(false, Some("BINARY".into()))],
     });
     source.triggers.push(SqliteTrigger {
         name: "change".into(),
@@ -318,9 +319,8 @@ fn invalid_or_partial_metadata_and_excess_bytes_fail_closed() {
     assert_eq!(compare(&a, &b).err().as_deref(), Some(OUTPUT_LIMIT));
 }
 
-#[test]
-fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
-    let col = |name: &str, number| StructureColumn {
+fn pg_column(name: &str, number: i32) -> StructureColumn {
+    StructureColumn {
         number,
         name: name.into(),
         data_type: "integer".into(),
@@ -332,8 +332,11 @@ fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
         primary_key_position: None,
         collation_schema: None,
         collation_name: None,
-    };
-    let mut shape = TableStructureSnapshot {
+    }
+}
+
+fn postgres_shape() -> TableStructureSnapshot {
+    TableStructureSnapshot {
         identity: TableIdentity {
             database_oid: 17,
             relation_oid: 13,
@@ -345,7 +348,7 @@ fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
         comment: None,
         server_version: 160000,
         captured_at: "2026-01-01 00:00:00+00".into(),
-        columns: vec![col("id", 1)],
+        columns: vec![pg_column("id", 1)],
         primary_key: None,
         outbound: vec![],
         inbound: vec![],
@@ -364,7 +367,12 @@ fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
         partition_bound: None,
         parents: vec![],
         partitions: vec![],
-    };
+    }
+}
+
+#[test]
+fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
+    let mut shape = postgres_shape();
     let target = Snapshot::postgres("public", "t", &shape).unwrap();
     shape.identity.relation_oid += 1;
     shape.columns[0].number = 2;
@@ -388,7 +396,7 @@ fn postgres_catalog_identity_is_local_and_security_changes_remain_manual() {
     extended.columns[0].default_expression = Some("'active'".into());
     let constrained = Snapshot::postgres("public", "t", &extended).unwrap();
     assert!(compare(&larger, &constrained).unwrap().migration.is_none());
-    shape.columns.push(col("qty", 3));
+    shape.columns.push(pg_column("qty", 3));
     shape.row_security.enabled = true;
     let diff = compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target).unwrap();
     assert_eq!(
@@ -589,3 +597,5 @@ fn selection_limits_apply_to_each_side_and_the_combined_report() {
         Some(OUTPUT_LIMIT)
     );
 }
+
+mod objects;

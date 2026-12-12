@@ -1196,6 +1196,7 @@ mod tests {
                 origin: "u".into(),
                 partial: false,
                 columns: vec!["email".into()],
+                key_options: vec![(false, Some("BINARY".into()))],
             }],
             foreign_keys: vec![SqliteForeignKey {
                 id: 0,

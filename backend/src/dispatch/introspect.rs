@@ -122,13 +122,34 @@ async fn mysql_structure(
         ));
     }
 
+    // MySQL calls hidden indexes invisible. MariaDB calls them ignored.
+    // Older servers expose neither property. Only fixed expressions selected
+    // here are inserted into the metadata query.
+    let flags = fetch(
+        conn,
+        "SELECT CAST(UPPER(column_name) AS CHAR) FROM information_schema.columns \
+         WHERE UPPER(table_schema) = 'INFORMATION_SCHEMA' AND UPPER(table_name) = 'STATISTICS' \
+         AND UPPER(column_name) IN ('IS_VISIBLE','IGNORED') LIMIT 2",
+        &[],
+    )
+    .await;
+    let visible = match flags {
+        Ok(rows) if rows.iter().any(|r| cell(r, 0) == Some("IS_VISIBLE")) => "is_visible='YES'",
+        Ok(rows) if rows.iter().any(|r| cell(r, 0) == Some("IGNORED")) => "ignored='NO'",
+        Ok(rows) if rows.is_empty() => "TRUE",
+        _ => "FALSE",
+    };
     let index_rows = fetch(
         conn,
-        "SELECT CAST(index_name AS CHAR), non_unique, CAST(column_name AS CHAR), \
-                CAST(index_type AS CHAR) \
+        &format!(
+            "SELECT CAST(index_name AS CHAR), CAST(non_unique AS CHAR), CAST(column_name AS CHAR), \
+                CAST(index_type AS CHAR), CAST(CASE WHEN sub_part IS NULL AND `collation`='A' \
+                AND column_name IS NOT NULL AND COALESCE(index_comment,'')='' AND {visible} \
+                THEN 1 ELSE 0 END AS CHAR), CAST(seq_in_index AS CHAR) \
          FROM information_schema.statistics \
          WHERE table_schema = ? AND table_name = ? \
-         ORDER BY index_name, seq_in_index",
+         ORDER BY index_name, seq_in_index LIMIT 65537"
+        ),
         &[schema, table],
     )
     .await?;
@@ -153,15 +174,27 @@ async fn mysql_structure(
 
     // CHECK constraints only exist from MySQL 8.0.16 / MariaDB 10.2 —
     // best-effort, an older server just reports none.
-    let check_rows = fetch(
+    let check_rows = match fetch(
         conn,
-        "SELECT CAST(constraint_name AS CHAR), CAST(check_clause AS CHAR) \
-         FROM information_schema.check_constraints \
-         WHERE constraint_schema = ? AND table_name = ?",
+        "SELECT CAST(c.constraint_name AS CHAR), CAST(c.check_clause AS CHAR), CAST(t.enforced AS CHAR) \
+         FROM information_schema.check_constraints AS c JOIN information_schema.table_constraints AS t \
+         ON c.constraint_schema=t.constraint_schema AND c.constraint_name=t.constraint_name \
+         WHERE t.constraint_type='CHECK' AND t.table_schema=? AND t.table_name=? LIMIT 16385",
         &[schema, table],
     )
-    .await
-    .unwrap_or_default();
+    .await {
+        Ok(rows) => rows,
+        Err(_) => fetch(
+            conn,
+            "SELECT CAST(constraint_name AS CHAR), CAST(check_clause AS CHAR), 'YES' \
+             FROM information_schema.check_constraints \
+             WHERE constraint_schema = ? AND table_name = ? LIMIT 16385",
+            &[schema, table],
+        ).await.unwrap_or_default(),
+    };
+    if index_rows.len() > 65536 || check_rows.len() > 16384 {
+        return Err("MySQL catalog exceeds the table structure limit".into());
+    }
 
     // Primary key membership comes from the PRIMARY index, in key order.
     let primary_key_columns: Vec<String> = index_rows
@@ -217,6 +250,18 @@ async fn mysql_structure(
                 method: cell(row, 3).map(str::to_string),
             }),
         }
+        if let Some(index) = indexes.last_mut() {
+            if index.method.as_deref() == Some("BTREE")
+                && (cell(row, 4) != Some("1")
+                    || cell(row, 5).and_then(|s| s.parse::<usize>().ok())
+                        != Some(index.columns.len())
+                    || !matches!(cell(row, 1), Some("0" | "1")))
+            {
+                // A display-only list of names cannot recreate a prefix,
+                // expression, hidden index or descending key.
+                index.method = Some("BTREE (extended options)".into());
+            }
+        }
     }
 
     let mut foreign_keys: Vec<ForeignKeyInfo> = Vec::new();
@@ -243,7 +288,12 @@ async fn mysql_structure(
         .iter()
         .map(|row| ConstraintInfo {
             name: cell_owned(row, 0),
-            kind: "CHECK".to_string(),
+            kind: if cell(row, 2) == Some("YES") {
+                "CHECK"
+            } else {
+                "CHECK NOT ENFORCED"
+            }
+            .into(),
             definition: cell_owned(row, 1),
         })
         .collect();

@@ -160,6 +160,11 @@ impl Snapshot {
     fn pg(&mut self, kind: Kind, name: &str, data: &impl Serialize) -> Result<(), String> {
         let bounded = encode(data, self.remaining)?;
         let mut value: Value = serde_json::from_slice(&bounded).map_err(|_| INVALID)?;
+        if kind == Kind::Index {
+            // The OID itself is local. Its presence distinguishes an index
+            // maintained by a constraint from an independently created one.
+            value["constraint_backed"] = Value::Bool(!value["constraint_oid"].is_null());
+        }
         scrub(&mut value);
         self.record(kind, name, &value)
     }

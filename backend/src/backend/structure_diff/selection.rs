@@ -128,13 +128,18 @@ pub fn compare_selection(source: &Selection, target: &Selection) -> Result<Diff,
         }
     }
     let mut tables = Vec::with_capacity(names.len());
+    let scope = super::objects::Scope::for_tables(
+        source.tables.values().map(Arc::as_ref),
+        target.tables.values().map(Arc::as_ref),
+    );
     let mut summary = Summary::default();
     let mut migration = String::new();
     for name in names {
         tables.push(match (source.tables.get(name), target.tables.get(name)) {
             (Some(left), Some(right)) => {
                 let unique = folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&1);
-                let (report, sql) = describe(left, right, unique, OUTPUT_BYTES - migration.len())?;
+                let (report, sql) =
+                    describe(left, right, unique, OUTPUT_BYTES - migration.len(), &scope)?;
                 summary.added += report.summary.added;
                 summary.removed += report.summary.removed;
                 summary.changed += report.summary.changed;
@@ -166,7 +171,7 @@ pub fn compare_selection(source: &Selection, target: &Selection) -> Result<Diff,
     let report = SelectionReport {
         direction: DIRECTION,
         scope: "Only selected tables are compared. An unmatched name does not establish absence in a database.",
-        review: "Review unmatched tables manually. Suggestions add or widen eligible columns on exact name matches. Check case variants, dependencies and the current target schema before use.",
+        review: "Review unmatched tables manually. Only exact matches can suggest column, index or constraint changes. Check schema-wide names, dependencies and existing rows before use.",
         source_tables: source.len(),
         target_tables: target.len(),
         summary,

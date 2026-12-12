@@ -82,27 +82,10 @@ impl Scalar {
         let meta = &target.endpoint;
         let ns = meta.namespace.as_str();
         let table = meta.table.as_str();
-        if [ns, table, column]
-            .iter()
-            .any(|name| !identifier(meta.engine, name))
+        if !identifier(meta.engine, column)
+            || !eligible_target(meta.engine, ns, table)
+            || (meta.engine == Dialect::ClickHouse && column.contains('.'))
         {
-            return None;
-        }
-        let namespace = ns.to_ascii_lowercase();
-        let system = match meta.engine {
-            Dialect::Sqlite => table.to_ascii_lowercase().starts_with("sqlite_"),
-            Dialect::Postgres => namespace.starts_with("pg_") || namespace == "information_schema",
-            Dialect::Mysql | Dialect::SqlServer => matches!(
-                namespace.as_str(),
-                "sys" | "mysql" | "information_schema" | "performance_schema"
-            ),
-            Dialect::ClickHouse => {
-                matches!(namespace.as_str(), "system" | "information_schema")
-                    || column.contains('.')
-            }
-            Dialect::Cassandra => namespace == "system" || namespace.starts_with("system_"),
-        };
-        if system {
             return None;
         }
         let spec = &self.spec;
@@ -158,7 +141,25 @@ impl Scalar {
     }
 }
 
-fn identifier(engine: Dialect, name: &str) -> bool {
+pub(super) fn eligible_target(engine: Dialect, namespace: &str, table: &str) -> bool {
+    if !identifier(engine, namespace) || !identifier(engine, table) {
+        return false;
+    }
+    let namespace = namespace.to_ascii_lowercase();
+    let system = match engine {
+        Dialect::Sqlite => table.to_ascii_lowercase().starts_with("sqlite_"),
+        Dialect::Postgres => namespace.starts_with("pg_") || namespace == "information_schema",
+        Dialect::Mysql | Dialect::SqlServer => matches!(
+            namespace.as_str(),
+            "sys" | "mysql" | "information_schema" | "performance_schema"
+        ),
+        Dialect::ClickHouse => matches!(namespace.as_str(), "system" | "information_schema"),
+        Dialect::Cassandra => namespace == "system" || namespace.starts_with("system_"),
+    };
+    !system
+}
+
+pub(super) fn identifier(engine: Dialect, name: &str) -> bool {
     if name.trim().is_empty()
         || name.chars().any(|c| {
             c.is_control()

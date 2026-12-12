@@ -351,20 +351,23 @@ LEFT JOIN sys.default_constraints AS dc ON dc.object_id = c.default_object_id
 LEFT JOIN sys.computed_columns AS cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
 WHERE c.object_id = @object_id ORDER BY c.column_id;
 
-SELECT i.name, i.type_desc, i.is_primary_key, i.is_unique, c.name, ic.is_descending_key, ic.is_included_column
+SELECT i.name, i.type_desc, i.is_primary_key, i.is_unique, c.name, ic.is_descending_key, ic.is_included_column,
+       i.has_filter, i.is_disabled, i.is_unique_constraint, i.ignore_dup_key, ic.partition_ordinal
 FROM sys.indexes AS i
 JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
 JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 WHERE i.object_id = @object_id AND i.index_id > 0 AND i.is_hypothetical = 0
 ORDER BY i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id;
 
-SELECT name, definition FROM sys.check_constraints WHERE parent_object_id = @object_id ORDER BY name;
+SELECT name, definition, is_not_trusted, is_disabled, is_not_for_replication
+FROM sys.check_constraints WHERE parent_object_id = @object_id ORDER BY name;
 SELECT type_desc, OBJECT_DEFINITION(object_id) FROM sys.objects WHERE object_id = @object_id;"#
     )
 }
 
 fn sql_structure(columns: Rows) -> Result<ClickHouseStructure, String> {
-    if columns.truncated {
+    use crate::backend::clickhouse::{SqlServerCheckState, SqlServerIndexDetails};
+    if columns.truncated || columns.additional.iter().any(|set| set.truncated) {
         return Err("SQL Server structure exceeds the metadata limit".into());
     }
     let [indexes, checks, object] = columns.additional.as_slice() else {
@@ -405,9 +408,23 @@ fn sql_structure(columns: Rows) -> Result<ClickHouseStructure, String> {
             });
         }
         let column = cell(row, 4)?;
+        let details =
+            structure
+                .sql_indexes
+                .entry(name.to_owned())
+                .or_insert(SqlServerIndexDetails {
+                    filtered: cell(row, 7)? != "0",
+                    disabled: cell(row, 8)? != "0",
+                    unique_constraint: cell(row, 9)? != "0",
+                    ignore_dup_key: cell(row, 10)? != "0",
+                    ..Default::default()
+                });
+        details.partitioned |= cell(row, 11)? != "0";
         if cell(row, 6)? == "1" && !cell(row, 1)?.contains("COLUMNSTORE") {
+            details.include.push(column.to_owned());
             included.push(bracket(column));
         } else {
+            details.keys.push((column.to_owned(), cell(row, 5)? == "1"));
             if cell(row, 2)? == "1" {
                 structure.sorting_key.push(column.into());
             }
@@ -429,6 +446,14 @@ fn sql_structure(columns: Rows) -> Result<ClickHouseStructure, String> {
     }
     for row in &checks.rows {
         if let Some(Some(definition)) = row.get(1) {
+            structure.sql_checks.insert(
+                cell(row, 0)?.to_owned(),
+                SqlServerCheckState {
+                    trusted: cell(row, 2)? == "0",
+                    enabled: cell(row, 3)? == "0",
+                    not_for_replication: cell(row, 4)? != "0",
+                },
+            );
             structure
                 .constraints
                 .push((cell(row, 0)?.into(), definition.clone()));
@@ -584,11 +609,50 @@ mod tests {
         let mut columns = result(&[&["id", "int NOT NULL"], &["label", "nvarchar(max)"]]);
         columns.additional = vec![
             result(&[
-                &["pk", "CLUSTERED", "1", "1", "id", "0", "0"],
-                &["labels", "NONCLUSTERED", "0", "0", "label", "1", "0"],
-                &["labels", "NONCLUSTERED", "0", "0", "id", "0", "1"],
+                &[
+                    "pk",
+                    "CLUSTERED",
+                    "1",
+                    "1",
+                    "id",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                ],
+                &[
+                    "labels",
+                    "NONCLUSTERED",
+                    "0",
+                    "0",
+                    "label",
+                    "1",
+                    "0",
+                    "1",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                ],
+                &[
+                    "labels",
+                    "NONCLUSTERED",
+                    "0",
+                    "0",
+                    "id",
+                    "0",
+                    "1",
+                    "1",
+                    "0",
+                    "0",
+                    "0",
+                    "0",
+                ],
             ]),
-            result(&[&["positive", "([id] > 0)"]]),
+            result(&[&["positive", "([id] > 0)", "0", "0", "0"]]),
             result(&[&["USER_TABLE"]]),
         ];
         let shape = sql_structure(columns).unwrap();
@@ -599,5 +663,9 @@ mod tests {
             "[label] DESC INCLUDE ([id])"
         );
         assert_eq!(shape.constraints[0].0, "positive");
+        assert!(shape.sql_checks["positive"].trusted);
+        assert!(shape.sql_indexes["labels"].filtered);
+        assert_eq!(shape.sql_indexes["labels"].keys, [("label".into(), true)]);
+        assert_eq!(shape.sql_indexes["labels"].include, ["id"]);
     }
 }

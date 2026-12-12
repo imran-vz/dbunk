@@ -214,6 +214,27 @@ pub struct ClickHouseStructure {
     pub skip_indexes: Vec<ClickHouseSkipIndex>,
     /// CHECK constraints as `(name, expression)`.
     pub constraints: Vec<(String, String)>,
+    /// Typed SQL Server facts. Never infer key components from display SQL.
+    pub sql_indexes: std::collections::BTreeMap<String, SqlServerIndexDetails>,
+    pub sql_checks: std::collections::BTreeMap<String, SqlServerCheckState>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SqlServerIndexDetails {
+    pub keys: Vec<(String, bool)>,
+    pub include: Vec<String>,
+    pub filtered: bool,
+    pub disabled: bool,
+    pub unique_constraint: bool,
+    pub ignore_dup_key: bool,
+    pub partitioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SqlServerCheckState {
+    pub trusted: bool,
+    pub enabled: bool,
+    pub not_for_replication: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

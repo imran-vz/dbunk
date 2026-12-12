@@ -259,7 +259,7 @@ impl ExportView {
                     (
                         "migration.sql",
                         diff.migration.ok_or(
-                            "No eligible additions or widening changes. Review the structure report.",
+                            "No eligible column, index or constraint changes. Review the structure report.",
                         )?,
                     )
                 } else {
@@ -269,10 +269,11 @@ impl ExportView {
                     file,
                     content,
                     source: Some(original.label.clone()),
-                    summary: format!(
-                        "{} additions · {} removals · {} changes · {} need manual review",
-                        diff.added, diff.removed, diff.changed, diff.manual
-                    ),
+                    summary: if matches!(action,Action::StructureDiff(true)) {
+                        format!("Preview only · {} need manual review · Check names, locks and existing rows",diff.manual)
+                    } else {
+                        format!("{} additions · {} removals · {} changes · {} need manual review",diff.added, diff.removed, diff.changed, diff.manual)
+                    },
                 })))
             });
         let job = match job {

@@ -206,6 +206,8 @@ pub struct SqliteIndex {
     pub partial: bool,
     /// Column names; expression members appear as `<expression>`.
     pub columns: Vec<String>,
+    /// Per-key descending flag and collation, in the same order as columns.
+    pub key_options: Vec<(bool, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1513,8 +1515,8 @@ async fn read_structure(
     .map_err(database_error)?;
     let mut indexes = Vec::with_capacity(index_rows.len());
     for (index, unique, origin, partial) in index_rows {
-        let members = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT name FROM pragma_index_info(?1, ?2) ORDER BY seqno LIMIT ?3",
+        let members = sqlx::query_as::<_, (Option<String>, i64, Option<String>)>(
+            "SELECT name, \"desc\", coll FROM pragma_index_xinfo(?1, ?2) WHERE \"key\"=1 ORDER BY seqno LIMIT ?3",
         )
         .bind(&index)
         .bind(schema)
@@ -1522,15 +1524,22 @@ async fn read_structure(
         .fetch_all(&mut *connection)
         .await
         .map_err(database_error)?;
+        let (columns, key_options) = members
+            .into_iter()
+            .map(|(name, desc, collation)| {
+                (
+                    name.unwrap_or_else(|| "<expression>".into()),
+                    (desc != 0, collation),
+                )
+            })
+            .unzip();
         indexes.push(SqliteIndex {
             name: index,
             unique: unique != 0,
             origin,
             partial: partial != 0,
-            columns: members
-                .into_iter()
-                .map(|member| member.unwrap_or_else(|| "<expression>".into()))
-                .collect(),
+            columns,
+            key_options,
         });
     }
     let key_rows = sqlx::query_as::<_, (i64, String, String, Option<String>, String, String)>(

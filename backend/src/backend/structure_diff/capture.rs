@@ -1,6 +1,7 @@
 use super::{Dialect, Kind, Scalar, Snapshot, INVALID, SNAPSHOT_LIMIT};
 use crate::backend::{
-    clickhouse::ClickHouseStructure, mysql_sessions::MySqlStructure,
+    clickhouse::{ClickHouseStructure, SqlServerCheckState, SqlServerIndexDetails},
+    mysql_sessions::MySqlStructure,
     sqlite_session::SqliteStructure,
 };
 use serde::Serialize;
@@ -34,6 +35,10 @@ struct Index<'a> {
     expression: Option<&'a str>,
     partial: Option<bool>,
     origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_options: Option<&'a [(bool, Option<String>)]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sql_server: Option<&'a SqlServerIndexDetails>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +55,8 @@ struct ForeignKey<'a> {
 struct Constraint<'a> {
     kind: &'a str,
     definition: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sql_server: Option<&'a SqlServerCheckState>,
 }
 
 impl Snapshot {
@@ -89,7 +96,10 @@ impl Snapshot {
         ]
         .iter()
         .any(|&n| n >= 2000)
-            || data.indexes.iter().any(|idx| idx.columns.len() >= 2000)
+            || data
+                .indexes
+                .iter()
+                .any(|idx| idx.columns.len() >= 2000 || idx.key_options.len() >= 2000)
             || data
                 .indexes
                 .iter()
@@ -202,6 +212,7 @@ impl Snapshot {
                     primary: Some(idx.origin == "pk"),
                     origin: Some(&idx.origin),
                     partial: Some(idx.partial),
+                    key_options: Some(&idx.key_options),
                     ..Default::default()
                 },
             )?;
@@ -229,6 +240,7 @@ impl Snapshot {
     pub fn mysql(namespace: &str, table: &str, data: &MySqlStructure) -> Result<Self, String> {
         use Kind::*;
         if data.primary_key.len() > 4096
+            || data.constraints.len() > 16384
             || data.columns.len() > 4096
             || data.indexes.len() > 16384
             || data.foreign_keys.len() > 16384
@@ -302,6 +314,7 @@ impl Snapshot {
                 &self::Constraint {
                     kind: &c.kind,
                     definition: &c.definition,
+                    sql_server: None,
                 },
             )?;
         }
@@ -391,7 +404,7 @@ impl Snapshot {
                     "Computed expressions share the default-expression field.",
                     "Only visible CHECK definitions are included as constraints.",
                     "Foreign keys, triggers, collations and permissions are unavailable.",
-                    "Identity seeds and index filters are unavailable.",
+                    "Identity seeds and index filter expressions are unavailable.",
                 ],
                 ddl,
                 data.engine == "USER TABLE",
@@ -442,6 +455,7 @@ impl Snapshot {
                 &self::Index {
                     expression: Some(&idx.expression),
                     method: Some(&idx.kind),
+                    sql_server: data.sql_indexes.get(&idx.name),
                     ..Default::default()
                 },
             )?;
@@ -453,6 +467,7 @@ impl Snapshot {
                 &self::Constraint {
                     kind: "CHECK",
                     definition,
+                    sql_server: data.sql_checks.get(name),
                 },
             )?;
         }

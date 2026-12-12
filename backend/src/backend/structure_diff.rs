@@ -1,6 +1,7 @@
 //! Offline, directional table comparison. Snapshots own bounded, typed
 //! catalog observations only. This module has no session or execution API.
 mod capture;
+mod objects;
 mod postgres;
 mod selection;
 mod suggest;
@@ -251,7 +252,8 @@ struct Report<'a> {
 /// on the source is an addition. A missing catalog capability on either
 /// side is not evidence that the corresponding object has been removed.
 pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
-    let (report, migration) = describe(source, target, true, OUTPUT_BYTES)?;
+    let scope = objects::Scope::for_tables(std::iter::once(source), std::iter::once(target));
+    let (report, migration) = describe(source, target, true, OUTPUT_BYTES, &scope)?;
     render(&report, report.summary, migration)
 }
 
@@ -269,6 +271,7 @@ fn describe<'a>(
     target: &'a Snapshot,
     unambiguous: bool,
     migration_limit: usize,
+    scope: &objects::Scope,
 ) -> Result<(Report<'a>, String), String> {
     let same = source.endpoint.engine == target.endpoint.engine;
     let allow_add = same && unambiguous && source.allow_add && target.allow_add;
@@ -355,6 +358,24 @@ fn describe<'a>(
         migration.push_str(&sql);
         migration.push('\n');
     }
+    if allow_add
+        && differences.iter().any(|d| {
+            d.action == "add"
+                && matches!(
+                    d.component,
+                    Kind::Index | Kind::Constraint | Kind::ForeignKey
+                )
+        })
+    {
+        summary.manual -= objects::append(
+            source,
+            target,
+            scope,
+            &mut differences,
+            &mut migration,
+            migration_limit,
+        )?;
+    }
     let definition_status = match (
         &source.endpoint.definition_sha256,
         &target.endpoint.definition_sha256,
@@ -401,7 +422,7 @@ fn describe<'a>(
         },
         definition_status,
         definitions: "Fingerprints include object names and formatting. The report excludes row counts, storage sizes and PostgreSQL catalog IDs.",
-        review: "Suggestions add or widen eligible nullable columns. Verify object kind, permissions, dependencies, column order and collation before use. No renames are inferred.",
+        review: "Suggestions cover eligible nullable columns, indexes and constraints. Check existing rows, schema-wide names, locks, permissions, dependencies and collations before use. No renames are inferred.",
         summary,
         differences,
     };

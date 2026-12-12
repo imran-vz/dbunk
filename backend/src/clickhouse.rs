@@ -424,7 +424,7 @@ pub(crate) async fn fetch_table_structure_bounded(
 
     // Skip indices.
     let indices_sql = format!(
-        "SELECT name, expr, type FROM system.data_skipping_indices \
+        "SELECT name, expr, type, type_full, granularity FROM system.data_skipping_indices \
          WHERE database = '{}' AND table = '{}' \
          ORDER BY name",
         escaped_schema, escaped_table
@@ -433,6 +433,8 @@ pub(crate) async fn fetch_table_structure_bounded(
     let idx_name = column_index(&indices_result, "name");
     let idx_expr = column_index(&indices_result, "expr");
     let idx_type = column_index(&indices_result, "type");
+    let idx_full = column_index(&indices_result, "type_full");
+    let idx_granularity = column_index(&indices_result, "granularity");
     let indexes: Vec<IndexInfo> = indices_result
         .rows
         .iter()
@@ -443,7 +445,10 @@ pub(crate) async fn fetch_table_structure_bounded(
             columns: vec![cell_owned(row, idx_expr)],
             is_unique: false,
             is_primary: false,
-            method: cell(row, idx_type).map(|value| value.to_string()),
+            method: match (cell(row, idx_full), cell(row, idx_granularity)) {
+                (Some(kind), Some(n)) => Some(format!("{kind} GRANULARITY {n}")),
+                _ => cell(row, idx_type).map(str::to_owned),
+            },
         })
         .collect();
 
