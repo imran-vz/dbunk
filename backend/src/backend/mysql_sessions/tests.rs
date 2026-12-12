@@ -330,7 +330,7 @@ fn the_tracker_withdraws_queued_requests_and_only_targets_the_running_one() {
     assert!(tracker.start(1));
     assert_eq!(tracker.running, Some(1));
     assert_eq!(tracker.cancel(1), Target::Running);
-    assert!(tracker.cancelled);
+    assert_eq!(tracker.cancel_state, CancelState::Requested);
     // An unknown or finished id targets nothing.
     assert_eq!(tracker.cancel(9), Target::Idle);
     tracker.finish(1);
@@ -342,13 +342,67 @@ fn the_tracker_withdraws_queued_requests_and_only_targets_the_running_one() {
     // A stale finish never clears another request.
     tracker.enqueue(3);
     assert!(tracker.start(3));
-    assert!(!tracker.cancelled);
+    assert_eq!(tracker.cancel_state, CancelState::Active);
     tracker.finish(1);
     assert_eq!(tracker.running, Some(3));
     // A request refused by a full queue is forgotten.
     tracker.enqueue(4);
     tracker.withdraw(4);
     assert_eq!(tracker.cancel(4), Target::Idle);
+}
+
+#[test]
+fn only_an_acknowledged_kill_replaces_a_successful_read() {
+    use worker::{editor_outcome, Failure};
+
+    let profile = stored(Environment::Development, SafeMode::Inherit, false);
+    let (_, _, read) = authorize(&profile, "SELECT SLEEP(20)", false).unwrap();
+    assert!(matches!(
+        editor_outcome(Ok(()), CancelState::Acknowledged, read),
+        Err(Failure::Request(MySqlSessionError::Cancelled))
+    ));
+    // A completed write must not look safe to retry. A failed side login
+    // must not discard rows that finished before a kill could be sent.
+    assert!(editor_outcome(Ok(()), CancelState::Acknowledged, false).is_ok());
+    assert!(editor_outcome(Ok(()), CancelState::Requested, read).is_ok());
+    assert!(matches!(
+        editor_outcome(Ok(()), CancelState::Sending, read),
+        Err(Failure::Fatal(_))
+    ));
+}
+
+#[tokio::test]
+async fn mysql_error_numbers_distinguish_cancellation_from_session_loss() {
+    use sqlx::ConnectOptions;
+    use tokio::io::AsyncWriteExt;
+    use worker::Failure;
+
+    async fn failure(number: u16) -> Failure {
+        // Supply a real ERR packet to SQLx. All three have the same SQLSTATE.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = MySqlConnectOptions::new()
+            .host("127.0.0.1")
+            .port(listener.local_addr().unwrap().port());
+        let peer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut packet = *b"\x0d\0\0\0\xff\0\0#HY000fail";
+            packet[5..7].copy_from_slice(&number.to_le_bytes());
+            socket.write_all(&packet).await.unwrap();
+        };
+        let ((), result) = tokio::join!(peer, options.connect());
+        Failure::from_sqlx(result.unwrap_err())
+    }
+
+    assert!(matches!(
+        failure(1317).await,
+        Failure::Request(MySqlSessionError::Cancelled)
+    ));
+    assert!(matches!(failure(4031).await, Failure::Fatal(_)));
+    assert!(matches!(
+        failure(1205).await,
+        Failure::Request(MySqlSessionError::Database(reason))
+            if reason.contains("1205") && reason.contains("HY000")
+    ));
 }
 
 /// Cancelling a queued or finished request never opens a side connection,
@@ -1008,8 +1062,7 @@ async fn live_session_tree_documents_cancel_and_failures() {
         .await
         .expect("cancel returned promptly")
         .unwrap();
-    // SLEEP reports an interruption as the value 1, not an error.
-    assert!(cancelled.is_ok() || matches!(cancelled, Err(MySqlSessionError::Cancelled)));
+    assert_eq!(cancelled, Err(MySqlSessionError::Cancelled));
     assert_eq!(queued.await.unwrap(), Err(MySqlSessionError::Cancelled));
     // A finished request is never killed again.
     assert_eq!(

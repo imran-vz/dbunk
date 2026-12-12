@@ -8,13 +8,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::TryStreamExt;
-use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlDatabaseError, MySqlRow};
 use sqlx::{Column, ConnectOptions, Connection, Either, Executor, Row};
 use tokio::sync::{mpsc, watch, Mutex};
 
 use super::rows::Collector;
 use super::{
-    Envelope, MySqlCancel, MySqlColumn, MySqlConstraint, MySqlForeignKey, MySqlIndex,
+    CancelState, Envelope, MySqlCancel, MySqlColumn, MySqlConstraint, MySqlForeignKey, MySqlIndex,
     MySqlObjectKind, MySqlObjects, MySqlResult, MySqlRoutine, MySqlRoutineKind, MySqlServerInfo,
     MySqlSessionError, MySqlSessionStatus, MySqlStructure, MySqlTrigger, Reply, Request, Shared,
     Target, Tracker, KILL_TIMEOUT, METADATA_KILL_GRACE, METADATA_TIMEOUT, MYSQL_MAX_CATALOG_ITEMS,
@@ -240,11 +240,14 @@ impl Worker {
             // between validation and the first write must not be missed.
             let operation_stop = if matches!(
                 &request,
-                Request::GridReview(..) | Request::GridApply(_) | Request::Export { .. }
+                Request::GridReview(..)
+                    | Request::GridApply(_)
+                    | Request::Export { .. }
+                    | Request::SchemaApply(_)
             ) {
                 let (stop, stopped) = watch::channel(false);
-                tracker.stop_apply = Some(stop);
-                Some(stopped)
+                tracker.stop_apply = Some(stop.clone());
+                Some((stop, stopped))
             } else {
                 None
             };
@@ -262,8 +265,21 @@ impl Worker {
             // (and a cancel, through the tracker) stops it instead: the
             // running statement gets `KILL QUERY` and no further one runs,
             // and retirement takes effect once it reports.
-            let outcome = if let Some(stopped) = operation_stop {
-                if let Request::Export {
+            let outcome = if let Some((stop, stopped)) = operation_stop {
+                if let Request::SchemaApply(edit) = request {
+                    let work = self.schema_apply(*edit, stopped);
+                    tokio::pin!(work);
+                    let applied = tokio::select! {
+                        biased;
+                        applied = &mut work => applied,
+                        // Drop the watch read guard before awaiting the executor.
+                        _ = async { retired.wait_for(|retired| *retired).await.map(drop) } => {
+                            stop.send_replace(true);
+                            work.await
+                        }
+                    };
+                    Ok(Reply::SchemaApply(applied))
+                } else if let Request::Export {
                     database,
                     table,
                     sink,
@@ -277,22 +293,6 @@ impl Worker {
                 } else {
                     self.grid(request, stopped, &mut retired).await
                 }
-            } else if let Request::SchemaApply(edit) = request {
-                let (stop, stopped) = watch::channel(false);
-                self.tracker.lock().await.stop_apply = Some(stop.clone());
-                let work = self.schema_apply(*edit, stopped);
-                tokio::pin!(work);
-                let applied = tokio::select! {
-                    biased;
-                    applied = &mut work => applied,
-                    // `watch::Ref` holds a std read guard; drop it before the
-                    // arm awaits `work`, or the spawned task is not `Send`.
-                    _ = async { retired.wait_for(|retired| *retired).await.map(drop) } => {
-                        stop.send_replace(true);
-                        work.await
-                    }
-                };
-                Ok(Reply::SchemaApply(applied))
             } else {
                 tokio::select! {
                     biased;
@@ -308,7 +308,15 @@ impl Worker {
             };
             // A cancel holds this lock while it sends `KILL QUERY`, so the
             // next request cannot start under a kill meant for this one.
-            self.tracker.lock().await.finish(id);
+            let outcome = {
+                let mut tracker = self.tracker.lock().await;
+                tracker.finish(id);
+                if tracker.cancel_state == CancelState::Sending {
+                    Err(Failure::Fatal(UNCONFIRMED_KILL.into()))
+                } else {
+                    outcome
+                }
+            };
             match outcome {
                 Ok(value) => {
                     let _ = reply.send(Ok(value));
@@ -703,7 +711,7 @@ impl Worker {
         audit: AuditDisposition,
         single_read: bool,
     ) -> Result<MySqlResult, Failure> {
-        if self.tracker.lock().await.cancelled {
+        if self.tracker.lock().await.cancel_state != CancelState::Active {
             return Err(Failure::Request(MySqlSessionError::Cancelled));
         }
         // Audited as soon as execution starts: a script that fails part way
@@ -716,18 +724,28 @@ impl Worker {
                 &intent,
             )
             .await;
+            if self.tracker.lock().await.cancel_state != CancelState::Active {
+                return Err(Failure::Request(MySqlSessionError::Cancelled));
+            }
         }
         let started = Instant::now();
         let mut collector = Collector::default();
-        if let Err(error) = stream_into(&mut self.connection, sql, &mut collector).await {
-            let failure = Failure::from_sqlx(error);
+        let result = stream_into(&mut self.connection, sql, &mut collector).await;
+        let runtime = elapsed(started);
+        // Stop targeting this request before DESCRIBE, DATABASE() or restoration
+        // of session settings. A late side connection must leave them alone.
+        let state = {
+            let mut tracker = self.tracker.lock().await;
+            tracker.running = None;
+            tracker.cancel_state
+        };
+        if let Err(failure) = editor_outcome(result, state, single_read) {
             if matches!(failure, Failure::Request(_)) {
                 // The script may have switched databases before failing.
                 self.refresh_database().await?;
             }
             return Err(failure);
         }
-        let runtime = elapsed(started);
         // An empty SELECT carries no row to name its columns; describe it.
         if single_read && !collector.has_columns() {
             if let Ok(described) = self.connection.describe(sql).await {
@@ -759,6 +777,26 @@ impl Worker {
             },
         }
     }
+}
+
+const UNCONFIRMED_KILL: &str =
+    "Could not confirm MySQL cancellation. Check the statement outcome before retrying";
+
+pub(super) fn editor_outcome(
+    result: Result<(), sqlx::Error>,
+    state: CancelState,
+    single_read: bool,
+) -> Result<(), Failure> {
+    if state == CancelState::Sending {
+        return Err(Failure::Fatal(UNCONFIRMED_KILL.into()));
+    }
+    result.map_err(Failure::from_sqlx)?;
+    // SLEEP() can return a normal row on KILL QUERY. Only discard a read
+    // after the server acknowledged the kill. Preserve confirmed writes.
+    if single_read && state == CancelState::Acknowledged {
+        return Err(Failure::Request(MySqlSessionError::Cancelled));
+    }
+    Ok(())
 }
 
 /// The database a script runs in: the document's, else the connection
@@ -856,7 +894,7 @@ impl Failure {
     pub(super) fn from_sqlx(error: sqlx::Error) -> Self {
         if is_fatal(&error) {
             Self::Fatal(message(&error))
-        } else if is_interrupted(&error) {
+        } else if number(&error) == Some(1317) {
             Self::Request(MySqlSessionError::Cancelled)
         } else {
             Self::Request(MySqlSessionError::Database(message(&error)))
@@ -864,22 +902,22 @@ impl Failure {
     }
 }
 
-/// 1317: the statement was stopped by `KILL QUERY`.
-fn is_interrupted(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("1317"))
+/// SQLx's generic code() returns SQLSTATE, not the MySQL error number.
+fn number(error: &sqlx::Error) -> Option<u16> {
+    error
+        .as_database_error()?
+        .try_downcast_ref::<MySqlDatabaseError>()
+        .map(MySqlDatabaseError::number)
 }
 
 /// Transport and protocol failures, and server errors that end the
 /// connection, are fatal. Ordinary statement errors are not.
 pub(super) fn is_fatal(error: &sqlx::Error) -> bool {
     match error {
-        sqlx::Error::Database(error) => {
+        sqlx::Error::Database(_) => {
             // 1053 shutdown in progress, 1927/4031 connection killed or idle
             // timeout, 3169 session killed, 2006/2013 server gone or lost.
-            matches!(
-                error.code().as_deref(),
-                Some("1053" | "1927" | "4031" | "3169" | "2006" | "2013")
-            )
+            matches!(number(error), Some(1053 | 1927 | 4031 | 3169 | 2006 | 2013))
         }
         sqlx::Error::Io(_)
         | sqlx::Error::Tls(_)
@@ -893,10 +931,8 @@ pub(super) fn is_fatal(error: &sqlx::Error) -> bool {
 
 fn message(error: &sqlx::Error) -> String {
     match error {
-        sqlx::Error::Database(error) => match error.code() {
-            Some(code) => format!("{} ({code})", error.message()),
-            None => error.message().to_owned(),
-        },
+        // The driver includes both the MySQL error number and SQLSTATE.
+        sqlx::Error::Database(error) => error.to_string(),
         sqlx::Error::Io(error) => format!("Connection lost: {error}"),
         error => error.to_string(),
     }
@@ -1246,19 +1282,20 @@ pub(super) async fn kill_query(options: &MySqlConnectOptions, thread: u64) -> Re
         return Err(UNKNOWN_THREAD.into());
     }
     let mut connection = options.connect().await.map_err(|error| message(&error))?;
-    let result = kill(&mut connection, thread).await;
+    let result = kill(&mut connection, thread)
+        .await
+        .map_err(|error| message(&error));
     let _ = connection.close().await;
     result
 }
 
 const UNKNOWN_THREAD: &str = "The session's server thread is unknown";
 
-async fn kill(connection: &mut MySqlConnection, thread: u64) -> Result<(), String> {
+async fn kill(connection: &mut MySqlConnection, thread: u64) -> Result<(), sqlx::Error> {
     connection
         .execute(format!("KILL QUERY {thread}").as_str())
         .await
         .map(drop)
-        .map_err(|error| message(&error))
 }
 
 /// Cancels request `id`: withdraws it while queued; while it runs, sends
@@ -1289,11 +1326,23 @@ pub(super) async fn cancel(
     // Connect before taking the lock so the worker is not held up by it.
     let mut connection = options.connect().await.map_err(|error| message(&error))?;
     let result = {
-        let tracker = tracker.lock().await;
-        if tracker.running == Some(id) {
-            kill(&mut connection, thread)
-                .await
-                .map(|()| MySqlCancel::Interrupted)
+        let mut tracker = tracker.lock().await;
+        if tracker.running == Some(id) && tracker.cancel_state == CancelState::Requested {
+            // The outer timeout can drop this future at the await. The worker
+            // must retire the socket if the server may still process the kill.
+            tracker.cancel_state = CancelState::Sending;
+            match kill(&mut connection, thread).await {
+                Ok(()) => {
+                    tracker.cancel_state = CancelState::Acknowledged;
+                    Ok(MySqlCancel::Interrupted)
+                }
+                Err(error) => {
+                    if matches!(error, sqlx::Error::Database(_)) {
+                        tracker.cancel_state = CancelState::Requested;
+                    }
+                    Err(message(&error))
+                }
+            }
         } else {
             Ok(MySqlCancel::Finished)
         }

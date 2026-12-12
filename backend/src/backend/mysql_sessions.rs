@@ -314,11 +314,21 @@ struct Tracker {
     /// Queued ids; `true` once cancelled.
     queued: HashMap<u64, bool>,
     running: Option<u64>,
-    /// A kill during preflight must not be followed by the user's statement.
-    cancelled: bool,
+    cancel_state: CancelState,
     /// Schema, grid and export requests also need cancellation between
     /// commands or while waiting for a file writer.
     stop_apply: Option<watch::Sender<bool>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CancelState {
+    #[default]
+    Active,
+    /// The request must not start user SQL after preflight.
+    Requested,
+    /// A lost reply can leave a late KILL targeting the next request.
+    Sending,
+    Acknowledged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,7 +354,7 @@ impl Tracker {
             return false;
         }
         self.running = Some(id);
-        self.cancelled = false;
+        self.cancel_state = CancelState::Active;
         true
     }
 
@@ -361,7 +371,9 @@ impl Tracker {
             *cancelled = true;
             Target::Queued
         } else if self.running == Some(id) {
-            self.cancelled = true;
+            if self.cancel_state == CancelState::Active {
+                self.cancel_state = CancelState::Requested;
+            }
             Target::Running
         } else {
             Target::Idle
