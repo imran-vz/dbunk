@@ -3,7 +3,7 @@
 mod storage;
 mod types;
 use super::Backend;
-use std::sync::Arc;
+
 pub use types::*;
 
 impl Backend {
@@ -19,9 +19,9 @@ impl Backend {
         if !types::connection_valid(&connection_id) {
             return Err(SafetyAuditError::InvalidRequest);
         }
-        let owner = Arc::downgrade(&self.0);
+        let owner = self.0.audit_owner;
         if let Some(cursor) = &cursor {
-            if !cursor.owner.ptr_eq(&owner) || cursor.connection_id != connection_id {
+            if cursor.owner != owner || cursor.connection_id != connection_id {
                 return Err(SafetyAuditError::ForeignCursor);
             }
             if cursor.checked_heap_bytes().is_none() {

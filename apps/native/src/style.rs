@@ -353,6 +353,8 @@ pub fn engine_badge(engine: &str) -> (&'static str, u32) {
         "ClickHouse" => ("CH", 0xf4d03f),
         "Redis" => ("RD", 0xe5534b),
         "SQLite" => ("SQ", 0x8bb8a8),
+        "SQL Server" => ("MS", 0xe88a80),
+        "Cassandra" => ("CA", 0x79c0ff),
         _ => ("DB", 0x8a929c),
     }
 }

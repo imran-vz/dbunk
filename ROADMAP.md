@@ -1,14 +1,14 @@
 # Roadmap
 
-## North star
+## Native adapter coverage
 
-**DBeaver–Postgres parity.** Postgres is dbunk's flagship engine. Until a Postgres user can stop reaching for DBeaver, no other engine work takes priority over closing this gap.
+The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-ClickHouse and Redis remain supported in their current shape; new feature investments funnel into Postgres first and then propagate to the other engines where the engine-policy abstraction allows.
+SQL Server and Cassandra now have native sessions, catalogs, read-only browsing and statement execution. The main workflow gaps are visual edits, schema changes, data transfer and administration. Redis still needs slot-aware routing and cluster-wide scans. ClickHouse needs native TCP support. MySQL needs independent TLS hostname verification over SSH. SQLite needs encrypted file support. PostgreSQL still leads on editing and administration.
 
----
+## Historical PostgreSQL baseline
 
-## Where we are today (Postgres baseline)
+Some entries below refer to the retired React app. Use the native inventory and the GPUI source to check current availability.
 
 What already works:
 
@@ -152,8 +152,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
 - **Cross-tab DB switching cascade** — key tabs still open on the
   connection's default DB; re-key open key tabs or reuse the scan session's
   connection.
-- **Sentinel discovery + Cluster awareness** — form changes, dispatch
-  routing, slot-aware command routing.
+- **Redis topology**. Sentinel discovery works on connect. Add separate Sentinel credentials, failover handling, slot-aware command routing and cluster-wide scans.
 - **Module viewers** — RediSearch, RedisTimeSeries, RedisBloom.
 - **Advanced tab kinds** — Transaction Builder, Lua / Redis Functions
   scripting, MONITOR capture; parameter substitution for saved commands;

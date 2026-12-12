@@ -1,6 +1,5 @@
-use super::super::Inner;
 use serde::{Deserialize, Serialize};
-use std::{fmt, mem::size_of, sync::Weak};
+use std::{fmt, mem::size_of};
 
 pub const MAX_AUDIT_PAGE_ROWS: usize = 100;
 pub const MAX_AUDIT_PAGE_BYTES: usize = 256 * 1024;
@@ -44,7 +43,7 @@ pub enum SafetyAuditLimit {
 /// Opaque in-memory continuation. It cannot be restored or forged from JSON.
 #[derive(Clone)]
 pub struct SafetyAuditCursor {
-    pub(super) owner: Weak<Inner>,
+    pub(super) owner: uuid::Uuid,
     pub(super) connection_id: String,
     pub(super) occurred_at: String,
     pub(super) id: i64,
@@ -67,7 +66,6 @@ impl SafetyAuditCursor {
             return None;
         }
         let bytes = size_of::<Self>()
-            .checked_add(size_of::<Inner>())?
             .checked_add(self.connection_id.capacity())?
             .checked_add(self.occurred_at.capacity())?;
         (bytes <= MAX_AUDIT_CURSOR_BYTES).then_some(bytes)

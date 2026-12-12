@@ -9,15 +9,24 @@ use super::connection::{effective_port, redis_err};
 
 pub(super) fn host(connection: &RedisStoredConnection) -> &str {
     let host = connection.host.trim();
-    host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host)
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo, String> {
+    if connection.options.redis_sentinel.is_some() {
+        return Err("A Sentinel service must be resolved before Redis authentication".into());
+    }
     let host = host(connection);
     if host.is_empty() {
         return Err("Redis host is required".into());
     }
-    transport::validate_material(&connection.options, connection.use_tls, connection.verify_tls_cert)?;
+    transport::validate_material(
+        &connection.options,
+        connection.use_tls,
+        connection.verify_tls_cert,
+    )?;
     let port = effective_port(connection);
     let addr = if connection.use_tls {
         ConnectionAddr::TcpTls {
@@ -30,14 +39,19 @@ pub(crate) fn info(connection: &RedisStoredConnection) -> Result<ConnectionInfo,
         ConnectionAddr::Tcp(host.into(), port)
     };
     let password = (!connection.password.is_empty()).then(|| connection.password.clone());
-    let username = (password.is_some() && !connection.user.is_empty()).then(|| connection.user.clone());
+    let username =
+        (password.is_some() && !connection.user.is_empty()).then(|| connection.user.clone());
     Ok(ConnectionInfo {
         addr,
         redis: RedisConnectionInfo {
             username,
             password,
             db: i64::from(connection.db_number),
-            ..Default::default()
+            protocol: if connection.options.redis_resp3 {
+                redis::ProtocolVersion::RESP3
+            } else {
+                redis::ProtocolVersion::RESP2
+            },
         },
     })
 }
@@ -65,28 +79,57 @@ pub(crate) struct VerifiedTls {
 impl VerifiedTls {
     pub(crate) async fn prepare(stored: &RedisStoredConnection) -> Result<Option<Self>, String> {
         let info = info(stored)?;
-        let redis::ConnectionAddr::TcpTls { host, port, insecure: false, .. } = info.addr else {
+        let redis::ConnectionAddr::TcpTls {
+            host,
+            port,
+            insecure: false,
+            ..
+        } = info.addr
+        else {
             if stored.options.server_name.is_some() {
                 return Err("Redis server name requires verified TLS".into());
             }
             return Ok(None);
         };
         let options = stored.options.clone();
-        let name = options.server_name.as_deref().or(options.tunnel_server_name.as_deref()).unwrap_or(&host);
-        let name = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(name).to_owned();
+        let name = options
+            .server_name
+            .as_deref()
+            .or(options.tunnel_server_name.as_deref())
+            .unwrap_or(&host);
+        let name = name
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(name)
+            .to_owned();
         let server_name = rustls::pki_types::ServerName::try_from(name.clone())
             .map_err(|_| "Invalid Redis TLS server name".to_string())?;
-        let config = tokio::task::spawn_blocking(move || crate::dispatch::transport::verified_config(&name, &options))
-            .await.map_err(|_| "Loading Redis TLS material failed".to_string())??;
-        Ok(Some(Self { connector: config.into(), server_name, host, port, auth: info.redis }))
+        let config = tokio::task::spawn_blocking(move || {
+            crate::dispatch::transport::verified_config(&name, &options)
+        })
+        .await
+        .map_err(|_| "Loading Redis TLS material failed".to_string())??;
+        Ok(Some(Self {
+            connector: config.into(),
+            server_name,
+            host,
+            port,
+            auth: info.redis,
+        }))
     }
 
     pub(super) async fn connect(&self) -> Result<(MultiplexedConnection, Driver), String> {
-        let socket = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await
+        let socket = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
+            .await
             .map_err(|error| format!("Redis connection failed: {error}"))?;
-        let stream = self.connector.connect(self.server_name.clone(), socket).await
+        let stream = self
+            .connector
+            .connect(self.server_name.clone(), socket)
+            .await
             .map_err(|error| format!("Redis TLS handshake failed: {error}"))?;
-        let (connection, driver) = MultiplexedConnection::new(&self.auth, stream).await.map_err(redis_err)?;
+        let (connection, driver) = MultiplexedConnection::new(&self.auth, stream)
+            .await
+            .map_err(redis_err)?;
         Ok((connection, Driver(tokio::spawn(driver))))
     }
 }
@@ -96,17 +139,24 @@ impl VerifiedTls {
 pub(super) async fn open(connection: &RedisStoredConnection) -> Result<Client, String> {
     let info = info(connection)?;
     let options = &connection.options;
-    if connection.use_tls && connection.verify_tls_cert
+    if connection.use_tls
+        && connection.verify_tls_cert
         && (options.server_name.is_some() || options.tunnel_server_name.is_some())
     {
-        return Err("This Redis operation requires a native session to verify the remote TLS name".into());
+        return Err(
+            "This Redis operation requires a native session to verify the remote TLS name".into(),
+        );
     }
     if !transport::has_material(options) {
         return Client::open(info).map_err(redis_err);
     }
     let options = options.clone();
     tokio::task::spawn_blocking(move || {
-        let root_cert = options.ca_path.as_deref().map(transport::read_certificates).transpose()?;
+        let root_cert = options
+            .ca_path
+            .as_deref()
+            .map(transport::read_certificates)
+            .transpose()?;
         let client_tls = match (options.client_cert, options.client_key) {
             (Some(cert), Some(key)) => Some(redis::ClientTlsConfig {
                 client_cert: transport::read_certificates(&cert)?,
@@ -114,9 +164,17 @@ pub(super) async fn open(connection: &RedisStoredConnection) -> Result<Client, S
             }),
             _ => None, // info() has already refused incomplete pairs.
         };
-        Client::build_with_tls(info, redis::TlsCertificates { client_tls, root_cert })
-            .map_err(|_| "Invalid Redis TLS material".to_string())
-    }).await.map_err(|_| "Loading Redis TLS material failed".to_string())?
+        Client::build_with_tls(
+            info,
+            redis::TlsCertificates {
+                client_tls,
+                root_cert,
+            },
+        )
+        .map_err(|_| "Invalid Redis TLS material".to_string())
+    })
+    .await
+    .map_err(|_| "Loading Redis TLS material failed".to_string())?
 }
 
 #[cfg(test)]
@@ -169,7 +227,11 @@ mod tests {
     #[tokio::test]
     async fn tls_material_cannot_be_silently_ignored() {
         let mut stored = base();
-        let path = |name| crate::postgres::tls::testdata(name).to_string_lossy().into_owned();
+        let path = |name| {
+            crate::postgres::tls::testdata(name)
+                .to_string_lossy()
+                .into_owned()
+        };
         stored.options.ca_path = Some(path("ca.pem"));
         assert!(open(&stored).await.is_err());
         stored.use_tls = true;
@@ -180,8 +242,13 @@ mod tests {
         assert!(open(&stored).await.is_err());
         stored.options.client_key = Some(path("client-key.pem"));
         let client = open(&stored).await.unwrap();
-        assert!(matches!(client.get_connection_info().addr,
-            ConnectionAddr::TcpTls { insecure: false, tls_params: Some(_), .. }
+        assert!(matches!(
+            client.get_connection_info().addr,
+            ConnectionAddr::TcpTls {
+                insecure: false,
+                tls_params: Some(_),
+                ..
+            }
         ));
     }
 }

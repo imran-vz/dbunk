@@ -286,6 +286,7 @@ mod tests {
 
     fn sqlite_connection(id: &str, name: &str) -> StoredConnection {
         StoredConnection::SQLite(crate::SqliteStoredConnection {
+            options: Default::default(),
             id: id.into(),
             name: name.into(),
             database: "/tmp/local.db".into(),

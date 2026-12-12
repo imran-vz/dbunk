@@ -364,9 +364,10 @@ async fn connect(
         .filename(&stored.database)
         .create_if_missing(false)
         .read_only(stored.read_only)
-        .busy_timeout(crate::dispatch::transport::busy_timeout(&stored.options).map_err(|_| TableSeedError::UnsupportedTarget)?)
         .foreign_keys(true)
         .statement_cache_capacity(16);
+    let options = crate::dispatch::transport::sqlite_options(options, &stored.options)
+        .map_err(|_| TableSeedError::UnsupportedTarget)?;
     let mut connection = SqliteConnection::connect_with(&options)
         .await
         .map_err(|e| sqlx_failure(&e))?;

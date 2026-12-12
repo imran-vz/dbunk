@@ -399,6 +399,40 @@ async fn connect_options_apply_defaults_and_leave_server_session_settings_alone(
 }
 
 #[tokio::test]
+async fn mysql_socket_and_text_settings_are_checked_before_connecting() {
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.options.mysql_socket = Some("/var/run/mysql.sock".into());
+    mysql.options.mysql_collation = Some("UTF8MB3_BIN".into());
+    mysql.options.mysql_time_zone = Some("Asia/Kolkata".into());
+    let options = connect_options(&mysql).await.unwrap();
+    assert_eq!(
+        options.get_socket().unwrap().as_path(),
+        std::path::Path::new("/var/run/mysql.sock")
+    );
+    assert_eq!(options.get_charset(), "utf8");
+    assert_eq!(options.get_collation(), Some("utf8_bin"));
+    mysql.ssh_tunnel.enabled = true;
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.ssh_tunnel.enabled = false;
+    mysql.options.mysql_socket = Some("relative.sock".into());
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.mysql_socket = None;
+    mysql.options.mysql_charset = Some("utf8mb4".into());
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.mysql_collation = Some("utf8mb4_bin;".into());
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.mysql_collation = None;
+    for bad_zone in ["UTC'", "UTC\\", "UTC; SELECT 1", "UTC\n"] {
+        mysql.options.mysql_time_zone = Some(bad_zone.into());
+        assert!(connect_options(&mysql).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn strict_modes_override_legacy_flag_and_refuse_unusable_material() {
     use crate::MySqlTlsMode;
     let StoredConnection::MySQL(mut mysql) =
@@ -408,17 +442,30 @@ async fn strict_modes_override_legacy_flag_and_refuse_unusable_material() {
     };
     mysql.ssl = false;
     mysql.options.mysql_tls = Some(MySqlTlsMode::Required);
-    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::Required));
-    let path = |name| crate::postgres::tls::testdata(name).to_string_lossy().into_owned();
+    assert!(matches!(
+        connect_options(&mysql).await.unwrap().get_ssl_mode(),
+        MySqlSslMode::Required
+    ));
+    let path = |name| {
+        crate::postgres::tls::testdata(name)
+            .to_string_lossy()
+            .into_owned()
+    };
     mysql.options.ca_path = Some(path("ca.pem"));
     assert!(connect_options(&mysql).await.is_err());
     mysql.options.mysql_tls = Some(MySqlTlsMode::VerifyCa);
-    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::VerifyCa));
+    assert!(matches!(
+        connect_options(&mysql).await.unwrap().get_ssl_mode(),
+        MySqlSslMode::VerifyCa
+    ));
     mysql.options.client_cert = Some(path("client.pem"));
     assert!(connect_options(&mysql).await.is_err());
     mysql.options.client_key = Some(path("client-key.pem"));
     mysql.options.mysql_tls = Some(MySqlTlsMode::VerifyIdentity);
-    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::VerifyIdentity));
+    assert!(matches!(
+        connect_options(&mysql).await.unwrap().get_ssl_mode(),
+        MySqlSslMode::VerifyIdentity
+    ));
 }
 
 #[test]

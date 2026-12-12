@@ -12,6 +12,7 @@
 
 pub mod capabilities;
 pub mod cli;
+pub(crate) mod client;
 pub mod connection;
 pub mod console_policy;
 pub mod destructive_commands;
@@ -20,5 +21,7 @@ pub mod key_ops;
 pub mod keyspace;
 pub mod pubsub;
 pub mod server_info;
-pub(crate) mod client;
+pub(crate) mod topology;
 pub mod value;
+
+pub(crate) use topology::validate_topology;

@@ -692,6 +692,7 @@ fn record(id: &str, settings: Option<DevelopmentEngineConnection>) -> Developmen
 #[test]
 fn policy_resolves_mysql_and_sqlite_records() {
     let mysql = DevelopmentEngineConnection::MySQL(DevelopmentMySqlConnection {
+        options: Default::default(),
         name: "my".into(),
         host: "localhost".into(),
         port: 3306,
@@ -704,6 +705,7 @@ fn policy_resolves_mysql_and_sqlite_records() {
         ssh_tunnel: None,
     });
     let sqlite = DevelopmentEngineConnection::SQLite(DevelopmentSqliteConnection {
+        options: Default::default(),
         name: "lite".into(),
         path: "/tmp/app.db".into(),
         environment: DevelopmentEnvironment::Development,

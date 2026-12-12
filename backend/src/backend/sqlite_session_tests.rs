@@ -556,18 +556,35 @@ async fn saved_pragmas_apply_before_the_first_statement() {
     let path = fixture(&dir).await;
     let settings = crate::AdapterOptions {
         busy_timeout_ms: Some(37),
+        sqlite_cache_kib: Some(384),
+        sqlite_mmap_bytes: Some(65536),
         foreign_keys: Some(true),
         ..Default::default()
     };
     let session = SqliteSession::open_with_options(
-        config(&path, policy(Environment::Development, SafeMode::Inherit, false)),
+        config(
+            &path,
+            policy(Environment::Development, SafeMode::Inherit, false),
+        ),
         &settings,
-    ).await.unwrap();
-    let error = session.execute(session.ticket(), "INSERT INTO books (author_id) VALUES (99)".into(), false)
-        .await.unwrap_err();
+    )
+    .await
+    .unwrap();
+    let error = session
+        .execute(
+            session.ticket(),
+            "INSERT INTO books (author_id) VALUES (99)".into(),
+            false,
+        )
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
     let (sets, _) = completed(run(&session, "PRAGMA busy_timeout").await);
     assert_eq!(sets[0].rows[0][0].as_deref(), Some("37"));
+    let (sets, _) = completed(run(&session, "PRAGMA cache_size").await);
+    assert_eq!(sets[0].rows[0][0].as_deref(), Some("-384"));
+    let (sets, _) = completed(run(&session, "PRAGMA mmap_size").await);
+    assert_eq!(sets[0].rows[0][0].as_deref(), Some("65536"));
     session.close(DEADLINE).await.unwrap();
 }
 

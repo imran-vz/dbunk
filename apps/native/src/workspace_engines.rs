@@ -37,7 +37,7 @@ type Closing = BoxFuture<'static, Result<(), String>>;
 pub(super) enum EngineSurface {
     Redis(Entity<RedisWorkspace>),
     Sqlite(Entity<SqliteWorkspace>),
-    ClickHouse(Entity<ClickHouseWorkspace>),
+    Tabular(Entity<ClickHouseWorkspace>, &'static str),
     MySql(Entity<MySqlLane>),
 }
 
@@ -61,6 +61,8 @@ pub(super) fn surface_connection(connection: &DevelopmentConnection) -> bool {
             Some(
                 DevelopmentEngineConnection::Redis(_)
                     | DevelopmentEngineConnection::SQLite(_)
+                    | DevelopmentEngineConnection::SqlServer(_)
+                    | DevelopmentEngineConnection::Cassandra(_)
                     | DevelopmentEngineConnection::ClickHouse(_)
                     | DevelopmentEngineConnection::MySQL(_)
             )
@@ -185,7 +187,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.read(cx).phase(),
             Self::Sqlite(view) => view.read(cx).phase(),
-            Self::ClickHouse(view) => view.read(cx).phase(cx),
+            Self::Tabular(view, _) => view.read(cx).phase(cx),
             Self::MySql(view) => view.read(cx).phase(),
         }
     }
@@ -195,7 +197,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.update(cx, |view, cx| view.connect(cx)),
             Self::Sqlite(view) => view.update(cx, |view, cx| view.connect(window, cx)),
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.connect(cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.connect(cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.connect(window, cx)),
         }
     }
@@ -218,7 +220,7 @@ impl EngineSurface {
                 let session = view.update(cx, |view, cx| view.take_session(cx))?;
                 Box::pin(async move { session.close(CLOSE_DEADLINE).await })
             }
-            Self::ClickHouse(view) => {
+            Self::Tabular(view, _) => {
                 let session = view.update(cx, |view, cx| view.disconnect(cx))?;
                 Box::pin(async move {
                     session.close().await;
@@ -240,7 +242,7 @@ impl EngineSurface {
         match self {
             // Retained result bytes are shared with the workspace budget.
             Self::Sqlite(view) => view.update(cx, |view, cx| view.release_all(cx)),
-            Self::Redis(_) | Self::ClickHouse(_) | Self::MySql(_) => {}
+            Self::Redis(_) | Self::Tabular(..) | Self::MySql(_) => {}
         }
     }
 
@@ -248,7 +250,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.read(cx).tabs(),
             Self::Sqlite(view) => view.read(cx).tabs(cx),
-            Self::ClickHouse(view) => view.read(cx).tabs(cx),
+            Self::Tabular(view, _) => view.read(cx).tabs(cx),
             Self::MySql(view) => view.read(cx).tabs(),
         }
     }
@@ -257,7 +259,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.read(cx).owns_tab(id),
             Self::Sqlite(view) => view.read(cx).owns_tab(id),
-            Self::ClickHouse(view) => view.read(cx).owns_tab(id),
+            Self::Tabular(view, _) => view.read(cx).owns_tab(id),
             Self::MySql(view) => view.read(cx).has_tab(id),
         }
     }
@@ -266,7 +268,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.update(cx, |view, cx| view.select_tab_id(id, window, cx)),
             Self::Sqlite(view) => view.update(cx, |view, cx| view.select_tab(id, window, cx)),
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.select_tab(id, window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.select_tab(id, window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.select_tab(id, window, cx)),
         }
     }
@@ -277,7 +279,7 @@ impl EngineSurface {
             Self::Sqlite(view) => {
                 view.update(cx, |view, cx| view.close_tab(id, window, cx));
             }
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.close_tab(id, window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.close_tab(id, window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.close_tab(id, window, cx)),
         }
     }
@@ -287,7 +289,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.update(cx, |view, cx| view.show_console(window, cx)),
             Self::Sqlite(view) => view.update(cx, |view, cx| view.new_query(window, cx)),
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.new_query(window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.new_query(window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.new_query(window, cx)),
         }
     }
@@ -298,7 +300,7 @@ impl EngineSurface {
             Self::Sqlite(view) => {
                 view.update(cx, |view, cx| view.close_active(window, cx));
             }
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.close_active(window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.close_active(window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.close_active(window, cx)),
         }
     }
@@ -309,7 +311,7 @@ impl EngineSurface {
             Self::Sqlite(view) => {
                 view.update(cx, |view, cx| view.select_next(!forward, window, cx))
             }
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.cycle(forward, window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.cycle(forward, window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.cycle(forward, window, cx)),
         }
     }
@@ -319,7 +321,7 @@ impl EngineSurface {
         match self {
             Self::Redis(_) => "Redis",
             Self::Sqlite(_) => "SQLite",
-            Self::ClickHouse(_) => "ClickHouse",
+            Self::Tabular(_, engine) => engine,
             Self::MySql(_) => "MySQL",
         }
     }
@@ -329,7 +331,7 @@ impl EngineSurface {
     pub(super) fn can_clear(&self) -> bool {
         matches!(
             self,
-            Self::Redis(_) | Self::ClickHouse(_) | Self::Sqlite(_) | Self::MySql(_)
+            Self::Redis(_) | Self::Tabular(..) | Self::Sqlite(_) | Self::MySql(_)
         )
     }
 
@@ -338,7 +340,7 @@ impl EngineSurface {
     fn clear(&self, window: &mut Window, cx: &mut App) -> bool {
         match self {
             Self::Redis(view) => view.update(cx, |view, cx| view.clear_console(window, cx)),
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.clear_results(cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.clear_results(cx)),
             Self::Sqlite(view) => view.update(cx, |view, cx| view.clear_results(cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.clear_results(cx)),
         }
@@ -359,7 +361,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.update(cx, |view, cx| view.focus_active(window, cx)),
             Self::Sqlite(view) => view.update(cx, |view, cx| view.focus_active(window, cx)),
-            Self::ClickHouse(view) => view.update(cx, |view, cx| view.focus_active(window, cx)),
+            Self::Tabular(view, _) => view.update(cx, |view, cx| view.focus_active(window, cx)),
             Self::MySql(view) => view.update(cx, |view, cx| view.focus_active(window, cx)),
         }
     }
@@ -369,7 +371,7 @@ impl EngineSurface {
         match self {
             Self::Redis(view) => view.clone().into(),
             Self::Sqlite(view) => view.clone().into(),
-            Self::ClickHouse(view) => view.clone().into(),
+            Self::Tabular(view, _) => view.clone().into(),
             Self::MySql(view) => view.clone().into(),
         }
     }
@@ -517,12 +519,18 @@ impl Workspace {
                 );
                 (EngineSurface::Sqlite(view), tree, watch)
             }
-            Some(DevelopmentEngineConnection::ClickHouse(_)) => {
-                let view = cx
-                    .new(|cx| ClickHouseWorkspace::new(host, id.to_owned(), retained, window, cx));
+            Some(
+                settings @ (DevelopmentEngineConnection::ClickHouse(_)
+                | DevelopmentEngineConnection::SqlServer(_)
+                | DevelopmentEngineConnection::Cassandra(_)),
+            ) => {
+                let engine = settings.engine();
+                let view = cx.new(|cx| {
+                    ClickHouseWorkspace::new(host, id.to_owned(), engine, retained, window, cx)
+                });
                 let tree = view.read(cx).tree().into();
                 let watch = watch(&view, id, |ClickHouseEvent::Latency(ms)| Some(*ms), cx);
-                (EngineSurface::ClickHouse(view), tree, watch)
+                (EngineSurface::Tabular(view, engine), tree, watch)
             }
             Some(DevelopmentEngineConnection::MySQL(_)) => {
                 let view = cx.new(|cx| MySqlLane::new(host, id.to_owned(), window, cx));
@@ -753,6 +761,7 @@ pub(super) mod tests {
             "SQLite",
             Some(DevelopmentEngineConnection::SQLite(
                 DevelopmentSqliteConnection {
+                    options: Default::default(),
                     name: "local".into(),
                     path: path.into(),
                     environment: ENV,
@@ -768,6 +777,7 @@ pub(super) mod tests {
             "Redis",
             Some(DevelopmentEngineConnection::Redis(
                 DevelopmentRedisConnection {
+                    options: Default::default(),
                     name: "cache".into(),
                     host: host.into(),
                     port: 6379,
@@ -789,6 +799,7 @@ pub(super) mod tests {
             "ClickHouse",
             Some(DevelopmentEngineConnection::ClickHouse(
                 DevelopmentClickHouseConnection {
+                    options: Default::default(),
                     name: "events".into(),
                     host: host.into(),
                     port: 8123,
@@ -810,6 +821,7 @@ pub(super) mod tests {
             "MySQL",
             Some(DevelopmentEngineConnection::MySQL(
                 DevelopmentMySqlConnection {
+                    options: Default::default(),
                     name: "shop".into(),
                     host: host.into(),
                     port: 3306,

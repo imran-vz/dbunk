@@ -29,6 +29,9 @@ pub(crate) enum DatabaseEngine {
     SQLite,
     #[serde(rename = "Redis")]
     Redis,
+    #[serde(rename = "SQL Server")]
+    SqlServer,
+    Cassandra,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,8 @@ pub(crate) struct ConnectionPolicy {
 pub(crate) enum StorageClass {
     Relational,
     KeyValue,
+    /// TDS and CQL have dedicated native drivers outside the SQLx dispatcher.
+    NativeSession,
 }
 
 impl DatabaseEngine {
@@ -131,6 +136,7 @@ impl DatabaseEngine {
                 StorageClass::Relational
             }
             Self::Redis => StorageClass::KeyValue,
+            Self::SqlServer | Self::Cassandra => StorageClass::NativeSession,
         }
     }
 }
@@ -429,6 +435,72 @@ pub(crate) struct TestBastionResult {
     pub latency_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MySqlTlsMode {
+    Disabled,
+    Preferred,
+    Required,
+    VerifyCa,
+    VerifyIdentity,
+}
+
+/// Additional driver settings. The connection's engine determines the valid
+/// subset. Secrets live exclusively in the credential store.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdapterOptions {
+    pub ca_path: Option<String>,
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
+    pub mysql_tls: Option<MySqlTlsMode>,
+    pub mysql_socket: Option<String>,
+    pub mysql_charset: Option<String>,
+    pub mysql_collation: Option<String>,
+    pub mysql_time_zone: Option<String>,
+    pub sqlite_cache_kib: Option<u32>,
+    pub sqlite_mmap_bytes: Option<u32>,
+    pub max_threads: Option<u32>,
+    pub max_execution_time: Option<u32>,
+    pub max_memory_usage: Option<u64>,
+    pub busy_timeout_ms: Option<u32>,
+    pub foreign_keys: Option<bool>,
+    pub local_dc: Option<String>,
+    pub consistency: Option<String>,
+    pub serial_consistency: Option<String>,
+    pub compression: Option<String>,
+    pub aad_token: bool,
+    pub redis_sentinel: Option<String>,
+    pub redis_resp3: bool,
+    pub server_name: Option<String>,
+    #[serde(skip)]
+    pub tunnel_server_name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteStoredConnection {
+    pub id: String,
+    pub name: String,
+    pub database: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    #[serde(skip)]
+    pub password: String,
+    pub role: String,
+    pub environment: Environment,
+    pub safe_mode: SafeMode,
+    pub read_only: bool,
+    pub last_activity_at: Option<String>,
+    #[serde(flatten)]
+    pub organization: ConnectionOrganization,
+    pub use_tls: bool,
+    pub verify_tls_cert: bool,
+    pub options: AdapterOptions,
+    pub ssh_tunnel: SshTunnelConfig,
+}
+
 /// `StoredConnection` is a per-engine tagged union — the backend's
 /// counterpart to the frontend's `Connection` discriminated union
 /// (see ADR-0002). Each variant carries exactly the fields its engine
@@ -453,6 +525,9 @@ pub(crate) enum StoredConnection {
     SQLite(SqliteStoredConnection),
     ClickHouse(ClickHouseStoredConnection),
     Redis(RedisStoredConnection),
+    #[serde(rename = "SQL Server")]
+    SqlServer(RemoteStoredConnection),
+    Cassandra(RemoteStoredConnection),
 }
 
 /// Organization metadata shared by every stored-connection variant
@@ -669,6 +744,12 @@ pub(crate) struct PgTlsOptions {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PgDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_timeout_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_timeout_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_in_transaction_timeout_ms: Option<u32>,
@@ -685,6 +766,8 @@ pub(crate) struct PgDriverOptions {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MySqlStoredConnection {
+    #[serde(default)]
+    pub options: AdapterOptions,
     pub id: String,
     pub name: String,
     pub database: String,
@@ -713,6 +796,8 @@ pub(crate) struct MySqlStoredConnection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SqliteStoredConnection {
+    #[serde(default)]
+    pub options: AdapterOptions,
     pub id: String,
     pub name: String,
     /// File path to the SQLite database (or `:memory:`).
@@ -745,6 +830,8 @@ pub(crate) struct SqliteStoredConnection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClickHouseStoredConnection {
+    #[serde(default)]
+    pub options: AdapterOptions,
     pub id: String,
     pub name: String,
     pub database: String,
@@ -779,6 +866,8 @@ pub(crate) struct ClickHouseStoredConnection {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RedisStoredConnection {
+    #[serde(default)]
+    pub options: AdapterOptions,
     pub id: String,
     pub name: String,
     /// Frontend sends this as `""` for Redis; Redis uses `db_number`
@@ -824,6 +913,17 @@ fn default_true() -> bool {
 }
 
 impl StoredConnection {
+    pub(crate) fn adapter_options(&self) -> Option<&AdapterOptions> {
+        match self {
+            Self::PostgreSQL(_) => None,
+            Self::MySQL(c) => Some(&c.options),
+            Self::SQLite(c) => Some(&c.options),
+            Self::Redis(c) => Some(&c.options),
+            Self::ClickHouse(c) => Some(&c.options),
+            Self::SqlServer(c) | Self::Cassandra(c) => Some(&c.options),
+        }
+    }
+
     pub fn engine(&self) -> DatabaseEngine {
         match self {
             Self::PostgreSQL(_) => DatabaseEngine::PostgreSQL,
@@ -831,6 +931,8 @@ impl StoredConnection {
             Self::SQLite(_) => DatabaseEngine::SQLite,
             Self::ClickHouse(_) => DatabaseEngine::ClickHouse,
             Self::Redis(_) => DatabaseEngine::Redis,
+            Self::SqlServer(_) => DatabaseEngine::SqlServer,
+            Self::Cassandra(_) => DatabaseEngine::Cassandra,
         }
     }
 
@@ -840,6 +942,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.id,
             Self::SQLite(c) => &c.id,
             Self::ClickHouse(c) => &c.id,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.id,
             Self::Redis(c) => &c.id,
         }
     }
@@ -850,6 +953,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.name,
             Self::SQLite(c) => &c.name,
             Self::ClickHouse(c) => &c.name,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.name,
             Self::Redis(c) => &c.name,
         }
     }
@@ -860,6 +964,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.database,
             Self::SQLite(c) => &c.database,
             Self::ClickHouse(c) => &c.database,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.database,
             Self::Redis(c) => &c.database,
         }
     }
@@ -870,6 +975,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.host,
             Self::SQLite(c) => &c.host,
             Self::ClickHouse(c) => &c.host,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.host,
             Self::Redis(c) => &c.host,
         }
     }
@@ -880,6 +986,7 @@ impl StoredConnection {
             Self::MySQL(c) => c.port,
             Self::SQLite(c) => c.port,
             Self::ClickHouse(c) => c.port,
+            Self::SqlServer(c) | Self::Cassandra(c) => c.port,
             Self::Redis(c) => c.port,
         }
     }
@@ -905,6 +1012,20 @@ impl StoredConnection {
                     c.port
                 }
             }
+            Self::SqlServer(c) => {
+                if c.port == 0 {
+                    1433
+                } else {
+                    c.port
+                }
+            }
+            Self::Cassandra(c) => {
+                if c.port == 0 {
+                    9042
+                } else {
+                    c.port
+                }
+            }
             Self::Redis(c) => {
                 if c.port == 0 {
                     6379
@@ -922,6 +1043,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.user,
             Self::SQLite(c) => &c.user,
             Self::ClickHouse(c) => &c.user,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.user,
             Self::Redis(c) => &c.user,
         }
     }
@@ -932,6 +1054,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.password,
             Self::SQLite(c) => &c.password,
             Self::ClickHouse(c) => &c.password,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.password,
             Self::Redis(c) => &c.password,
         }
     }
@@ -942,6 +1065,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.role,
             Self::SQLite(c) => &c.role,
             Self::ClickHouse(c) => &c.role,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.role,
             Self::Redis(c) => &c.role,
         }
     }
@@ -965,6 +1089,7 @@ impl StoredConnection {
             Self::MySQL(c) => reset!(c),
             Self::SQLite(c) => reset!(c),
             Self::ClickHouse(c) => reset!(c),
+            Self::SqlServer(c) | Self::Cassandra(c) => reset!(c),
             Self::Redis(c) => reset!(c),
         }
         copy.organization_mut().is_favorite = false;
@@ -977,6 +1102,7 @@ impl StoredConnection {
             Self::MySQL(c) => &c.organization,
             Self::SQLite(c) => &c.organization,
             Self::ClickHouse(c) => &c.organization,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.organization,
             Self::Redis(c) => &c.organization,
         }
     }
@@ -987,6 +1113,7 @@ impl StoredConnection {
             Self::MySQL(c) => &mut c.organization,
             Self::SQLite(c) => &mut c.organization,
             Self::ClickHouse(c) => &mut c.organization,
+            Self::SqlServer(c) | Self::Cassandra(c) => &mut c.organization,
             Self::Redis(c) => &mut c.organization,
         }
     }
@@ -1025,6 +1152,11 @@ impl StoredConnection {
                 safe_mode: c.safe_mode,
                 read_only: c.read_only,
             },
+            Self::SqlServer(c) | Self::Cassandra(c) => ConnectionPolicy {
+                environment: c.environment,
+                safe_mode: c.safe_mode,
+                read_only: c.read_only,
+            },
             Self::Redis(c) => ConnectionPolicy {
                 environment: c.environment,
                 safe_mode: c.safe_mode,
@@ -1039,6 +1171,7 @@ impl StoredConnection {
             Self::MySQL(c) => c.last_activity_at.as_deref(),
             Self::SQLite(c) => c.last_activity_at.as_deref(),
             Self::ClickHouse(c) => c.last_activity_at.as_deref(),
+            Self::SqlServer(c) | Self::Cassandra(c) => c.last_activity_at.as_deref(),
             Self::Redis(c) => c.last_activity_at.as_deref(),
         }
     }
@@ -1052,6 +1185,7 @@ impl StoredConnection {
             Self::MySQL(c) => c.password = password,
             Self::SQLite(c) => c.password = password,
             Self::ClickHouse(c) => c.password = password,
+            Self::SqlServer(c) | Self::Cassandra(c) => c.password = password,
             Self::Redis(c) => c.password = password,
         }
     }
@@ -1068,6 +1202,10 @@ impl StoredConnection {
             }
             Self::ClickHouse(c) => {
                 c.host = host;
+                c.port = port;
+            }
+            Self::SqlServer(c) | Self::Cassandra(c) => {
+                c.options.tunnel_server_name = Some(std::mem::replace(&mut c.host, host));
                 c.port = port;
             }
             Self::Redis(c) => {
@@ -1087,6 +1225,7 @@ impl StoredConnection {
             Self::MySQL(c) => Some(&c.ssh_tunnel),
             Self::SQLite(_) => None,
             Self::ClickHouse(c) => Some(&c.ssh_tunnel),
+            Self::SqlServer(c) | Self::Cassandra(c) => Some(&c.ssh_tunnel),
             Self::Redis(c) => Some(&c.ssh_tunnel),
         }
     }

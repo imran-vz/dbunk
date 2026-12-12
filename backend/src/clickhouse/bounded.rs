@@ -136,7 +136,12 @@ pub(crate) async fn run(
     let started = Instant::now();
     let request = tokio::time::timeout(limits.timeout, super::http::request(ch, url))
         .await
-        .map_err(|_| ClickHouseError::new(ClickHouseErrorKind::Timeout, "Loading ClickHouse TLS files timed out"))?
+        .map_err(|_| {
+            ClickHouseError::new(
+                ClickHouseErrorKind::Timeout,
+                "Loading ClickHouse TLS files timed out",
+            )
+        })?
         .map_err(ClickHouseError::refused)?
         .timeout(limits.timeout.saturating_sub(started.elapsed()))
         .body(query.to_owned());

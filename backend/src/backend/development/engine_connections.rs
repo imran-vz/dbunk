@@ -24,11 +24,16 @@ pub enum DevelopmentEngineConnection {
     SQLite(DevelopmentSqliteConnection),
     ClickHouse(DevelopmentClickHouseConnection),
     Redis(DevelopmentRedisConnection),
+    #[serde(rename = "SQL Server")]
+    SqlServer(DevelopmentRemoteConnection),
+    Cassandra(DevelopmentRemoteConnection),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentMySqlConnection {
+    #[serde(default)]
+    pub options: crate::AdapterOptions,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -47,6 +52,8 @@ pub struct DevelopmentMySqlConnection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentSqliteConnection {
+    #[serde(default)]
+    pub options: crate::AdapterOptions,
     pub name: String,
     /// Absolute path of an existing database file. Never created by dbunk.
     pub path: String,
@@ -58,6 +65,8 @@ pub struct DevelopmentSqliteConnection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentClickHouseConnection {
+    #[serde(default)]
+    pub options: crate::AdapterOptions,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -77,6 +86,8 @@ pub struct DevelopmentClickHouseConnection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentRedisConnection {
+    #[serde(default)]
+    pub options: crate::AdapterOptions,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -94,13 +105,31 @@ pub struct DevelopmentRedisConnection {
     pub ssh_tunnel: Option<DevelopmentSshTunnel>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DevelopmentRemoteConnection {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub environment: DevelopmentEnvironment,
+    pub safe_mode: DevelopmentSafeMode,
+    pub read_only: bool,
+    pub use_tls: bool,
+    pub verify_tls_cert: bool,
+    #[serde(default)]
+    pub options: crate::AdapterOptions,
+    pub ssh_tunnel: Option<DevelopmentSshTunnel>,
+}
+
 /// Display summary shared by every engine. No secret or TLS material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevelopmentEndpoint {
     /// Network host; empty for SQLite.
     pub host: String,
-    /// Effective port (engine default applied); None for SQLite.
+    /// Effective port. None for local files or named-instance discovery.
     pub port: Option<u16>,
     /// Database name, SQLite file path, or Redis logical database number.
     pub database: String,
@@ -111,6 +140,13 @@ impl DevelopmentEndpoint {
     /// Compact single-line label for lists: `host:port/database` or the path.
     pub fn label(&self) -> String {
         match self.port {
+            None if !self.host.is_empty() => {
+                if self.database.is_empty() {
+                    self.host.clone()
+                } else {
+                    format!("{}/{}", self.host, self.database)
+                }
+            }
             None => self.database.clone(),
             Some(port) if self.database.is_empty() => format!("{}:{port}", self.host),
             Some(port) => format!("{}:{port}/{}", self.host, self.database),
@@ -127,6 +163,8 @@ impl DevelopmentEngineConnection {
             Self::SQLite(_) => "SQLite",
             Self::ClickHouse(_) => "ClickHouse",
             Self::Redis(_) => "Redis",
+            Self::SqlServer(_) => "SQL Server",
+            Self::Cassandra(_) => "Cassandra",
         }
     }
 
@@ -134,6 +172,7 @@ impl DevelopmentEngineConnection {
         match self {
             Self::PostgreSQL(c) => &c.name,
             Self::MySQL(c) => &c.name,
+            Self::SqlServer(c) | Self::Cassandra(c) => &c.name,
             Self::SQLite(c) => &c.name,
             Self::ClickHouse(c) => &c.name,
             Self::Redis(c) => &c.name,
@@ -144,6 +183,7 @@ impl DevelopmentEngineConnection {
         match self {
             Self::PostgreSQL(c) => c.environment,
             Self::MySQL(c) => c.environment,
+            Self::SqlServer(c) | Self::Cassandra(c) => c.environment,
             Self::SQLite(c) => c.environment,
             Self::ClickHouse(c) => c.environment,
             Self::Redis(c) => c.environment,
@@ -160,6 +200,15 @@ impl DevelopmentEngineConnection {
         match self {
             Self::PostgreSQL(c) => network(&c.host, c.port, c.database.clone(), &c.user),
             Self::MySQL(c) => network(&c.host, c.port, c.database.clone(), &c.user),
+            Self::SqlServer(c) if c.host.contains('\\') => DevelopmentEndpoint {
+                host: c.host.clone(),
+                port: None,
+                database: c.database.clone(),
+                user: c.user.clone(),
+            },
+            Self::SqlServer(c) | Self::Cassandra(c) => {
+                network(&c.host, c.port, c.database.clone(), &c.user)
+            }
             Self::ClickHouse(c) => network(&c.host, c.port, c.database.clone(), &c.user),
             Self::Redis(c) => network(&c.host, c.port, c.db_number.to_string(), &c.user),
             Self::SQLite(c) => DevelopmentEndpoint {
@@ -178,6 +227,7 @@ impl DevelopmentEngineConnection {
                 Self::PostgreSQL(DevelopmentPostgresConnection::from_stored(pg))
             }
             StoredConnection::MySQL(c) => Self::MySQL(DevelopmentMySqlConnection {
+                options: c.options.clone(),
                 name: c.name.clone(),
                 host: c.host.clone(),
                 port,
@@ -190,6 +240,7 @@ impl DevelopmentEngineConnection {
                 ssh_tunnel: DevelopmentSshTunnel::from_config(&c.ssh_tunnel),
             }),
             StoredConnection::SQLite(c) => Self::SQLite(DevelopmentSqliteConnection {
+                options: c.options.clone(),
                 name: c.name.clone(),
                 path: c.database.clone(),
                 environment: environment_of(c.environment),
@@ -197,6 +248,7 @@ impl DevelopmentEngineConnection {
                 read_only: c.read_only,
             }),
             StoredConnection::ClickHouse(c) => Self::ClickHouse(DevelopmentClickHouseConnection {
+                options: c.options.clone(),
                 name: c.name.clone(),
                 host: c.host.clone(),
                 port,
@@ -209,7 +261,29 @@ impl DevelopmentEngineConnection {
                 url_path: c.url_path.clone(),
                 ssh_tunnel: DevelopmentSshTunnel::from_config(&c.ssh_tunnel),
             }),
+            StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c) => {
+                let settings = DevelopmentRemoteConnection {
+                    name: c.name.clone(),
+                    host: c.host.clone(),
+                    port,
+                    database: c.database.clone(),
+                    user: c.user.clone(),
+                    environment: environment_of(c.environment),
+                    safe_mode: safe_mode_of(c.safe_mode),
+                    read_only: c.read_only,
+                    use_tls: c.use_tls,
+                    verify_tls_cert: c.verify_tls_cert,
+                    options: c.options.clone(),
+                    ssh_tunnel: DevelopmentSshTunnel::from_config(&c.ssh_tunnel),
+                };
+                if matches!(connection, StoredConnection::SqlServer(_)) {
+                    Self::SqlServer(settings)
+                } else {
+                    Self::Cassandra(settings)
+                }
+            }
             StoredConnection::Redis(c) => Self::Redis(DevelopmentRedisConnection {
+                options: c.options.clone(),
                 name: c.name.clone(),
                 host: c.host.clone(),
                 port,
@@ -251,7 +325,37 @@ impl DevelopmentEngineConnection {
         let organization = previous
             .map(|value| value.organization().clone())
             .unwrap_or_default();
-        Ok(match self {
+        let sql_server = matches!(&self, Self::SqlServer(_));
+        let connection = match self {
+            Self::SqlServer(form) | Self::Cassandra(form) => {
+                validate_network(&form.name, &form.host, form.port)?;
+                validate_text(&form.user, NAME_LIMIT)?;
+                validate_text(&form.database, NAME_LIMIT)?;
+                let remote = crate::RemoteStoredConnection {
+                    id,
+                    name: form.name.trim().into(),
+                    host: form.host.trim().into(),
+                    database: form.database.trim().into(),
+                    port: form.port,
+                    user: form.user,
+                    password: String::new(),
+                    role,
+                    environment: stored_environment(form.environment),
+                    safe_mode: stored_safe_mode(form.safe_mode),
+                    read_only: form.read_only,
+                    last_activity_at,
+                    organization,
+                    options: form.options,
+                    use_tls: form.use_tls,
+                    verify_tls_cert: form.verify_tls_cert,
+                    ssh_tunnel: tunnel_config(form.ssh_tunnel, previous)?,
+                };
+                if sql_server {
+                    StoredConnection::SqlServer(remote)
+                } else {
+                    StoredConnection::Cassandra(remote)
+                }
+            }
             Self::PostgreSQL(form) => form.into_stored(id, previous)?,
             Self::MySQL(form) => {
                 validate_network(&form.name, &form.host, form.port)?;
@@ -272,7 +376,11 @@ impl DevelopmentEngineConnection {
                     read_only: form.read_only,
                     last_activity_at,
                     organization,
-                    ssl: form.ssl,
+                    ssl: form
+                        .options
+                        .mysql_tls
+                        .map_or(form.ssl, |mode| mode != crate::MySqlTlsMode::Disabled),
+                    options: form.options,
                     ssh_tunnel,
                 })
             }
@@ -298,6 +406,7 @@ impl DevelopmentEngineConnection {
                     _ => (String::new(), 0, String::new()),
                 };
                 StoredConnection::SQLite(crate::SqliteStoredConnection {
+                    options: form.options,
                     id,
                     name: form.name.trim().into(),
                     database: form.path,
@@ -320,6 +429,7 @@ impl DevelopmentEngineConnection {
                 validate_url_path(&form.url_path)?;
                 let ssh_tunnel = tunnel_config(form.ssh_tunnel, previous)?;
                 StoredConnection::ClickHouse(crate::ClickHouseStoredConnection {
+                    options: form.options,
                     id,
                     name: form.name.trim().into(),
                     database: form.database.trim().into(),
@@ -348,6 +458,7 @@ impl DevelopmentEngineConnection {
                     _ => String::new(),
                 };
                 StoredConnection::Redis(crate::RedisStoredConnection {
+                    options: form.options,
                     id,
                     name: form.name.trim().into(),
                     database,
@@ -367,7 +478,108 @@ impl DevelopmentEngineConnection {
                     ssh_tunnel,
                 })
             }
-        })
+        };
+        validate_options(&connection)?;
+        Ok(connection)
+    }
+}
+
+fn validate_options(connection: &StoredConnection) -> Result<(), String> {
+    use crate::{dispatch::transport, DatabaseEngine as E};
+    let Some(o) = connection.adapter_options() else {
+        return Ok(());
+    };
+    let engine = connection.engine();
+    super::validate_tls_fields(
+        [
+            o.ca_path.as_deref(),
+            o.client_cert.as_deref(),
+            o.client_key.as_deref(),
+        ],
+        o.server_name.as_deref(),
+    )?;
+    for text in [
+        &o.local_dc,
+        &o.consistency,
+        &o.serial_consistency,
+        &o.compression,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_required(text, "Driver options cannot be blank")?;
+    }
+    if (engine != E::Redis && (o.redis_sentinel.is_some() || o.redis_resp3))
+        || (engine != E::SQLite
+            && (o.busy_timeout_ms.is_some()
+                || o.foreign_keys.is_some()
+                || o.sqlite_cache_kib.is_some()
+                || o.sqlite_mmap_bytes.is_some()))
+        || (engine != E::ClickHouse
+            && (o.max_threads.is_some()
+                || o.max_execution_time.is_some()
+                || o.max_memory_usage.is_some()))
+        || (engine != E::MySQL
+            && (o.mysql_tls.is_some()
+                || o.mysql_socket.is_some()
+                || o.mysql_charset.is_some()
+                || o.mysql_collation.is_some()
+                || o.mysql_time_zone.is_some()))
+        || (engine != E::Cassandra
+            && (o.local_dc.is_some()
+                || o.consistency.is_some()
+                || o.serial_consistency.is_some()
+                || o.compression.is_some()))
+        || (engine != E::SqlServer && o.aad_token)
+        || (engine == E::SqlServer && (o.client_cert.is_some() || o.client_key.is_some()))
+        || (engine == E::SQLite && transport::has_material(o))
+        || o.tunnel_server_name.is_some()
+    {
+        return Err("A driver option does not apply to this engine".into());
+    }
+    if let Some(name) = &o.server_name {
+        if name.trim().is_empty()
+            || !matches!(
+                connection,
+                StoredConnection::Redis(crate::RedisStoredConnection {
+                    use_tls: true,
+                    verify_tls_cert: true,
+                    ..
+                }) | StoredConnection::SqlServer(crate::RemoteStoredConnection {
+                    use_tls: true,
+                    verify_tls_cert: true,
+                    ..
+                }) | StoredConnection::Cassandra(crate::RemoteStoredConnection {
+                    use_tls: true,
+                    verify_tls_cert: true,
+                    ..
+                })
+            )
+        {
+            return Err("Server name requires verified TLS on a supported engine".into());
+        }
+    }
+    match connection {
+        StoredConnection::PostgreSQL(_) => Ok(()),
+        StoredConnection::MySQL(c) => transport::mysql_mode(c).map(|_| ()),
+        StoredConnection::SQLite(_) => transport::busy_timeout(o).map(|_| ()),
+        StoredConnection::ClickHouse(c) => transport::validate_material(o, c.use_https, true),
+        StoredConnection::Redis(c) => {
+            if let Some(service) = o.redis_sentinel.as_deref() {
+                validate_required(service, "Sentinel service name is required")?;
+            }
+            crate::redis::validate_topology(c)?;
+            transport::validate_material(o, c.use_tls, c.verify_tls_cert)
+        }
+        StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c) => {
+            transport::validate_material(o, c.use_tls, c.verify_tls_cert)?;
+            if engine == E::Cassandra && c.ssh_tunnel.enabled {
+                return Err(
+                    "Cassandra peer discovery requires direct connectivity to the cluster".into(),
+                );
+            }
+            crate::backend::remote::validate(connection)
+        }
     }
 }
 
@@ -431,6 +643,9 @@ pub(in crate::backend) async fn check_sqlite_file(path: &str) -> Result<(), Stri
 /// rows (port 0 = engine default, legacy SQLite URIs) yet bounded. No file,
 /// DNS or credential access.
 pub(super) fn supported_engine_fields(connection: &StoredConnection) -> bool {
+    if validate_options(connection).is_err() {
+        return false;
+    }
     let bounded = |value: &str| validate_text(value, NAME_LIMIT).is_ok();
     let present = |value: &str| !value.trim().is_empty() && bounded(value);
     let tunnel = |config| validate_tunnel_fields(config).is_ok();
@@ -456,6 +671,13 @@ pub(super) fn supported_engine_fields(connection: &StoredConnection) -> bool {
                 && bounded(&c.user)
                 && bounded(&c.database)
                 && validate_text(&c.url_path, URL_PATH_LIMIT).is_ok()
+                && tunnel(&c.ssh_tunnel)
+        }
+        StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c) => {
+            present(&c.name)
+                && present(&c.host)
+                && bounded(&c.user)
+                && bounded(&c.database)
                 && tunnel(&c.ssh_tunnel)
         }
         StoredConnection::Redis(c) => {

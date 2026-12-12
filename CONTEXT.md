@@ -1,8 +1,8 @@
 # dbunk — Domain Context
 
 dbunk is a native desktop database client (Rust + GPUI) for exploring data,
-running SQL, and managing connections across PostgreSQL, MySQL, SQLite,
-ClickHouse, and Redis. This file is the canonical domain glossary. New work
+running queries and managing connections across PostgreSQL, MySQL, SQLite,
+ClickHouse, Redis, Microsoft SQL Server and Cassandra. This file is the canonical domain glossary. New work
 should reuse these terms rather than coining synonyms.
 
 The Tauri/React app was retired (ADR-0001). Entries below that name React
@@ -11,42 +11,18 @@ kept until the native equivalents are documented.
 
 ## Top-level entities
 
-- **Connection** — a saved database endpoint. A **per-engine tagged
-  union** (ADR-0002) — `PgConnection | MySqlConnection |
-  SqliteConnection | ClickHouseConnection | RedisConnection` — each
-  variant discriminated by `engine`. Common fields (`id`, `name`,
-  `host`, `port`, `user`, `password`, `database`, `role`,
-  `lastActivityAt`) plus runtime fields (`status` =
-  `Connected` / `Read only` / `Disconnected`, `latency`, `lastSync`,
-  optional `errorMessage`) live on every variant. Persisted in the
-  local SQLite database (`~/.config/dbunk/dbunk.sqlite`). Database
-  credential storage is app-wide: encrypted SQLite is recommended, OS
-  keychain is available, unencrypted SQLite is available with warning
-  (ADR-0003).
-  Engine-class-specific fields live on their variants and **only
-  their variants** — TypeScript narrows on `connection.engine` to
-  reach them. `ssl: boolean` lives on `PgConnection` /
-  `MySqlConnection` (TLS upgrade on the wire protocol). On
-  `PgConnection` it is the legacy mirror of `tlsOptions` (ADR-0006):
-  `mode` in libpq vocabulary — `disable | prefer | require |
-  verify-ca | verify-full` — plus optional `rootCertPath`,
-  `clientCertPath`, `clientKeyPath` (paths, never contents) and
-  `serverName`; the backend keeps `ssl === (mode !== "disable")` and
-  legacy rows without the blob resolve to `prefer` / `disable` by
-  `ssl`. `useHttps`
-  and `urlPath` live on `ClickHouseConnection` (TLS for the HTTP
-  transport — a distinct concept from `ssl`); `dbNumber`, `useTls`,
-  `verifyTlsCert` live on `RedisConnection` (TLS via `rediss://`).
-  SQLite has no transport-encryption field.
-- **Stored Connection** — the wire shape, identical to `Connection`
-  minus the runtime fields. A **per-engine serde-tagged enum** on
-  the Rust side (`#[serde(tag = "engine")]` over
-  `PgStoredConnection` / `MySqlStoredConnection` /
-  `SqliteStoredConnection` / `ClickHouseStoredConnection` /
-  `RedisStoredConnection`; ADR-0002); the wire JSON is flat
-  (variant fields next to the `engine` tag). The Rust backend
-  hydrates credentials internally before DB operations; stored
-  passwords are not returned to the frontend.
+- **Connection** is a saved database endpoint with an engine, environment,
+  safety policy and organization metadata. The native form edits a redacted
+  `DevelopmentEngineConnection`. Credentials are separate inputs.
+- **Stored Connection** is the backend's `StoredConnection` enum. The profile
+  records the engine tag, endpoint and settings in SQLite. SQL Server and
+  Cassandra use separate variants with a shared network record. Credentials
+  come from the selected credential store when the connection opens.
+  PostgreSQL keeps its legacy `ssl` mirror, with `tlsOptions` taking precedence.
+  MySQL reads `mysqlTls` or maps the legacy switch to preferred or disabled.
+  ClickHouse uses HTTPS, Redis, SQL Server and Cassandra have explicit TLS
+  and verification switches, and SQLite uses a local file. Certificate fields
+  contain file paths. See [native coverage](docs/adapter-coverage.html).
 - **Managed Server** — a local database server that dbunk itself
   provisioned and whose lifecycle dbunk owns (create, start, stop,
   destroy-with-data). Backed by a container runtime (Docker in v1),
@@ -75,27 +51,15 @@ kept until the native equivalents are documented.
   database endpoints that are not directly reachable from the user's
   machine. It owns one active SSH credential, separate from any
   database credential on a Connection.
-- **Driver Options** — per-Connection driver/session knobs the
-  backend replays on every connect, distinct from the credentials
-  that identify the endpoint. PostgreSQL-only today (ADR-0006);
-  persisted as one JSON blob on the Connection record so a new knob
-  is a struct field rather than a schema migration. Covers
-  `statementTimeoutMs`, `idleInTransactionTimeoutMs`,
-  `connectTimeoutMs`, `defaultSearchPath`, `defaultRole`, and
-  `keepaliveSeconds` (applied on the dedicated driver only — query
-  sessions, table browse, result mutation; the SQLx metadata pool has
-  no keepalive option, ADR-0006). Every field is
-  optional and absent means "use the server default" — the whole blob
-  is omitted rather than stored as all-empty. Note that **Driver
-  Options** `defaultRole` is a Postgres `SET ROLE` target and is a
-  separate concept from the Connection's `role`, which is dbunk's own
-  read/write access level.
-- **SSH Tunnel** — a Connection's routing choice to forward its
-  database traffic through a Bastion Server. It routes the Connection's
-  database endpoint rather than replacing it, and may carry
-  connection-specific forwarding options; applies to network-backed
-  Connections, while SQLite has no tunnel because it has no network
-  transport.
+- **Driver Options** are non-secret per-connection settings in the
+  `driver_options` column. PostgreSQL uses `PgDriverOptions`, including
+  timeouts, application name, time zone, search path and default role.
+  Other engines use the validated subset of `AdapterOptions`. The backend
+  rejects unsupported combinations before connecting. A PostgreSQL
+  `defaultRole` is the target of SET ROLE, distinct from the app's role label.
+- **SSH Tunnel** forwards one database endpoint through a Bastion Server.
+  SQL Server needs a fixed port over SSH. Cassandra and Redis Sentinel need
+  direct access to discovered nodes. SQLite has no network endpoint.
 - **Active Connection** — the one currently selected in the sidebar; drives
   the schema explorer (relational engines) or keyspace browser (Redis), the
   overview / server tab, and any newly opened tab.
@@ -124,19 +88,17 @@ kept until the native equivalents are documented.
   operation that `protected` or `strict` Safe Mode would otherwise refuse. It
   is recorded in a bounded, class-labels-only local audit. Confirmation never
   overrides relational read-only.
-- **Engine** — `PostgreSQL`, `MySQL`, `SQLite`, `ClickHouse`, or `Redis`.
-  PostgreSQL is the reference implementation for the relational class (see
-  ADR-0002); other relational engines have selective coverage and may return
-  "not supported on \<engine\>" placeholders. Redis is the first keyvalue
-  engine (see ADR-0002).
-- **Storage Class** — `Relational` or `KeyValue`. Engines fork at this layer
-  above `DatabaseEngine` (ADR-0002): relational engines share schemas/tables/
-  rows/SQL; keyvalue engines share a keyspace of typed keys, no schemas, no
-  rows. The class is **derived** from the engine via
-  `DatabaseEngine::storage_class()` (Rust) and `enginePolicy(engine).storageClass`
-  (TS); it is never stored. A snapshot test asserts both classifiers agree.
-  Adding a future class (`DocumentStore`, `WideColumn`, …) means adding an
-  arm to the enum and a matching dispatcher / workspace / policy union.
+- **Engine** identifies PostgreSQL, MySQL, SQLite, ClickHouse, Redis,
+  SQL Server or Cassandra.
+- **Storage Class** determines the backend dispatch path. PostgreSQL, MySQL,
+  SQLite and ClickHouse use the relational dispatcher. Redis uses the
+  key-value dispatcher. SQL Server and Cassandra use native sessions for
+  TDS and CQL. The class is derived from the engine and never persisted.
+- **Remote session** is a SQL Server or Cassandra session shared by the
+  connection's open tabs. Queries run serially. A reviewed write is bound to
+  the source text and session generation. Any intervening user query
+  invalidates that review. An interrupted stream retires the session.
+  Stopping a request cannot guarantee that the server rolled a write back.
 
 ## Schema model (relational class only)
 

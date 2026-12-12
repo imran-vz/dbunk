@@ -232,7 +232,10 @@ impl ObjectOperation for RenameConstraintOp {
         require_name(op_index, "new constraint name", &self.new_name)?;
         // PostgreSQL truncates a longer name with only a NOTICE.
         if self.new_name.len() > 63 {
-            return invalid(op_index, "constraint name exceeds PostgreSQL's 63-byte limit");
+            return invalid(
+                op_index,
+                "constraint name exceeds PostgreSQL's 63-byte limit",
+            );
         }
         Ok(())
     }

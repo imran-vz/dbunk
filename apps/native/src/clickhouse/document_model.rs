@@ -213,7 +213,18 @@ const SKIP_INDEXES: &[ColumnSpec] = &[
 const CONSTRAINTS: &[ColumnSpec] = &[fill("Name", 160.), mono(fill("Check", 260.))];
 
 /// The Structure page's section tables, in the PostgreSQL page's order.
-pub fn structure_tables(structure: &ClickHouseStructure) -> Vec<SectionTable> {
+const SQL_OVERVIEW: &[ColumnSpec] = &[fill("Object type", 140.), mono(fill("Primary key", 140.))];
+const CQL_OVERVIEW: &[ColumnSpec] = &[
+    mono(fill("Partition key", 140.)),
+    mono(fill("Clustering columns", 140.)),
+];
+
+pub fn structure_tables(structure: &ClickHouseStructure, engine: &str) -> Vec<SectionTable> {
+    let key_label = match engine {
+        "SQL Server" => "primary key",
+        "Cassandra" => "clustering",
+        _ => "sorting key",
+    };
     let overview = vec![
         or_dash(&structure.engine),
         or_dash(&structure.sorting_key.join(", ")),
@@ -236,7 +247,7 @@ pub fn structure_tables(structure: &ClickHouseStructure) -> Vec<SectionTable> {
                 text(clip(&column.name)),
                 text(clip(&column.type_name)),
                 optional(&column.default),
-                tags([column.in_sorting_key.then(|| tag("sorting key", Tone::Key))]),
+                tags([column.in_sorting_key.then(|| tag(key_label, Tone::Key))]),
             ]
         })
         .collect();
@@ -256,14 +267,36 @@ pub fn structure_tables(structure: &ClickHouseStructure) -> Vec<SectionTable> {
         .iter()
         .map(|(name, check)| vec![text(clip(name)), text(clip(check))])
         .collect();
-    vec![
-        SectionTable::new("Overview", OVERVIEW, vec![overview], ""),
+    let overview = match engine {
+        "SQL Server" => SectionTable::new(
+            "Overview",
+            SQL_OVERVIEW,
+            vec![overview.into_iter().take(2).collect()],
+            "",
+        ),
+        "Cassandra" => SectionTable::new(
+            "Overview",
+            CQL_OVERVIEW,
+            vec![vec![
+                or_dash(structure.partition_by.as_deref().unwrap_or_default()),
+                or_dash(&structure.sorting_key.join(", ")),
+            ]],
+            "",
+        ),
+        _ => SectionTable::new("Overview", OVERVIEW, vec![overview], ""),
+    };
+    let mut sections = vec![
+        overview,
         SectionTable::new("Columns", COLUMNS, columns, "No columns"),
         SectionTable::new(
-            "Skip indexes",
+            if engine == "ClickHouse" {
+                "Skip indexes"
+            } else {
+                "Indexes"
+            },
             SKIP_INDEXES,
             skip_indexes,
-            "No skip indexes",
+            "No indexes",
         ),
         SectionTable::new(
             "Constraints",
@@ -271,7 +304,11 @@ pub fn structure_tables(structure: &ClickHouseStructure) -> Vec<SectionTable> {
             constraints,
             "No check constraints",
         ),
-    ]
+    ];
+    if engine == "Cassandra" {
+        sections.pop();
+    }
+    sections
 }
 
 #[cfg(test)]
@@ -412,7 +449,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let tables = structure_tables(&structure);
+        let tables = structure_tables(&structure, "ClickHouse");
         let overview = &tables[0].rows()[0];
         assert_eq!(overview[1], Shown::Text("day, id".into()));
         assert_eq!(overview[2], Shown::Faint("—".into()));

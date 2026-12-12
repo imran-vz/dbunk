@@ -244,14 +244,10 @@ pub fn is_widening(engine: SchemaEngine, before: &str, after: &str) -> bool {
             if let (Some(from), Some(to)) = (rank(ladder, b), rank(ladder, a)) {
                 return to >= from;
             }
-            if engine == SchemaEngine::Postgres
+            engine == SchemaEngine::Postgres
                 && rank(ladder, b).is_some()
                 && a == "numeric"
                 && a_args.is_empty()
-            {
-                return true;
-            }
-            false
         }
     }
 }

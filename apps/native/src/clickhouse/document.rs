@@ -4,6 +4,7 @@
 //! shared read-only grid. Documents are not persisted across launches.
 use super::{
     document_model::{self, PAGE_ROWS, Paging},
+    driver::{Approval, TabularSession},
     sessions::{ClickHouseSessions, SessionsChanged},
     tree_model::ObjectKind,
 };
@@ -16,10 +17,8 @@ use crate::{
     workbench::{RunStatement, StopQuery},
 };
 use dbunk_lib::backend::{
-    clickhouse::{
-        ClickHouseError, ClickHouseErrorKind, ClickHouseQueryOutcome, ClickHouseRows,
-        ClickHouseSession, StatementClassSummary,
-    },
+    clickhouse::{ClickHouseError, ClickHouseErrorKind, ClickHouseRows, StatementClassSummary},
+    remote::QueryOutcome,
     select_sql_range,
 };
 use editor::Editor;
@@ -76,13 +75,15 @@ struct Run {
     /// Every run (query, data page, structure) carries a query id so a stop,
     /// close or session end can `KILL` it on the server.
     query_id: String,
-    session: ClickHouseSession,
+    session: TabularSession,
     abort: tokio::task::AbortHandle,
     _task: Task<()>,
 }
 
 /// A statement waiting for the user's explicit confirmation.
 struct Confirmation {
+    approval: Approval,
+    session: TabularSession,
     sql: String,
     statements: Vec<StatementClassSummary>,
 }
@@ -100,6 +101,9 @@ pub struct ClickHouseDocument {
     mode: Mode,
     editor: Option<(Entity<Editor>, Entity<AccessibleEditor>)>,
     grid: Entity<ResultGrid>,
+    engine: &'static str,
+    results: Vec<(String, Rc<dbunk_lib::backend::data::BrowseTableResult>)>,
+    result_index: usize,
     paging: Paging,
     /// Rows the shown page kept; `None` before the first page.
     rows: Option<usize>,
@@ -107,7 +111,7 @@ pub struct ClickHouseDocument {
     structure: Option<StructurePage>,
     /// The session the last data/structure load used. A different session
     /// (a reconnect) loads again; the same one never reloads on its own.
-    attempted: Option<ClickHouseSession>,
+    attempted: Option<TabularSession>,
     run: Option<Run>,
     next_request: u64,
     confirmation: Option<Confirmation>,
@@ -122,7 +126,7 @@ impl EventEmitter<DocumentEvent> for ClickHouseDocument {}
 
 impl Drop for ClickHouseDocument {
     fn drop(&mut self) {
-        // Closing the tab also stops the statement on the server.
+        // Server-side cancellation is best effort and driver-dependent.
         self.stop_run(true);
     }
 }
@@ -137,6 +141,7 @@ impl ClickHouseDocument {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let engine = sessions.read(cx).engine;
         let editor = (mode == Mode::Query).then(|| {
             let language = sql::language(cx).expect("SQL grammar");
             let buffer = cx.new(|cx| {
@@ -149,8 +154,9 @@ impl ClickHouseDocument {
                 editor.set_placeholder_text("SELECT … (one statement per run)", window, cx);
                 editor
             });
-            let accessible =
-                cx.new(|cx| AccessibleEditor::new(editor.clone(), "ClickHouse SQL editor", cx));
+            let accessible = cx.new(|cx| {
+                AccessibleEditor::new(editor.clone(), format!("{engine} query editor"), cx)
+            });
             (editor, accessible)
         });
         let grid = cx.new(|cx| match mode.object() {
@@ -165,6 +171,11 @@ impl ClickHouseDocument {
             if let GridEvent::Sort { column, .. } = event
                 && matches!(this.mode, Mode::Data { .. })
             {
+                if this.engine == "Cassandra" {
+                    this.status = "Sort within a partition using CQL WHERE and ORDER BY".into();
+                    cx.notify();
+                    return;
+                }
                 this.paging.sort_by(column);
                 this.load(cx);
             }
@@ -179,6 +190,9 @@ impl ClickHouseDocument {
             mode,
             editor,
             grid,
+            engine,
+            results: Vec::new(),
+            result_index: 0,
             paging: Paging::default(),
             rows: None,
             has_more: false,
@@ -195,6 +209,9 @@ impl ClickHouseDocument {
             _sessions: session_events,
         };
         document.status = match document.mode {
+            Mode::Query if engine != "ClickHouse" => {
+                "Cmd-Enter runs one statement or the selected batch".into()
+            }
             Mode::Query => "Cmd-Enter runs the statement at the cursor".into(),
             _ => String::new(),
         };
@@ -211,7 +228,7 @@ impl ClickHouseDocument {
 
     pub fn title(&self) -> String {
         match &self.mode {
-            Mode::Query => "ClickHouse query".into(),
+            Mode::Query => format!("{} query", self.engine),
             Mode::Data { name, .. } => name.clone(),
             Mode::Structure { name, .. } => format!("{name} structure"),
         }
@@ -233,6 +250,7 @@ impl ClickHouseDocument {
 
     pub fn clear_results(&mut self, cx: &mut Context<Self>) {
         if self.mode == Mode::Query {
+            self.results.clear();
             self.grid.update(cx, |grid, cx| grid.begin(cx));
             self.error = None;
             self.status.clear();
@@ -257,6 +275,14 @@ impl ClickHouseDocument {
             self.status = "Stopped: the session ended".into();
         }
         let current = self.sessions.read(cx).session(&self.connection);
+        if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|review| current.as_ref().is_none_or(|s| !s.same(&review.session)))
+        {
+            self.confirmation = None;
+            self.status = "Session changed. Review the statement again.".into();
+        }
         let fresh = match (&current, &self.attempted) {
             (Some(current), Some(attempted)) => !current.same(attempted),
             (Some(_), None) => true,
@@ -267,12 +293,16 @@ impl ClickHouseDocument {
             && fresh
             && self.run.is_none()
         {
+            if self.engine == "Cassandra" {
+                self.paging = Paging::default();
+                self.has_more = false;
+            }
             self.load(cx);
         }
         cx.notify();
     }
 
-    fn session(&mut self, cx: &mut Context<Self>) -> Option<ClickHouseSession> {
+    fn session(&mut self, cx: &mut Context<Self>) -> Option<TabularSession> {
         let session = self.sessions.read(cx).session(&self.connection);
         if session.is_none() {
             self.status = match self.connection_phase(cx) {
@@ -299,12 +329,7 @@ impl ClickHouseDocument {
         }
     }
 
-    fn fail(
-        &mut self,
-        session: &ClickHouseSession,
-        error: ClickHouseError,
-        cx: &mut Context<Self>,
-    ) {
+    fn fail(&mut self, session: &TabularSession, error: ClickHouseError, cx: &mut Context<Self>) {
         if error.kind == ClickHouseErrorKind::Lost {
             let message = error.message.clone();
             let connection = self.connection.clone();
@@ -393,7 +418,10 @@ impl ClickHouseDocument {
                                     structure.engine
                                 );
                                 this.structure = Some(StructurePage {
-                                    tables: document_model::structure_tables(&structure),
+                                    tables: document_model::structure_tables(
+                                        &structure,
+                                        this.engine,
+                                    ),
                                     ddl: structure.ddl.into(),
                                 });
                             }
@@ -422,7 +450,12 @@ impl ClickHouseDocument {
         self.rows = Some(rows.rows.len());
         self.status =
             document_model::page_summary(&self.paging, rows.rows.len(), has_more, rows.runtime_ms);
-        if rows.approximate_order {
+        if rows.truncated.is_some() {
+            self.status.push_str(" · Result limit reached");
+        }
+        if rows.approximate_order && self.engine != "ClickHouse" {
+            self.status.push_str(" · Page order may change");
+        } else if rows.approximate_order {
             self.status.push_str(document_model::APPROXIMATE_ORDER_NOTE);
         }
         let page = document_model::grid_page(
@@ -445,6 +478,18 @@ impl ClickHouseDocument {
                 .selections
                 .newest::<MultiBufferOffset>(&editor.display_snapshot(cx));
             let text = editor.text(cx);
+            // Selecting a batch preserves T-SQL and CQL syntax verbatim.
+            if self.engine != "ClickHouse" {
+                if selection.start == selection.end {
+                    return dbunk_lib::backend::remote::single_editor_statement(&text, self.engine)
+                        .then_some(text)
+                        .ok_or_else(|| "Select the exact statement or batch to run".into());
+                }
+                return text
+                    .get(selection.start.0..selection.end.0)
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Invalid query selection".into());
+            }
             match select_sql_range(&text, &(selection.start.0..selection.end.0), false) {
                 Ok(Some(range)) => Ok(text[range].to_owned()),
                 Ok(None) => Err("No SQL statement at the cursor".into()),
@@ -458,7 +503,7 @@ impl ClickHouseDocument {
             return;
         }
         match self.statement(cx) {
-            Ok(sql) => self.execute(sql, false, cx),
+            Ok(sql) => self.execute(sql, None, cx),
             Err(message) => {
                 self.status = message;
                 cx.notify();
@@ -466,7 +511,7 @@ impl ClickHouseDocument {
         }
     }
 
-    fn execute(&mut self, sql: String, confirmed: bool, cx: &mut Context<Self>) {
+    fn execute(&mut self, mut sql: String, approval: Option<Approval>, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -481,7 +526,7 @@ impl ClickHouseDocument {
         let read = self
             .host
             .runtime
-            .spawn(async move { reader.query(&statement, confirmed, &id).await });
+            .spawn(async move { reader.query(&statement, approval, &id).await });
         let abort = read.abort_handle();
         let task = cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -491,16 +536,46 @@ impl ClickHouseDocument {
                 }
                 let session = this.run.take().map(|run| run.session);
                 match (result, session) {
-                    (Ok(Ok(ClickHouseQueryOutcome::Rows(rows))), _) => {
-                        this.status = document_model::query_summary(&rows);
-                        cx.emit(DocumentEvent::Latency(rows.runtime_ms));
-                        let page = document_model::grid_page(rows, request, None, false, sql);
-                        this.grid
-                            .update(cx, |grid, cx| grid.table_page(Rc::new(page), cx));
+                    (Ok(Ok(QueryOutcome::Results(sets))), session) => {
+                        this.results = sets
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, rows)| {
+                                let summary = document_model::query_summary(&rows);
+                                let page = document_model::grid_page(
+                                    rows,
+                                    request,
+                                    None,
+                                    false,
+                                    if index == 0 {
+                                        std::mem::take(&mut sql)
+                                    } else {
+                                        String::new()
+                                    },
+                                );
+                                (summary, Rc::new(page))
+                            })
+                            .collect();
+                        this.show_result(0, cx);
+                        if session.is_some_and(|s| s.closed()) {
+                            this.status
+                                .push_str(" · Session closed. Reconnect to continue.");
+                        }
+                        if let Some((_, page)) = this.results.first() {
+                            cx.emit(DocumentEvent::Latency(page.runtime_ms));
+                        }
                     }
-                    (Ok(Ok(ClickHouseQueryOutcome::NeedsConfirmation(statements))), _) => {
+                    (
+                        Ok(Ok(QueryOutcome::NeedsConfirmation(statements, approval))),
+                        Some(session),
+                    ) => {
                         this.status = "Confirmation required".into();
-                        this.confirmation = Some(Confirmation { sql, statements });
+                        this.confirmation = Some(Confirmation {
+                            approval,
+                            sql,
+                            statements,
+                            session,
+                        });
                     }
                     (Ok(Err(error)), Some(session)) => this.fail(&session, error, cx),
                     _ => this.status = "Stopped".into(),
@@ -519,11 +594,26 @@ impl ClickHouseDocument {
         cx.notify();
     }
 
+    fn show_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((summary, page)) = self.results.get(index) {
+            self.result_index = index;
+            self.status = summary.clone();
+            self.grid
+                .update(cx, |grid, cx| grid.table_page(page.clone(), cx));
+            cx.notify();
+        }
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.run.is_some() {
             self.next_request += 1;
             self.stop_run(true);
-            self.status = "Stopped".into();
+            self.status = if self.engine == "ClickHouse" {
+                "Stopped"
+            } else {
+                "Stopped waiting. Check the outcome before retrying"
+            }
+            .into();
             cx.notify();
         }
     }
@@ -562,7 +652,7 @@ impl ClickHouseDocument {
                             connected && !running,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.run_statement(cx)))
-                        .tooltip(ui::tooltip("Run statement at cursor (Cmd-Enter)"))
+                        .tooltip(ui::tooltip("Run statement or selection (Cmd-Enter)"))
                         .tooltip_show_delay(ui::tooltip_delay()),
                     )
                     .child(
@@ -656,6 +746,38 @@ impl ClickHouseDocument {
             );
         }
         if self.mode == Mode::Query {
+            if self.results.len() > 1 {
+                bar = bar
+                    .child(
+                        ui::icon_button(
+                            "previous-result",
+                            "Previous result",
+                            "icons/chevron_left.svg",
+                            !running && self.result_index > 0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_result(this.result_index.saturating_sub(1), cx)
+                        })),
+                    )
+                    .child(ui::badge(format!(
+                        "Result {} of {}",
+                        self.result_index + 1,
+                        self.results.len()
+                    )))
+                    .child(
+                        ui::icon_button(
+                            "next-result",
+                            "Next result",
+                            "icons/chevron_right.svg",
+                            !running && self.result_index + 1 < self.results.len(),
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_result(this.result_index + 1, cx)
+                            }),
+                        ),
+                    );
+            }
             bar = bar.child(ui::grow()).child(self.crumbs());
         }
         bar
@@ -674,7 +796,10 @@ impl ClickHouseDocument {
                 .items_center()
                 .gap(px(style::S2))
                 .text_color(style::dim())
-                .child("ClickHouse")
+                .when(self.engine != "ClickHouse", |bar| {
+                    bar.child("Shared session ·")
+                })
+                .child(self.engine)
                 .child(div().text_color(style::text()).child("Query")),
         }
     }
@@ -797,7 +922,24 @@ impl Render for ClickHouseDocument {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(confirmation) = this.confirmation.take() {
-                                    this.execute(confirmation.sql, true, cx);
+                                    let current = this.sessions.read(cx).session(&this.connection);
+                                    if current.is_some_and(|s| {
+                                        !s.closed() && s.same(&confirmation.session)
+                                    }) && this
+                                        .statement(cx)
+                                        .is_ok_and(|sql| sql == confirmation.sql)
+                                    {
+                                        this.execute(
+                                            confirmation.sql,
+                                            Some(confirmation.approval),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.status =
+                                            "Statement or session changed. Run again to review."
+                                                .into();
+                                        cx.notify();
+                                    }
                                 }
                             })),
                         )

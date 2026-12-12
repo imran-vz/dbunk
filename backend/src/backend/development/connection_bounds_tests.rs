@@ -125,3 +125,53 @@ async fn probe_cleanup_expires_at_original_deadline_and_joins_hung_driver() {
         .await
     );
 }
+
+#[tokio::test]
+async fn postgres_session_settings_survive_storage_and_native_admission() {
+    let mut input = form();
+    input.driver_options.application_name = Some("catalog / O'Brien".into());
+    input.driver_options.time_zone = Some("Asia/Kolkata".into());
+    input.driver_options.lock_timeout_ms = Some(0);
+    let stored = input.into_stored("settings".into(), None).unwrap();
+    let (_directory, state) = crate::test_app_state().await;
+    crate::storage::upsert_connection(&state.pool, &stored)
+        .await
+        .unwrap();
+    let (loaded, valid) = crate::storage::read_native_connection_by_id(&state.pool, "settings")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(valid && supported_fields(&loaded));
+    let StoredConnection::PostgreSQL(pg) = loaded else {
+        unreachable!()
+    };
+    let options = DevelopmentPostgresConnection::from_stored(&pg).driver_options;
+    assert_eq!(
+        options.application_name.as_deref(),
+        Some("catalog / O'Brien")
+    );
+    assert_eq!(options.time_zone.as_deref(), Some("Asia/Kolkata"));
+    assert_eq!(options.lock_timeout_ms, Some(0));
+}
+
+#[test]
+fn postgres_session_settings_have_the_same_bounds_on_save_and_load() {
+    let mut input = form();
+    input.driver_options.application_name = Some("x".repeat(63));
+    input.driver_options.lock_timeout_ms = Some(i32::MAX as u32);
+    let mut stored = input.clone().into_stored("id".into(), None).unwrap();
+    assert!(supported_fields(&stored));
+    input.driver_options.lock_timeout_ms = Some(u32::MAX);
+    assert!(input.clone().into_stored("id".into(), None).is_err());
+    input.driver_options.lock_timeout_ms = None;
+    input.driver_options.application_name = Some("x".repeat(64));
+    assert!(input.clone().into_stored("id".into(), None).is_err());
+    input.driver_options.application_name = None;
+    input.driver_options.time_zone = Some("UTC\n".into());
+    assert!(input.into_stored("id".into(), None).is_err());
+    let StoredConnection::PostgreSQL(pg) = &mut stored else {
+        unreachable!()
+    };
+    pg.driver_options.as_mut().unwrap().time_zone = Some("UTC\0".into());
+    assert!(!supported_fields(&stored));
+}

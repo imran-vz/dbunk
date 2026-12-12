@@ -275,6 +275,7 @@ pub(super) async fn retire_data(
 ) -> Result<(), String> {
     inner.documents.retire_matching(connection);
     inner.mysql.retire(connection);
+    inner.remote.retire(connection);
     let started = tokio::time::Instant::now();
     let graceful = async {
         match connection {

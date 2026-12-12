@@ -588,6 +588,8 @@ impl FromStr for DatabaseEngine {
             "ClickHouse" => Ok(Self::ClickHouse),
             "SQLite" => Ok(Self::SQLite),
             "Redis" => Ok(Self::Redis),
+            "SQL Server" => Ok(Self::SqlServer),
+            "Cassandra" => Ok(Self::Cassandra),
             _ => Err(format!("unknown database engine '{value}'")),
         }
     }
@@ -601,6 +603,8 @@ impl DatabaseEngine {
             Self::ClickHouse => "ClickHouse",
             Self::SQLite => "SQLite",
             Self::Redis => "Redis",
+            Self::SqlServer => "SQL Server",
+            Self::Cassandra => "Cassandra",
         }
     }
 }
@@ -847,20 +851,38 @@ fn row_to_connection_with_logging(
     let ssh_tunnel = row_to_ssh_tunnel(&row, &id)?;
 
     let driver_options_json: Option<String> = row.get("driver_options");
-    let driver_options = driver_options_json.and_then(|raw| {
-        if raw.is_empty() {
-            return None;
+    // The native reader fences malformed rows with native_options_supported.
+    let options = if engine == DatabaseEngine::PostgreSQL {
+        crate::AdapterOptions::default()
+    } else {
+        match driver_options_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+        {
+            Ok(options) => options.unwrap_or_default(),
+            Err(_) if !log_malformed => crate::AdapterOptions::default(),
+            Err(_) => return Err("Unsupported adapter configuration".into()),
         }
-        match serde_json::from_str::<crate::types::PgDriverOptions>(&raw) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                if log_malformed {
-                    log::warn!("ignoring malformed driver_options for connection {id}: {error}");
-                }
-                None
+    };
+    let driver_options = driver_options_json
+        .filter(|_| engine == DatabaseEngine::PostgreSQL)
+        .and_then(|raw| {
+            if raw.is_empty() {
+                return None;
             }
-        }
-    });
+            match serde_json::from_str::<crate::types::PgDriverOptions>(&raw) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    if log_malformed {
+                        log::warn!(
+                            "ignoring malformed driver_options for connection {id}: {error}"
+                        );
+                    }
+                    None
+                }
+            }
+        });
     let tls_options_json: Option<String> = row.get("tls_options");
     let tls_options = tls_options_json.and_then(|raw| {
         if raw.is_empty() {
@@ -898,6 +920,7 @@ fn row_to_connection_with_logging(
             ssh_tunnel,
         }),
         DatabaseEngine::MySQL => StoredConnection::MySQL(MySqlStoredConnection {
+            options,
             id,
             name,
             database,
@@ -915,6 +938,7 @@ fn row_to_connection_with_logging(
             ssh_tunnel,
         }),
         DatabaseEngine::SQLite => StoredConnection::SQLite(SqliteStoredConnection {
+            options,
             id,
             name,
             database,
@@ -930,6 +954,7 @@ fn row_to_connection_with_logging(
             organization,
         }),
         DatabaseEngine::ClickHouse => StoredConnection::ClickHouse(ClickHouseStoredConnection {
+            options,
             id,
             name,
             database,
@@ -947,7 +972,34 @@ fn row_to_connection_with_logging(
             url_path: row.get("url_path"),
             ssh_tunnel,
         }),
+        DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            let remote = crate::RemoteStoredConnection {
+                id,
+                name,
+                database,
+                host,
+                port,
+                user,
+                password: String::new(),
+                role,
+                environment,
+                safe_mode,
+                read_only,
+                last_activity_at,
+                organization,
+                options,
+                ssh_tunnel,
+                use_tls: row.get::<i64, _>("use_tls") != 0,
+                verify_tls_cert: row.get::<i64, _>("verify_tls_cert") != 0,
+            };
+            if engine == DatabaseEngine::SqlServer {
+                StoredConnection::SqlServer(remote)
+            } else {
+                StoredConnection::Cassandra(remote)
+            }
+        }
         DatabaseEngine::Redis => StoredConnection::Redis(RedisStoredConnection {
+            options,
             id,
             name,
             database,
@@ -1050,6 +1102,12 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
             .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
             && serde_json::from_value::<T>(value).is_ok()
     }
+    if row.get::<String, _>("engine") != "PostgreSQL" {
+        return row.get::<Option<String>, _>("tls_options").is_none()
+            && row
+                .get::<Option<String>, _>("driver_options")
+                .is_none_or(|raw| serde_json::from_str::<crate::AdapterOptions>(&raw).is_ok());
+    }
     valid::<crate::PgTlsOptions>(
         row.get("tls_options"),
         &[
@@ -1062,6 +1120,9 @@ fn native_options_supported(row: &sqlx::sqlite::SqliteRow) -> bool {
     ) && valid::<crate::PgDriverOptions>(
         row.get("driver_options"),
         &[
+            "applicationName",
+            "timeZone",
+            "lockTimeoutMs",
             "statementTimeoutMs",
             "idleInTransactionTimeoutMs",
             "connectTimeoutMs",
@@ -1124,6 +1185,9 @@ pub(crate) async fn upsert_connection_with<'e>(
         _ => (0, String::new()),
     };
     let (db_number, use_tls, verify_tls_cert) = match connection {
+        StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c) => {
+            (0, bool_to_i64(c.use_tls), bool_to_i64(c.verify_tls_cert))
+        }
         StoredConnection::Redis(c) => (
             i64::from(c.db_number),
             bool_to_i64(c.use_tls),
@@ -1170,9 +1234,7 @@ pub(crate) async fn upsert_connection_with<'e>(
         Some(serde_json::to_string(&tunnel.jump_chain).map_err(|error| error.to_string())?)
     };
     let ssh_tunnel_proxy_command = tunnel.proxy_command;
-    // ADR-0006: PG driver_options serialise to one JSON blob; other
-    // engines persist NULL so the column stays variant-aware without
-    // adding per-engine columns.
+    // Keep legacy rows with default options byte-compatible.
     let driver_options: Option<String> = match connection {
         StoredConnection::PostgreSQL(c) => match &c.driver_options {
             Some(options) => {
@@ -1180,7 +1242,12 @@ pub(crate) async fn upsert_connection_with<'e>(
             }
             None => None,
         },
-        _ => None,
+        _ => connection
+            .adapter_options()
+            .filter(|opts| **opts != crate::AdapterOptions::default())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| error.to_string())?,
     };
 
     sqlx::query(
@@ -2276,6 +2343,7 @@ mod tests {
 
     fn mysql_connection(id: &str) -> StoredConnection {
         StoredConnection::MySQL(MySqlStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: id.to_string(),
             name: "MySQL".to_string(),
@@ -2316,6 +2384,7 @@ mod tests {
                 ssh_tunnel: SshTunnelConfig::default(),
             }),
             StoredConnection::MySQL(MySqlStoredConnection {
+                options: Default::default(),
                 organization: Default::default(),
                 id: "mysql-policy".into(),
                 name: "MySQL policy".into(),
@@ -2333,6 +2402,7 @@ mod tests {
                 ssh_tunnel: SshTunnelConfig::default(),
             }),
             StoredConnection::SQLite(SqliteStoredConnection {
+                options: Default::default(),
                 organization: Default::default(),
                 id: "sqlite-policy".into(),
                 name: "SQLite policy".into(),
@@ -2348,6 +2418,7 @@ mod tests {
                 last_activity_at: None,
             }),
             StoredConnection::ClickHouse(ClickHouseStoredConnection {
+                options: Default::default(),
                 organization: Default::default(),
                 id: "clickhouse-policy".into(),
                 name: "ClickHouse policy".into(),
@@ -2366,6 +2437,7 @@ mod tests {
                 ssh_tunnel: SshTunnelConfig::default(),
             }),
             StoredConnection::Redis(RedisStoredConnection {
+                options: Default::default(),
                 organization: Default::default(),
                 id: "redis-policy".into(),
                 name: "Redis policy".into(),

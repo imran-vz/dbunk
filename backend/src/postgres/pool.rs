@@ -42,6 +42,9 @@ fn build_connect_options(spec: &ResolvedPostgresConnectSpec) -> PgConnectOptions
         // `Some("")` is intentional: it makes the stored value authoritative
         // and prevents SQLx from consulting `.pgpass` for passwordless records.
         .password(&spec.password);
+    if let Some(name) = &spec.driver_options.application_name {
+        options = options.application_name(name);
+    }
     options = super::tls::apply_to_pg_options(&spec.tls, &spec.host, &spec.connection_id, options);
     options
 }
@@ -90,10 +93,9 @@ async fn pool_for(connection: &StoredConnection) -> Result<PgPool, String> {
         .after_connect(move |conn, _meta| {
             let driver_options = driver_options.clone();
             Box::pin(async move {
-                // Driver options remain best-effort as a batch. A requested
-                // read-only GUC must apply before this socket enters the pool.
-                apply_driver_options_raw(conn, &driver_options, read_only).await?;
-                Ok(())
+                // A failed setting must not let a partially configured
+                // connection into the pool, especially before SET ROLE.
+                apply_driver_options_raw(conn, &driver_options, read_only).await
             })
         })
         .connect_with(options);
@@ -172,17 +174,8 @@ async fn apply_driver_options_raw(
     options: &crate::types::PgDriverOptions,
     read_only: bool,
 ) -> Result<(), sqlx::Error> {
-    for statement in super::options::driver_option_sql(options, false) {
-        if sqlx::query(&statement).execute(&mut *conn).await.is_err() {
-            // Preserve the original best-effort batch semantics: the first
-            // failed driver option stops the remaining optional statements.
-            break;
-        }
-    }
-    if read_only {
-        sqlx::query(super::options::READ_ONLY_SESSION_SQL)
-            .execute(&mut *conn)
-            .await?;
+    for statement in super::options::driver_option_sql(options, read_only) {
+        sqlx::query(&statement).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -216,6 +209,18 @@ mod tests {
             }),
             ssh_tunnel: Default::default(),
         })
+    }
+
+    #[test]
+    fn both_drivers_send_the_application_name_in_the_startup_packet() {
+        let mut spec = ResolvedPostgresConnectSpec::from_connection(&probe("application")).unwrap();
+        let name = "analytics; O'Brien";
+        spec.driver_options.application_name = Some(name.into());
+        assert_eq!(
+            build_connect_options(&spec).get_application_name(),
+            Some(name)
+        );
+        assert_eq!(spec.tokio_config().get_application_name(), Some(name));
     }
 
     #[test]

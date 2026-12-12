@@ -654,7 +654,7 @@ impl Registry {
 }
 
 /// Connect options from a resolved record (secret set, route applied).
-/// Server session defaults (time zone, `sql_mode`) are left untouched.
+/// Preserve the server's time zone unless explicitly overridden, and keep its sql_mode.
 pub(super) async fn connect_options(
     connection: &crate::MySqlStoredConnection,
 ) -> Result<MySqlConnectOptions, String> {
@@ -670,12 +670,25 @@ pub(super) async fn connect_options(
         })
         .username(&connection.user)
         .password(&connection.password)
-        .ssl_mode(crate::dispatch::transport::mysql_mode(connection)?
-            .parse::<MySqlSslMode>().map_err(|error| error.to_string())?)
-        .timezone(None)
+        .ssl_mode(
+            crate::dispatch::transport::mysql_mode(connection)?
+                .parse::<MySqlSslMode>()
+                .map_err(|error| error.to_string())?,
+        )
+        .timezone(connection.options.mysql_time_zone.clone())
         .pipes_as_concat(false)
         .no_engine_substitution(false)
         .statement_cache_capacity(32);
+    let (charset, collation) = crate::dispatch::transport::mysql_encoding(&connection.options)?;
+    if let Some(path) = &connection.options.mysql_socket {
+        options = options.socket(path);
+    }
+    if let Some(name) = charset {
+        options = options.charset(&name);
+    }
+    if let Some(name) = collation {
+        options = options.collation(&name);
+    }
     if !connection.database.trim().is_empty() {
         options = options.database(&connection.database);
     }
@@ -689,11 +702,14 @@ pub(super) async fn connect_options(
                 options = options.ssl_ca_from_pem(read_certificates(&ca)?);
             }
             if let (Some(cert), Some(key)) = (files.client_cert, files.client_key) {
-                options = options.ssl_client_cert_from_pem(read_certificates(&cert)?)
+                options = options
+                    .ssl_client_cert_from_pem(read_certificates(&cert)?)
                     .ssl_client_key_from_pem(read_pem(&key)?);
             }
             Ok(options)
-        }).await.map_err(|_| "Loading MySQL TLS material failed".to_string())?;
+        })
+        .await
+        .map_err(|_| "Loading MySQL TLS material failed".to_string())?;
     }
     Ok(options)
 }
@@ -747,7 +763,8 @@ impl Backend {
                     unreachable!("route keeps the engine");
                 };
                 let options = tokio::time::timeout_at(deadline, connect_options(mysql))
-                    .await.map_err(|_| unavailable("Loading MySQL options timed out"))?
+                    .await
+                    .map_err(|_| unavailable("Loading MySQL options timed out"))?
                     .map_err(MySqlSessionError::Unavailable)?;
                 let opened =
                     tokio::time::timeout_at(deadline, worker::connect(&options, mysql.read_only))

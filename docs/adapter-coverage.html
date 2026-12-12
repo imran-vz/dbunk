@@ -1,0 +1,50 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>dbunk · Native adapter coverage</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,light-dark(#24282e,#cdd2d9));font:14px/1.48 var(--font-sans,system-ui);color-scheme:light dark}
+main{max-width:960px;margin:auto}h1{font-size:21px;margin:12px 0 5px}h2{font-size:16px;margin:22px 0 7px}p{margin:6px 0 12px;max-width:78ch}
+a{color:var(--info,light-dark(#1856a1,#83b6ff));text-underline-offset:3px}
+table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px}
+th,td{text-align:left;vertical-align:top;padding:10px 8px;border-bottom:1px solid var(--border,light-dark(#d2d7dc,#30353c));overflow-wrap:anywhere}
+th:first-child{width:18%;padding-left:0}th:nth-child(2){width:42%}thead{color:var(--muted-foreground,light-dark(#4f5964,#a7b0bb))}tbody th a{display:block;font-size:11px;font-weight:400;margin-top:5px}
+td:last-child{border-left:2px solid var(--warning,#c08223);padding-left:12px}td span{display:block;font:12px/1.5 var(--font-mono,monospace);padding-top:5px}
+li{padding-bottom:6px}ol{padding-left:21px}footer{font-size:12px;border-top:1px solid var(--border,#8886);padding:10px 0}
+@media(max-width:570px){table,tbody,th,td,tr{display:block}thead{display:none}tbody th:first-child{width:100%;font-size:15px}tbody th a{display:inline;margin-left:10px}td{padding-left:0;border:0}td:last-child{margin-bottom:14px}td:last-child:before{content:"Still missing";font-weight:600;display:block}td:nth-child(2):before{content:"In the app";font-weight:600;display:block}}
+@media print {tr{break-inside:avoid}a{color:inherit}}
+</style></head><body><main>
+<h1>Where dbunk can replace a second client</h1>
+<p>All seven engines have native connection and query paths. PostgreSQL covers the most day-to-day work. SQL Server and Cassandra users can inspect objects and run statements, but still need another client for visual editing and administration.</p>
+<p>This inventory covers the macOS app on December 12, 2026. It comes from the code and local tests. Server versions, managed services and company authentication setups still need integration testing.</p>
+<table><thead><tr><th>Engine</th><th>In the app</th><th>Still missing or limited</th></tr></thead><tbody>
+<tr><th>PostgreSQL<a href="https://www.postgresql.org/docs/current/libpq-connect.html">libpq options</a></th>
+<td>Five TLS modes from disabled to full verification, CA and client certificates, server name, SSH, application name, time zone, role, search path, lock and statement timeouts. Transactions, data edits, schema changes, plans, backup and restore.<span>TCP 5432</span></td>
+<td>Multi-host failover, service files, GSSAPI and channel-binding controls, SSL allow mode, and full URI option import. Transaction pooling limits session settings. No PL/pgSQL debugger or general data comparison.</td></tr>
+<tr><th>MySQL<a href="https://dev.mysql.com/doc/refman/8.4/en/connection-options.html">Connection options</a></th>
+<td>TCP or local socket, SSH, five SSL modes, client identity and custom CA, UTF-8 charset, collation and time zone. Browse schemas, view definitions, run SQL, cancel queries and review schema changes.<span>TCP 3306</span></td>
+<td>Preferred mode can use plaintext. Over SSH, identity verification checks the loopback host. No separate TLS name, non-UTF-8 client encodings, routing across replicas, or full authentication plugin coverage. MariaDB needs separate compatibility checks.</td></tr>
+<tr><th>SQLite<a href="https://sqlite.org/pragma.html">Pragmas</a></th>
+<td>Existing local files, read-only access, foreign key enforcement, busy timeout, cache and memory mapping controls. Run scripts, browse data, inspect structure and review schema changes. TLS does not apply to local file access.</td>
+<td>No encrypted SQLCipher profiles, create-on-connect, custom extensions, or saved attachment sets. Session cache and memory mapping are requests that the SQLite build can limit. Seeding enforces foreign keys.</td></tr>
+<tr><th>ClickHouse<a href="https://clickhouse.com/docs/interfaces/http">HTTP interface</a></th>
+<td>HTTP or HTTPS, custom CA, client identity, proxy path, SSH, thread, time and memory limits. Browse tables, views and dictionaries, inspect sorting and partition keys, run SQL and cancel by query ID.<span>HTTP 8123 · HTTPS 8443</span></td>
+<td>No native TCP protocol, persistent HTTP session state or general settings editor. HTTPS over SSH needs a DNS name. No full parts, replicas, mutations or distributed-DDL management.</td></tr>
+<tr><th>Redis<a href="https://redis.io/docs/latest/develop/clients/redis-py/connect/">Client options</a></th>
+<td>ACL or password login, plaintext, TLS with optional CA and client identity, server name override, SSH for standalone, RESP2 or RESP3, logical databases, key scans, inspection and console. Sentinel discovers a primary on connect.<span>Standalone 6379 · Sentinel usually 26379</span></td>
+<td>Sentinel needs direct access, password-free discovery and permission to run ROLE on the primary. Reconnect to discover a failover. Cluster scans cover one node. No slot routing, cluster-wide scans or dedicated module editors.</td></tr>
+<tr><th>SQL Server<a href="https://learn.microsoft.com/en-us/sql/connect/ado-net/connection-string-syntax">Connection options</a></th>
+<td>TDS, SQL login or supplied Entra token, verified TLS by default, single custom CA, trust override or plaintext. Fixed TCP over SSH or direct named-instance discovery. Schema tree, keys, indexes, checks, views, paged browsing, multiple result sets and selected scripts with standalone GO separators.<span>TCP 1433 · Browser UDP 1434</span></td>
+<td>No Windows integrated login, automatic token refresh, Azure redirect handling, Always Encrypted or TDS 8 strict mode. Some types require casts. No reliable affected-row count, GO repeat counts, visual row editing or administration panels.</td></tr>
+<tr><th>Cassandra<a href="https://docs.rs/scylla/latest/scylla/client/session_builder/type.SessionBuilder.html">Driver options</a></th>
+<td>Multiple contact points, keyspace, local datacenter, consistency, serial consistency, LZ4 or Snappy, anonymous or password login. Verified TLS by default, optional client identity, trust override or plaintext. Keyspaces, tables, materialized views, keys, indexes and cursor paging.<span>CQL 9042</span></td>
+<td>Discovered nodes need reachable addresses and matching IP certificates or a shared certificate name. No DNS SNI, SSH forwarding of discovered nodes, cloud bundles, topology administration or visual mutations. Sort within a partition using CQL.</td></tr>
+</tbody></table>
+<h2>What to verify before switching</h2>
+<ol>
+<li>Use disposable instances for each supported version. Check plaintext, verified TLS, wrong host, unknown issuer, expired certificates and required client identity. Repeat through every permitted tunnel.</li>
+<li>Exercise role restrictions, primary changes, reconnects, mid-write disconnects and cancellation. Check the server directly before retrying an interrupted write. A stopped client cannot guarantee a rollback.</li>
+<li>Round-trip production-shaped types in test data. Include large objects, nulls, exact decimals, time zones, composite keys and nested collections. Check paging while another session writes.</li>
+<li>Compare daily workflows with <a href="https://docs.tableplus.com/">TablePlus</a> and <a href="https://dbeaver.com/docs/dbeaver/">DBeaver</a>. Prioritize editable grids, import and export, metadata search, query plans, permissions and safe schema changes per engine.</li>
+</ol>
+<footer>SQL Server and Cassandra tabs share a session per connection. Changing the database or opening a transaction affects the other tabs. Select a complete batch to run it. These drivers limit query results to 10,000 rows and 32 MiB across the request. A driver can allocate an individual value before the app enforces its display limit. Use server-side permissions for read-only accounts.</footer>
+</main></body></html>

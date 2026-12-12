@@ -4,7 +4,8 @@ use super::*;
 use crate::credentials::native_connections::{self, Change};
 pub use engine_connections::{
     DevelopmentClickHouseConnection, DevelopmentEndpoint, DevelopmentEngineConnection,
-    DevelopmentMySqlConnection, DevelopmentRedisConnection, DevelopmentSqliteConnection,
+    DevelopmentMySqlConnection, DevelopmentRedisConnection, DevelopmentRemoteConnection,
+    DevelopmentSqliteConnection,
 };
 
 #[path = "engine_connections.rs"]
@@ -61,6 +62,12 @@ pub struct DevelopmentTlsOptions {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevelopmentDriverOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_timeout_ms: Option<u32>,
     pub statement_timeout_ms: Option<u32>,
     pub idle_in_transaction_timeout_ms: Option<u32>,
     pub connect_timeout_ms: Option<u32>,
@@ -353,6 +360,11 @@ impl Backend {
                                 .transpose()?;
                             let mut connection =
                                 form.into_stored(connection_id.clone(), previous)?;
+                            if password.is_empty() && previous.is_some_and(|old| {
+                                matches!((old,&connection),(StoredConnection::SqlServer(a),StoredConnection::SqlServer(b)) if a.options.aad_token!=b.options.aad_token)
+                            }) {
+                                return Err("Enter a new credential when switching SQL Server authentication".into());
+                            }
                             if let Some(organization) = organization {
                                 *connection.organization_mut() = crate::ConnectionOrganization {
                                     folder: organization.folder.trim().into(),
@@ -827,17 +839,43 @@ async fn engine_probe(
         .map_err(|_| "SQLite database file check timed out".to_string())??;
     }
     let started = std::time::Instant::now();
-    let reason =
-        match tokio::time::timeout_at(deadline, crate::dispatch::ping_connection(connection)).await
-        {
-            Ok(Ok(_)) => {
-                return Ok(DevelopmentConnectionTest::Reachable {
-                    latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                })
+    let ping: futures_util::future::BoxFuture<'_, Result<(), String>> = Box::pin(async move {
+        use sqlx::{ConnectOptions, Connection};
+        match connection {
+            StoredConnection::MySQL(c) => {
+                let options = crate::backend::mysql_sessions::connect_options(c).await?;
+                let mut client = options.connect().await.map_err(|e| e.to_string())?;
+                client.ping().await.map_err(|e| e.to_string())?;
+                client.close().await.map_err(|e| e.to_string())
             }
-            Ok(Err(error)) => engine_connections::classify_engine_error(&error),
-            Err(_) => DevelopmentConnectionFailure::Timeout,
-        };
+            StoredConnection::SQLite(c) => {
+                let options = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&c.database)
+                    .create_if_missing(false)
+                    .read_only(true)
+                    .foreign_keys(c.options.foreign_keys.unwrap_or(false));
+                let options = crate::dispatch::transport::sqlite_options(options, &c.options)?;
+                let mut client = options.connect().await.map_err(|e| e.to_string())?;
+                sqlx::query("SELECT count(*) FROM sqlite_master")
+                    .execute(&mut client)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client.close().await.map_err(|e| e.to_string())
+            }
+            _ => crate::dispatch::ping_connection(connection)
+                .await
+                .map(|_| ()),
+        }
+    });
+    let reason = match tokio::time::timeout_at(deadline, ping).await {
+        Ok(Ok(_)) => {
+            return Ok(DevelopmentConnectionTest::Reachable {
+                latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            })
+        }
+        Ok(Err(error)) => engine_connections::classify_engine_error(&error),
+        Err(_) => DevelopmentConnectionFailure::Timeout,
+    };
     Ok(DevelopmentConnectionTest::Failed { reason })
 }
 
@@ -1032,6 +1070,9 @@ impl DevelopmentPostgresConnection {
                 server_name: tls.server_name,
             },
             driver_options: DevelopmentDriverOptions {
+                application_name: options.application_name,
+                time_zone: options.time_zone,
+                lock_timeout_ms: options.lock_timeout_ms,
                 statement_timeout_ms: options.statement_timeout_ms,
                 idle_in_transaction_timeout_ms: options.idle_in_transaction_timeout_ms,
                 connect_timeout_ms: options.connect_timeout_ms,
@@ -1060,6 +1101,9 @@ impl DevelopmentPostgresConnection {
         validate_driver_fields(
             self.driver_options.default_role.as_deref(),
             self.driver_options.default_search_path.as_deref(),
+            self.driver_options.application_name.as_deref(),
+            self.driver_options.time_zone.as_deref(),
+            self.driver_options.lock_timeout_ms,
         )?;
         validate_tls_fields(
             [
@@ -1104,6 +1148,9 @@ impl DevelopmentPostgresConnection {
                 server_name: self.tls.server_name,
             }),
             driver_options: Some(crate::PgDriverOptions {
+                application_name: self.driver_options.application_name,
+                time_zone: self.driver_options.time_zone,
+                lock_timeout_ms: self.driver_options.lock_timeout_ms,
                 statement_timeout_ms: self.driver_options.statement_timeout_ms,
                 idle_in_transaction_timeout_ms: self.driver_options.idle_in_transaction_timeout_ms,
                 connect_timeout_ms: self.driver_options.connect_timeout_ms,
@@ -1149,6 +1196,9 @@ pub(super) fn supported_fields(connection: &StoredConnection) -> bool {
         validate_driver_fields(
             options.default_role.as_deref(),
             options.default_search_path.as_deref(),
+            options.application_name.as_deref(),
+            options.time_zone.as_deref(),
+            options.lock_timeout_ms,
         )
         .is_ok()
     })
@@ -1204,7 +1254,25 @@ pub(in crate::backend) fn validate_tunnel_fields(
 fn validate_driver_fields(
     role: Option<&str>,
     search_path: Option<&[String]>,
+    application_name: Option<&str>,
+    time_zone: Option<&str>,
+    lock_timeout_ms: Option<u32>,
 ) -> Result<(), String> {
+    // PostgreSQL truncates application_name at NAMEDATALEN and rewrites
+    // non-printable characters in the activity view and server logs.
+    if application_name.is_some_and(|name| {
+        name.len() > 63 || !name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    }) {
+        return Err("Application name must fit 63 printable ASCII characters".into());
+    }
+    if time_zone.is_some_and(|zone| {
+        zone.trim().is_empty() || zone.len() > 256 || zone.chars().any(char::is_control)
+    }) {
+        return Err("Enter a PostgreSQL time zone of up to 256 bytes".into());
+    }
+    if lock_timeout_ms.is_some_and(|ms| ms > i32::MAX as u32) {
+        return Err("PostgreSQL lock timeout must be at most 2147483647 ms".into());
+    }
     if let Some(role) = role {
         validate_text(role, 256)?;
     }

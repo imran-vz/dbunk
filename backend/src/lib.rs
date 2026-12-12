@@ -67,7 +67,15 @@ pub(crate) fn quote_backtick(identifier: &str) -> String {
 
 pub(crate) fn qualified_table_name(engine: &DatabaseEngine, schema: &str, table: &str) -> String {
     match engine {
-        DatabaseEngine::PostgreSQL | DatabaseEngine::SQLite => {
+        DatabaseEngine::SqlServer => {
+            let bracket = |name: &str| format!("[{}]", name.replace(']', "]]"));
+            if schema.is_empty() {
+                bracket(table)
+            } else {
+                format!("{}.{}", bracket(schema), bracket(table))
+            }
+        }
+        DatabaseEngine::PostgreSQL | DatabaseEngine::SQLite | DatabaseEngine::Cassandra => {
             if schema.is_empty() {
                 quote_double(table)
             } else {
@@ -100,10 +108,12 @@ pub(crate) fn parse_total_rows(result: &QueryResult) -> Option<u64> {
 /// kept at the crate root so each engine module can reach it without
 /// re-implementing.
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2 + 2);
     output.push_str("0x");
     for byte in bytes {
-        output.push_str(&format!("{:02x}", byte));
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
     }
     output
 }

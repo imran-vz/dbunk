@@ -30,6 +30,7 @@ pub(crate) mod introspect;
 pub(crate) mod keyvalue;
 pub(crate) mod relational;
 pub(crate) mod seed;
+pub(crate) mod transport;
 
 // Re-export the helpers the engine modules (postgres, clickhouse) and
 // the native facade (`crate::backend`) reach for via `crate::dispatch::*`.
@@ -52,6 +53,12 @@ use crate::{
 /// `scan_keys`. The frontend can choose to hide the affordance rather
 /// than render a "not supported" wall.
 fn not_applicable(connection: &StoredConnection, operation: &str) -> String {
+    if connection.engine().storage_class() == StorageClass::NativeSession {
+        return format!(
+            "{operation} is unavailable through legacy dispatch. Open the native {} session.",
+            connection.engine().as_str()
+        );
+    }
     format!(
         "{operation} does not apply to {} — the concept does not exist on \
          this engine class.",
@@ -70,13 +77,19 @@ pub async fn ping_connection(connection: &StoredConnection) -> Result<ConnectRes
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::ping_connection(connection).await,
         StorageClass::KeyValue => keyvalue::ping_connection(connection).await,
+        #[cfg(feature = "isolated-profile")]
+        StorageClass::NativeSession => crate::backend::remote::ping(connection).await,
+        #[cfg(not(feature = "isolated-profile"))]
+        StorageClass::NativeSession => Err("This driver requires the native host".into()),
     }
 }
 
 pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<QueryResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::run_query(connection, query).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "SQL query execution")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "SQL query execution"))
+        }
     }
 }
 
@@ -85,7 +98,9 @@ pub async fn load_schema_explorer(
 ) -> Result<Vec<SchemaExplorer>, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::load_schema_explorer(connection).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Schema explorer")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Schema explorer"))
+        }
     }
 }
 
@@ -98,7 +113,9 @@ pub async fn fetch_table_structure(
         StorageClass::Relational => {
             relational::fetch_table_structure(connection, schema, table).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Table structure")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Table structure"))
+        }
     }
 }
 
@@ -110,7 +127,9 @@ pub async fn fetch_schema_relationships(
         StorageClass::Relational => {
             relational::fetch_schema_relationships(connection, schema).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Schema relationships")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Schema relationships"))
+        }
     }
 }
 
@@ -123,7 +142,9 @@ pub async fn fetch_table_schema_relationships(
         StorageClass::Relational => {
             relational::fetch_table_schema_relationships(connection, schema, table).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Schema relationships")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Schema relationships"))
+        }
     }
 }
 
@@ -135,7 +156,9 @@ pub async fn fetch_database_overview_stats(
         // Phase 1.3 lights up the keyvalue overview (KeyValueOverviewStats)
         // behind a separate Tauri command (`fetch_keyvalue_overview`). The
         // shared `DatabaseOverviewStats` envelope stays relational-only.
-        StorageClass::KeyValue => Err(not_applicable(connection, "Database overview stats")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Database overview stats"))
+        }
     }
 }
 
@@ -144,14 +167,18 @@ pub async fn fetch_relation_stats(
 ) -> Result<Vec<RelationInfo>, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::fetch_relation_stats(connection).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Relation stats")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Relation stats"))
+        }
     }
 }
 
 pub async fn fetch_server_details(connection: &StoredConnection) -> Result<ServerDetails, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::fetch_server_details(connection).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Server details")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Server details"))
+        }
     }
 }
 
@@ -160,7 +187,9 @@ pub async fn fetch_admin_snapshot(
 ) -> Result<PgAdminSnapshot, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::fetch_admin_snapshot(connection).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Admin tools")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Admin tools"))
+        }
     }
 }
 
@@ -170,7 +199,9 @@ pub async fn cancel_backend(
 ) -> Result<PgBackendActionResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::cancel_backend(connection, pid).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Backend cancel")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Backend cancel"))
+        }
     }
 }
 
@@ -180,7 +211,9 @@ pub async fn terminate_backend(
 ) -> Result<PgBackendActionResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::terminate_backend(connection, pid).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Backend terminate")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Backend terminate"))
+        }
     }
 }
 
@@ -190,7 +223,9 @@ pub async fn execute_ddl(
 ) -> Result<ExecuteDdlResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::execute_ddl(connection, sql).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "DDL execution")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "DDL execution"))
+        }
     }
 }
 
@@ -202,7 +237,9 @@ pub async fn export_ddl(
 ) -> Result<ExportDdlResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::export_ddl(connection, scope, schema, table).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "DDL export")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "DDL export"))
+        }
     }
 }
 
@@ -216,7 +253,9 @@ pub async fn refresh_materialized_view(
         StorageClass::Relational => {
             relational::refresh_materialized_view(connection, schema, view, concurrently).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Materialized view refresh")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Materialized view refresh"))
+        }
     }
 }
 
@@ -230,7 +269,9 @@ pub async fn run_maintenance(
         StorageClass::Relational => {
             relational::run_maintenance(connection, schema, table, action).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Table maintenance")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Table maintenance"))
+        }
     }
 }
 
@@ -244,7 +285,9 @@ pub async fn commit_cell_edits(
         StorageClass::Relational => {
             relational::commit_cell_edits(connection, schema, table, edits).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Cell edit commit")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Cell edit commit"))
+        }
     }
 }
 
@@ -256,7 +299,9 @@ pub async fn insert_row(
 ) -> Result<InsertRowResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::insert_row(connection, schema, table, values).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Row insert")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Row insert"))
+        }
     }
 }
 
@@ -318,7 +363,9 @@ where
             )
             .await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Table seeding")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Table seeding"))
+        }
     }
 }
 
@@ -334,7 +381,9 @@ pub async fn import_rows(
         StorageClass::Relational => {
             relational::import_rows(connection, schema, table, columns, rows, use_copy).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Row import")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Row import"))
+        }
     }
 }
 
@@ -375,7 +424,9 @@ pub async fn delete_rows(
 ) -> Result<DeleteRowsResult, String> {
     match connection.engine().storage_class() {
         StorageClass::Relational => relational::delete_rows(connection, schema, table, rows).await,
-        StorageClass::KeyValue => Err(not_applicable(connection, "Row delete")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Row delete"))
+        }
     }
 }
 
@@ -389,7 +440,9 @@ pub async fn poll_mutation_status(
         StorageClass::Relational => {
             relational::poll_mutation_status(connection, database, table, mutation_ids).await
         }
-        StorageClass::KeyValue => Err(not_applicable(connection, "Mutation polling")),
+        StorageClass::KeyValue | StorageClass::NativeSession => {
+            Err(not_applicable(connection, "Mutation polling"))
+        }
     }
 }
 
@@ -408,6 +461,8 @@ mod tests {
             (DatabaseEngine::SQLite, StorageClass::Relational),
             (DatabaseEngine::ClickHouse, StorageClass::Relational),
             (DatabaseEngine::Redis, StorageClass::KeyValue),
+            (DatabaseEngine::SqlServer, StorageClass::NativeSession),
+            (DatabaseEngine::Cassandra, StorageClass::NativeSession),
         ];
         for (engine, expected) in cases {
             assert_eq!(engine.storage_class(), *expected, "engine={:?}", engine);

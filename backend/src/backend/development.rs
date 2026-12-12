@@ -17,8 +17,9 @@ pub use connections::{
     DevelopmentConnectionOrganization, DevelopmentConnectionTest, DevelopmentDriverOptions,
     DevelopmentEndpoint, DevelopmentEngineConnection, DevelopmentEnvironment,
     DevelopmentMySqlConnection, DevelopmentPostgresConnection, DevelopmentRedisConnection,
-    DevelopmentRowWritePolicy, DevelopmentSafeMode, DevelopmentSafetyLevel,
-    DevelopmentSqliteConnection, DevelopmentSshTunnel, DevelopmentTlsMode, DevelopmentTlsOptions,
+    DevelopmentRemoteConnection, DevelopmentRowWritePolicy, DevelopmentSafeMode,
+    DevelopmentSafetyLevel, DevelopmentSqliteConnection, DevelopmentSshTunnel, DevelopmentTlsMode,
+    DevelopmentTlsOptions,
 };
 pub use connections::{
     RedisConsoleOutcome, RedisDatabase, RedisKey, RedisKeyInspection, RedisKeyValue, RedisOverview,

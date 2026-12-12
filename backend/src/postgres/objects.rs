@@ -2213,6 +2213,7 @@ mod tests {
     #[tokio::test]
     async fn object_catalog_rejects_non_postgresql_connections() {
         let connection = StoredConnection::SQLite(SqliteStoredConnection {
+            options: Default::default(),
             id: "sqlite".into(),
             name: "SQLite".into(),
             database: ":memory:".into(),

@@ -25,8 +25,7 @@ use crate::{RedisCapabilities, RedisModuleInfo, RedisStoredConnection};
 pub async fn probe(connection: &RedisStoredConnection) -> Result<(u64, RedisCapabilities), String> {
     log::info!("probe: starting for connection_id={}", connection.id);
     let start = Instant::now();
-    let tls = super::client::VerifiedTls::prepare(connection).await?;
-    let (mut conn, _driver) = connection::open_oneshot(connection, tls.as_ref()).await?;
+    let [(mut conn, _driver)] = super::topology::open::<1>(connection).await?;
 
     // PING first — the latency we report is the round-trip to PING,
     // not the whole capabilities pipeline.
@@ -141,14 +140,12 @@ fn parse_module_list(value: redis::Value) -> Option<Vec<RedisModuleInfo>> {
     };
     let mut out = Vec::with_capacity(modules.len());
     for module in modules {
-        let fields = match module {
-            redis::Value::Array(fields) => fields,
-            _ => continue,
+        let Ok(fields) = module.into_map_iter() else {
+            continue;
         };
         let mut name = None;
         let mut version = None;
-        let mut iter = fields.into_iter();
-        while let (Some(key), Some(value)) = (iter.next(), iter.next()) {
+        for (key, value) in fields {
             let key_str = value_to_string(key);
             let value_str = value_to_string(value);
             match (key_str.as_deref(), value_str) {
@@ -164,16 +161,10 @@ fn parse_module_list(value: redis::Value) -> Option<Vec<RedisModuleInfo>> {
     Some(out)
 }
 
-/// `CONFIG GET key` returns a 2-element array: `[key, value]`. We only
-/// want the value.
-fn parse_config_get_value(value: redis::Value) -> Option<String> {
-    let parts = match value {
-        redis::Value::Array(parts) => parts,
-        _ => return None,
-    };
-    let mut iter = parts.into_iter();
-    let _key = iter.next()?;
-    value_to_string(iter.next()?)
+/// CONFIG GET returns a flat array on RESP2 and a map on RESP3.
+pub(crate) fn parse_config_get_value(value: redis::Value) -> Option<String> {
+    let (_, value) = value.into_map_iter().ok()?.next()?;
+    value_to_string(value)
 }
 
 fn value_to_string(value: redis::Value) -> Option<String> {

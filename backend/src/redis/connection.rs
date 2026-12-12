@@ -199,7 +199,12 @@ async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String>
     log::debug!("preflight_tcp: connecting to {}", target);
     let started = std::time::Instant::now();
 
-    match tokio::time::timeout(TCP_PROBE_TIMEOUT, tokio::net::TcpStream::connect((host, port))).await {
+    match tokio::time::timeout(
+        TCP_PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    {
         Ok(Ok(_stream)) => {
             log::debug!(
                 "preflight_tcp: TCP reachable in {}ms",

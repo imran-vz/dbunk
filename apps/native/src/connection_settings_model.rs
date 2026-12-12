@@ -214,6 +214,15 @@ fn visit(
     )?;
     let d = &p.driver_options;
     row(
+        "Application name",
+        format_args!("{}", Optional(&d.application_name)),
+    )?;
+    row("Time zone", format_args!("{}", Optional(&d.time_zone)))?;
+    row(
+        "Lock timeout (ms)",
+        format_args!("{}", Optional(&d.lock_timeout_ms)),
+    )?;
+    row(
         "Statement timeout (ms)",
         format_args!("{}", Optional(&d.statement_timeout_ms)),
     )?;

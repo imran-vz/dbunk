@@ -256,13 +256,13 @@ pub async fn fetch_hash_on<C: redis::aio::ConnectionLike + Send>(
 ) -> Result<HashValuePayload, String> {
     match payload.mode {
         HashMode::Full => {
-            let raw: Vec<redis::Value> = redis::cmd("HGETALL")
+            let raw: redis::Value = redis::cmd("HGETALL")
                 .arg(&payload.key)
                 .query_async(&mut *conn)
                 .await
                 .map_err(connection::redis_err)?;
             Ok(HashValuePayload {
-                entries: pair_up(raw),
+                entries: pair_up(raw)?,
                 next_cursor: None,
             })
         }
@@ -276,25 +276,26 @@ pub async fn fetch_hash_on<C: redis::aio::ConnectionLike + Send>(
             if let Some(pattern) = payload.pattern.as_deref() {
                 cmd.arg("MATCH").arg(pattern);
             }
-            let (next, raw): (String, Vec<redis::Value>) = cmd
+            let (next, raw): (String, redis::Value) = cmd
                 .query_async(&mut *conn)
                 .await
                 .map_err(connection::redis_err)?;
             Ok(HashValuePayload {
-                entries: pair_up(raw),
+                entries: pair_up(raw)?,
                 next_cursor: if next == "0" { None } else { Some(next) },
             })
         }
     }
 }
 
-fn pair_up(values: Vec<redis::Value>) -> Vec<(SerializedValue, SerializedValue)> {
-    let mut iter = values.into_iter();
-    let mut out = Vec::new();
-    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-        out.push((value::serialize(k), value::serialize(v)));
-    }
-    out
+/// RESP2 uses flat arrays and RESP3 can use a map. Reject odd arrays
+/// instead of presenting an incomplete set of fields.
+fn pair_up(values: redis::Value) -> Result<Vec<(SerializedValue, SerializedValue)>, String> {
+    Ok(values
+        .into_map_iter()
+        .map_err(|_| "Invalid Redis field/value pairs".to_string())?
+        .map(|(k, v)| (value::serialize(k), value::serialize(v)))
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +529,7 @@ pub async fn fetch_sorted_set_on<C: redis::aio::ConnectionLike + Send>(
                 .await
                 .map_err(connection::redis_err)?;
             Ok(SortedSetValuePayload {
-                entries: parse_zset_entries(raw),
+                entries: parse_zset_entries(raw)?,
             })
         }
         ZsetMode::Byscore => {
@@ -554,25 +555,30 @@ pub async fn fetch_sorted_set_on<C: redis::aio::ConnectionLike + Send>(
                 .await
                 .map_err(connection::redis_err)?;
             Ok(SortedSetValuePayload {
-                entries: parse_zset_entries(raw),
+                entries: parse_zset_entries(raw)?,
             })
         }
     }
 }
 
-fn parse_zset_entries(values: Vec<redis::Value>) -> Vec<(SerializedValue, f64)> {
+fn parse_zset_entries(values: Vec<redis::Value>) -> Result<Vec<(SerializedValue, f64)>, String> {
+    use redis::Value;
+    const INVALID: &str = "Invalid Redis sorted-set reply";
     let mut iter = values.into_iter();
     let mut out = Vec::new();
-    while let (Some(member), Some(score)) = (iter.next(), iter.next()) {
-        let score_str = match value::serialize(score) {
-            SerializedValue::String { value, .. } => value,
-            SerializedValue::Int { value } => value.to_string(),
-            _ => "0".to_string(),
+    while let Some(item) = iter.next() {
+        let (member, score) = match item {
+            // WITHSCORES returns nested pairs and doubles in RESP3.
+            Value::Array(pair) => {
+                let [member, score]: [Value; 2] = pair.try_into().map_err(|_| INVALID)?;
+                (member, score)
+            }
+            member => (member, iter.next().ok_or(INVALID)?),
         };
-        let score_f64 = score_str.parse::<f64>().unwrap_or(0.0);
-        out.push((value::serialize(member), score_f64));
+        let score = redis::from_owned_redis_value::<f64>(score).map_err(|_| INVALID)?;
+        out.push((value::serialize(member), score));
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -664,10 +670,7 @@ pub async fn fetch_stream_on<C: redis::aio::ConnectionLike + Send>(
             _ => "?".to_string(),
         };
         let fields_value = iter.next().unwrap_or(redis::Value::Array(vec![]));
-        let field_pairs = match fields_value {
-            redis::Value::Array(values) => pair_up(values),
-            _ => vec![],
-        };
+        let field_pairs = pair_up(fields_value)?;
         entries.push(StreamEntry {
             id,
             fields: field_pairs,
@@ -890,7 +893,30 @@ pub async fn fetch_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{prefix_extent, tail_lrange_args};
+    use super::{pair_up, parse_zset_entries, prefix_extent, tail_lrange_args};
+
+    #[test]
+    fn resp3_and_resp2_collections_are_equivalent_without_fabricating_scores() {
+        use redis::Value;
+        let field = Value::BulkString(vec![0, 255]);
+        let text = Value::BulkString(b"-1.25".to_vec());
+        assert_eq!(
+            pair_up(Value::Array(vec![field.clone(), text.clone()])).unwrap(),
+            pair_up(Value::Map(vec![(field.clone(), text.clone())])).unwrap()
+        );
+        let pairs = parse_zset_entries(vec![Value::Array(vec![
+            field.clone(),
+            Value::Double(-1.25),
+        ])])
+        .unwrap();
+        assert_eq!(
+            pairs,
+            parse_zset_entries(vec![field.clone(), text]).unwrap()
+        );
+        assert_eq!(pairs[0].1, -1.25);
+        assert!(parse_zset_entries(vec![field.clone(), Value::Nil]).is_err());
+        assert!(pair_up(Value::Array(vec![field])).is_err());
+    }
 
     #[test]
     fn string_prefix_reports_growth_after_strlen() {

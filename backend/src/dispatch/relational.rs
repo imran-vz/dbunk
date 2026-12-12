@@ -33,13 +33,7 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 pub(crate) fn engine_name(engine: &DatabaseEngine) -> &'static str {
-    match engine {
-        DatabaseEngine::PostgreSQL => "PostgreSQL",
-        DatabaseEngine::MySQL => "MySQL",
-        DatabaseEngine::ClickHouse => "ClickHouse",
-        DatabaseEngine::SQLite => "SQLite",
-        DatabaseEngine::Redis => "Redis",
-    }
+    engine.as_str()
 }
 
 /// "We will support this on this engine — it just hasn't been
@@ -203,25 +197,47 @@ fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
                 return Err("MySQL host and user are required".to_string());
             }
             let port = if c.port == 0 { 3306 } else { c.port };
-            // MySQL's sqlx driver reads `ssl-mode` from the URL.
-            // Translate the binary toggle into the closest canonical
-            // values: `preferred` (negotiate-if-server-supports) when
-            // on, `disabled` when off.
-            let ssl_mode = if c.ssl { "preferred" } else { "disabled" };
-            Ok(format!(
-                "mysql://{}:{}@{}:{}/{}?ssl-mode={}",
+            let mode = super::transport::mysql_mode(c)?;
+            let (charset, collation) = super::transport::mysql_encoding(&c.options)?;
+            let host = if let Ok(ip) = c.host.parse::<std::net::Ipv6Addr>() {
+                format!("[{ip}]")
+            } else if c.host.contains(['/', '?', '#', '@', ':', '\\']) {
+                return Err("Enter a MySQL host without a protocol, port or parameters".into());
+            } else {
+                c.host.clone()
+            };
+            let mut dsn = format!(
+                "mysql://{}:{}@{host}:{port}/{}?ssl-mode={mode}",
                 percent_encode_url_component(&c.user),
                 percent_encode_url_component(&c.password),
-                c.host,
-                port,
                 percent_encode_url_component(&c.database),
-                ssl_mode
-            ))
+            );
+            for (key, value) in [
+                ("ssl-ca", &c.options.ca_path),
+                ("ssl-cert", &c.options.client_cert),
+                ("ssl-key", &c.options.client_key),
+                ("socket", &c.options.mysql_socket),
+                ("charset", &charset),
+                ("collation", &collation),
+                ("timezone", &c.options.mysql_time_zone),
+            ] {
+                if let Some(value) = value {
+                    dsn.push('&');
+                    dsn.push_str(key);
+                    dsn.push('=');
+                    dsn.push_str(&percent_encode_url_component(value));
+                }
+            }
+            Ok(dsn)
         }
         StoredConnection::SQLite(c) => sqlite_dsn(&c.database),
         StoredConnection::ClickHouse(_) => Err("ClickHouse uses HTTP client".to_string()),
-        StoredConnection::Redis(_) => {
-            unreachable!("BUG: relational dispatch reached for Redis — router contract violated")
+        StoredConnection::Redis(_)
+        | StoredConnection::SqlServer(_)
+        | StoredConnection::Cassandra(_) => {
+            unreachable!(
+                "BUG: non-SQLx engine reached relational dispatch — router contract violated"
+            )
         }
     }
 }
@@ -289,7 +305,9 @@ fn quote_order_column(engine: &DatabaseEngine, column: &str) -> String {
     match engine {
         DatabaseEngine::PostgreSQL | DatabaseEngine::SQLite => crate::quote_double(column),
         DatabaseEngine::MySQL | DatabaseEngine::ClickHouse => crate::quote_backtick(column),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -445,9 +463,34 @@ pub(super) async fn sqlx_connect(connection: &StoredConnection) -> Result<AnyCon
     ensure_sqlx_drivers();
     let dsn = sqlx_dsn(connection)?;
     let options = AnyConnectOptions::from_str(&dsn).map_err(|error| error.to_string())?;
-    AnyConnection::connect_with(&options)
+    let mut conn = AnyConnection::connect_with(&options)
         .await
-        .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))
+        .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))?;
+    if let StoredConnection::SQLite(sqlite) = connection {
+        // SQLx Any only exposes SQLite options supported by its URL parser.
+        // Apply explicit overrides before the first statement on each socket.
+        let timeout = super::transport::busy_timeout(&sqlite.options)?.as_millis();
+        if sqlite.options.busy_timeout_ms.is_some() {
+            conn.execute(format!("PRAGMA busy_timeout = {timeout}").as_str())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        for (name, value) in super::transport::sqlite_pragmas(&sqlite.options) {
+            conn.execute(format!("PRAGMA {name} = {value}").as_str())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(enabled) = sqlite.options.foreign_keys {
+            conn.execute(if enabled {
+                "PRAGMA foreign_keys = ON"
+            } else {
+                "PRAGMA foreign_keys = OFF"
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(conn)
 }
 
 /// Run a query through sqlx-Any. The shared path for engines we don't
@@ -455,12 +498,7 @@ pub(super) async fn sqlx_connect(connection: &StoredConnection) -> Result<AnyCon
 /// this via the native `postgres::run_query` route in
 /// [`run_query`] below; ClickHouse never reaches here.
 async fn run_sqlx_any(connection: &StoredConnection, query: &str) -> Result<QueryResult, String> {
-    ensure_sqlx_drivers();
-    let dsn = sqlx_dsn(connection)?;
-    let options = AnyConnectOptions::from_str(&dsn).map_err(|error| error.to_string())?;
-    let mut conn = AnyConnection::connect_with(&options)
-        .await
-        .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))?;
+    let mut conn = sqlx_connect(connection).await?;
     let start = Instant::now();
 
     if should_fetch_rows(query) {
@@ -516,12 +554,7 @@ async fn fetch_schema_explorer_sqlx(
                 .to_string(),
         );
     }
-    ensure_sqlx_drivers();
-    let dsn = sqlx_dsn(connection)?;
-    let options = AnyConnectOptions::from_str(&dsn).map_err(|error| error.to_string())?;
-    let mut conn = AnyConnection::connect_with(&options)
-        .await
-        .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))?;
+    let mut conn = sqlx_connect(connection).await?;
 
     match connection.engine() {
         DatabaseEngine::PostgreSQL => unreachable!("handled before opening a legacy connection"),
@@ -605,8 +638,8 @@ async fn fetch_schema_explorer_sqlx(
             // Defensive: caller should have routed CH away before now.
             Err("ClickHouse does not use the sqlx-Any path".to_string())
         }
-        DatabaseEngine::Redis => {
-            unreachable!("BUG: relational dispatch reached for Redis")
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
         }
     }
 }
@@ -703,22 +736,15 @@ pub async fn ping_connection(connection: &StoredConnection) -> Result<ConnectRes
             })
         }
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
-            ensure_sqlx_drivers();
-            let dsn = sqlx_dsn(connection)?;
             let start = Instant::now();
-            let options = AnyConnectOptions::from_str(&dsn).map_err(|error| error.to_string())?;
-            let _connection = AnyConnection::connect_with(&options)
-                .await
-                .map_err(|error| {
-                    friendly_sqlx_error(error, connection.host(), connection.port())
-                })?;
+            let _connection = sqlx_connect(connection).await?;
             Ok(ConnectResult {
                 latency_ms: start.elapsed().as_millis() as u64,
                 redis_capabilities: None,
             })
         }
-        DatabaseEngine::Redis => {
-            unreachable!("BUG: relational dispatch reached for Redis")
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
         }
     }
 }
@@ -731,7 +757,9 @@ pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<Que
         DatabaseEngine::PostgreSQL => postgres::run_query(connection, query).await,
         DatabaseEngine::ClickHouse => clickhouse::run_query(connection, query).await,
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => run_sqlx_any(connection, query).await,
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -743,7 +771,9 @@ pub async fn load_schema_explorer(
         DatabaseEngine::PostgreSQL | DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             fetch_schema_explorer_sqlx(connection).await
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -779,7 +809,9 @@ pub async fn fetch_table_structure(
                     }),
             }
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -802,7 +834,9 @@ pub async fn fetch_schema_relationships(
                 foreign_keys: Vec::new(),
             })
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -821,7 +855,9 @@ pub async fn fetch_table_schema_relationships(
                 foreign_keys: Vec::new(),
             })
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -835,7 +871,9 @@ pub async fn fetch_database_overview_stats(
             &connection.engine(),
             "Database overview stats",
         )),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -853,7 +891,9 @@ pub async fn fetch_relation_stats(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
             Ok(Vec::new())
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -867,7 +907,9 @@ pub async fn fetch_server_details(connection: &StoredConnection) -> Result<Serve
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
             Err(not_implemented_yet(&connection.engine(), "Server details"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -879,7 +921,9 @@ pub async fn fetch_admin_snapshot(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
             Err(not_implemented_yet(&connection.engine(), "Admin tools"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -892,7 +936,9 @@ pub async fn cancel_backend(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
             Err(not_implemented_yet(&connection.engine(), "Backend cancel"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -905,7 +951,9 @@ pub async fn terminate_backend(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => Err(
             not_implemented_yet(&connection.engine(), "Backend terminate"),
         ),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -919,7 +967,9 @@ pub async fn execute_ddl(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             Err(not_implemented_yet(&connection.engine(), "DDL execution"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -934,7 +984,9 @@ pub async fn export_ddl(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
             Err(not_implemented_yet(&connection.engine(), "DDL export"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -951,7 +1003,9 @@ pub async fn refresh_materialized_view(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => Err(
             not_implemented_yet(&connection.engine(), "Materialized view refresh"),
         ),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -968,7 +1022,9 @@ pub async fn run_maintenance(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => Err(
             not_implemented_yet(&connection.engine(), "Table maintenance"),
         ),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -989,7 +1045,9 @@ pub async fn commit_cell_edits(
             &connection.engine(),
             "Cell edit commit",
         )),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1007,7 +1065,9 @@ pub async fn insert_row(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             Err(not_implemented_yet(&connection.engine(), "Row insert"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1065,7 +1125,9 @@ where
             )
             .await
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1111,7 +1173,9 @@ pub async fn import_rows(
                 rows_affected,
             })
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1142,7 +1206,9 @@ pub async fn copy_table_rows(
         .map(|column| match source.engine() {
             DatabaseEngine::PostgreSQL | DatabaseEngine::SQLite => crate::quote_double(column),
             DatabaseEngine::MySQL | DatabaseEngine::ClickHouse => crate::quote_backtick(column),
-            DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+            DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+                unreachable!("BUG: non-SQLx engine reached relational dispatch")
+            }
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1212,7 +1278,9 @@ pub async fn delete_rows(
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             Err(not_implemented_yet(&connection.engine(), "Row delete"))
         }
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1231,7 +1299,9 @@ pub async fn poll_mutation_status(
         DatabaseEngine::PostgreSQL | DatabaseEngine::MySQL | DatabaseEngine::SQLite => Err(
             not_implemented_yet(&connection.engine(), "Mutation polling"),
         ),
-        DatabaseEngine::Redis => unreachable!("BUG: relational dispatch reached for Redis"),
+        DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
+            unreachable!("BUG: non-SQLx engine reached relational dispatch")
+        }
     }
 }
 
@@ -1244,6 +1314,7 @@ mod tests {
 
     fn sqlite_memory_connection() -> StoredConnection {
         StoredConnection::SQLite(crate::SqliteStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "sqlite".to_string(),
             name: "SQLite".to_string(),
@@ -1284,6 +1355,7 @@ mod tests {
 
     fn mysql_connection(user: &str, password: &str, database: &str) -> StoredConnection {
         StoredConnection::MySQL(crate::MySqlStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "mysql".to_string(),
             name: "MySQL".to_string(),
@@ -1481,6 +1553,44 @@ mod tests {
             dsn,
             "mysql://user%40name:p%3Aa%2Fs%25@db.example:3306/app%2Fdb?ssl-mode=preferred"
         );
+    }
+
+    #[test]
+    fn mysql_catalog_options_escape_socket_paths_and_signed_time_offsets() {
+        let mut connection = mysql_connection("user", "", "app");
+        let StoredConnection::MySQL(mysql) = &mut connection else {
+            unreachable!()
+        };
+        mysql.options.mysql_socket = Some("/tmp/main & replica.sock".into());
+        mysql.options.mysql_time_zone = Some("+05:30".into());
+        mysql.options.mysql_collation = Some("utf8mb4_bin".into());
+        let dsn = sqlx_dsn(&connection).unwrap();
+        let options = sqlx::mysql::MySqlConnectOptions::from_str(&dsn).unwrap();
+        assert_eq!(
+            options.get_socket().unwrap().as_path(),
+            std::path::Path::new("/tmp/main & replica.sock")
+        );
+        assert_eq!(options.get_collation(), Some("utf8mb4_bin"));
+        assert!(dsn.contains("timezone=%2B05%3A30"));
+    }
+
+    #[test]
+    fn mysql_legacy_dsn_preserves_verification_and_escapes_certificate_paths() {
+        let mut connection = mysql_connection("user", "", "app");
+        let StoredConnection::MySQL(mysql) = &mut connection else {
+            unreachable!()
+        };
+        mysql.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
+        mysql.options.ca_path = Some("/private/ca & roots.pem".into());
+        mysql.options.client_cert = Some("/client.pem".into());
+        mysql.options.client_key = Some("/key?ssl-mode=disabled".into());
+        let dsn = sqlx_dsn(&connection).unwrap();
+        let options = sqlx::mysql::MySqlConnectOptions::from_str(&dsn).unwrap();
+        assert!(matches!(
+            options.get_ssl_mode(),
+            sqlx::mysql::MySqlSslMode::VerifyIdentity
+        ));
+        assert!(dsn.ends_with("ssl-ca=%2Fprivate%2Fca%20%26%20roots.pem&ssl-cert=%2Fclient.pem&ssl-key=%2Fkey%3Fssl-mode%3Ddisabled"));
     }
 
     #[test]

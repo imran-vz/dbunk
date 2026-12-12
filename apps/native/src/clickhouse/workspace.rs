@@ -3,6 +3,7 @@
 //! connection is selected; tabs are session-scoped and never persisted.
 //! Connecting is explicit and never retried; a session from a superseded
 //! attempt is closed when it settles (see [`super::sessions`]).
+use super::driver::TabularSession;
 use super::{
     document::{ClickHouseDocument, DocumentEvent, Mode},
     sessions::{ClickHouseSessions, SessionsChanged},
@@ -13,7 +14,6 @@ use crate::{
     document_view::{ConnectionPhase, TabInfo},
     style,
 };
-use dbunk_lib::backend::clickhouse::ClickHouseSession;
 use gpui::{Context, Entity, EventEmitter, Subscription, Window, div, prelude::*, px};
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -50,11 +50,12 @@ impl ClickHouseWorkspace {
     pub fn new(
         host: Arc<Host>,
         connection: String,
+        engine: &'static str,
         retained: Rc<Cell<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sessions = cx.new(|_| ClickHouseSessions::new(host.clone()));
+        let sessions = cx.new(|_| ClickHouseSessions::new(host.clone(), engine));
         let tree = cx.new(|cx| {
             let mut tree = ClickHouseTree::new(host.clone(), sessions.clone(), window, cx);
             tree.set_connection(Some(connection.clone()), cx);
@@ -108,7 +109,7 @@ impl ClickHouseWorkspace {
 
     /// Ends the session and hands it back for a joined close. Tabs keep
     /// their contents; a reconnect gives them the new session.
-    pub fn disconnect(&mut self, cx: &mut Context<Self>) -> Option<ClickHouseSession> {
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) -> Option<TabularSession> {
         let connection = self.connection.clone();
         self.sessions
             .update(cx, |sessions, cx| sessions.disconnect(&connection, cx))

@@ -68,6 +68,9 @@ impl ResolvedPostgresConnectSpec {
             .port(self.port)
             .dbname(&self.database)
             .user(&self.user);
+        if let Some(name) = &self.driver_options.application_name {
+            config.application_name(name);
+        }
         if !self.password.is_empty() {
             config.password(&self.password);
         }

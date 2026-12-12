@@ -616,6 +616,23 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
         return false;
     }
 
+    // Session tuning (timeouts, consistency, cache sizes) does not
+    // change who receives credentials. Identity and routing choices do.
+    if let (Some(a), Some(b)) = (supplied.adapter_options(), stored.adapter_options()) {
+        if a.ca_path != b.ca_path
+            || a.client_cert != b.client_cert
+            || a.client_key != b.client_key
+            || a.server_name != b.server_name
+            || a.tunnel_server_name != b.tunnel_server_name
+            || a.mysql_socket != b.mysql_socket
+            || a.mysql_tls != b.mysql_tls
+            || a.aad_token != b.aad_token
+            || a.redis_sentinel != b.redis_sentinel
+        {
+            return false;
+        }
+    }
+
     match (supplied, stored) {
         (StoredConnection::PostgreSQL(a), StoredConnection::PostgreSQL(b)) => {
             crate::postgres::tls::ResolvedTls::from_postgres(a)
@@ -624,6 +641,10 @@ pub(crate) fn destination_matches(supplied: &StoredConnection, stored: &StoredCo
         (StoredConnection::MySQL(a), StoredConnection::MySQL(b)) => a.ssl == b.ssl,
         (StoredConnection::ClickHouse(a), StoredConnection::ClickHouse(b)) => {
             a.use_https == b.use_https && a.url_path == b.url_path
+        }
+        (StoredConnection::SqlServer(a), StoredConnection::SqlServer(b))
+        | (StoredConnection::Cassandra(a), StoredConnection::Cassandra(b)) => {
+            a.use_tls == b.use_tls && a.verify_tls_cert == b.verify_tls_cert
         }
         (StoredConnection::Redis(a), StoredConnection::Redis(b)) => {
             a.use_tls == b.use_tls && a.verify_tls_cert == b.verify_tls_cert
@@ -1015,6 +1036,7 @@ mod tests {
         .expect("seed credential");
 
         let connection = StoredConnection::Redis(crate::RedisStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "conn-1".into(),
             name: "redis".into(),

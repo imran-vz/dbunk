@@ -1,7 +1,7 @@
 //! Driver-independent file and policy checks. A configured certificate must
 //! never silently disappear because a different driver opened the socket.
-use crate::{AdapterOptions, MySqlStoredConnection, MySqlTlsMode, PgTlsMode};
 use crate::postgres::tls::{self, ResolvedTls};
+use crate::{AdapterOptions, MySqlStoredConnection, MySqlTlsMode, PgTlsMode};
 use std::sync::Arc;
 
 pub(crate) fn read_pem(path: &str) -> Result<Vec<u8>, String> {
@@ -12,7 +12,11 @@ pub(crate) fn has_material(options: &AdapterOptions) -> bool {
     options.ca_path.is_some() || options.client_cert.is_some() || options.client_key.is_some()
 }
 
-pub(crate) fn validate_material(options: &AdapterOptions, encrypted: bool, verify: bool) -> Result<(), String> {
+pub(crate) fn validate_material(
+    options: &AdapterOptions,
+    encrypted: bool,
+    verify: bool,
+) -> Result<(), String> {
     if !encrypted && has_material(options) {
         return Err("Certificate files require TLS".into());
     }
@@ -27,7 +31,10 @@ pub(crate) fn validate_material(options: &AdapterOptions, encrypted: bool, verif
 
 /// Native rustls connections use the system roots plus any configured CA,
 /// and always verify the original server name through a tunnel.
-pub(crate) fn verified_config(host: &str, options: &AdapterOptions) -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn verified_config(
+    host: &str,
+    options: &AdapterOptions,
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let tls = ResolvedTls {
         mode: PgTlsMode::VerifyFull,
         server_name: host.into(),
@@ -40,13 +47,83 @@ pub(crate) fn verified_config(host: &str, options: &AdapterOptions) -> Result<Ar
         .ok_or_else(|| "TLS verification is unavailable".into())
 }
 
+/// SQLx carries query text, result strings and parameters as UTF-8 and
+/// names MySQL's three-byte UTF-8 encoding "utf8". A collation on its own
+/// selects its charset, rather than inheriting an incompatible default.
+pub(crate) fn mysql_encoding(
+    options: &AdapterOptions,
+) -> Result<(Option<String>, Option<String>), String> {
+    let collation = options.mysql_collation.as_deref().map(|name| {
+        let name = name.to_ascii_lowercase();
+        match name.strip_prefix("utf8mb3_") {
+            Some(suffix) => format!("utf8_{suffix}"),
+            None => name,
+        }
+    });
+    let mut charset = options.mysql_charset.as_deref().map(|name| {
+        if name.eq_ignore_ascii_case("utf8mb3") {
+            "utf8".into()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    });
+    if let Some(name) = &collation {
+        let (prefix, suffix) = name.split_once('_').ok_or("Invalid MySQL collation")?;
+        if name.len() > 64
+            || suffix.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err("Invalid MySQL collation".into());
+        }
+        if charset.get_or_insert_with(|| prefix.to_owned()).as_str() != prefix {
+            return Err("MySQL collation must match the selected character set".into());
+        }
+    }
+    if !matches!(charset.as_deref(), None | Some("utf8" | "utf8mb4")) {
+        return Err(
+            "MySQL connections require utf8mb4, utf8mb3 or utf8 for text compatibility".into(),
+        );
+    }
+    Ok((charset, collation))
+}
+
 /// SQLx accepts underscore spellings on URLs. Both the native driver and
 /// the legacy catalog path parse this same value.
 pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static str, String> {
     use MySqlTlsMode::*;
     let options = &connection.options;
-    let mode = options.mysql_tls.unwrap_or(if connection.ssl { Preferred } else { Disabled });
-    validate_material(options, !matches!(mode, Disabled), matches!(mode, VerifyCa | VerifyIdentity))?;
+    if let Some(path) = &options.mysql_socket {
+        if connection.ssh_tunnel.enabled || options.tunnel_server_name.is_some() {
+            return Err("Choose a local MySQL socket or an SSH tunnel".into());
+        }
+        if !std::path::Path::new(path).is_absolute()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+        {
+            return Err("Enter an absolute MySQL socket path".into());
+        }
+    }
+    mysql_encoding(options)?;
+    // SQLx interpolates this value into SET time_zone='...' at startup.
+    // Allow IANA names, SYSTEM and offsets without accepting SQL quoting.
+    if let Some(zone) = &options.mysql_time_zone {
+        if zone.is_empty()
+            || zone.len() > 64
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b':'))
+        {
+            return Err("Enter a MySQL time zone name, SYSTEM or an offset such as +05:30".into());
+        }
+    }
+    let mode = options
+        .mysql_tls
+        .unwrap_or(if connection.ssl { Preferred } else { Disabled });
+    validate_material(
+        options,
+        !matches!(mode, Disabled),
+        matches!(mode, VerifyCa | VerifyIdentity),
+    )?;
     if matches!(mode, Preferred) && options.client_cert.is_some() {
         return Err("A MySQL client certificate requires a mode that enforces TLS".into());
     }
@@ -60,6 +137,12 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
 }
 
 pub(crate) fn busy_timeout(options: &AdapterOptions) -> Result<std::time::Duration, String> {
+    if options
+        .sqlite_cache_kib
+        .is_some_and(|kib| kib > i32::MAX as u32)
+    {
+        return Err("SQLite cache size exceeds 2147483647 KiB".into());
+    }
     let ms = options.busy_timeout_ms.unwrap_or(5000);
     // SQLite's sqlite3_busy_timeout() takes a signed int. SQLx panics
     // when converting a larger duration to milliseconds.
@@ -67,6 +150,33 @@ pub(crate) fn busy_timeout(options: &AdapterOptions) -> Result<std::time::Durati
         return Err("SQLite busy timeout exceeds 2147483647 ms".into());
     }
     Ok(std::time::Duration::from_millis(u64::from(ms)))
+}
+
+/// A negative cache_size tells SQLite the requested size is in KiB, not pages.
+pub(crate) fn sqlite_pragmas(
+    options: &AdapterOptions,
+) -> impl Iterator<Item = (&'static str, String)> {
+    [
+        options
+            .sqlite_cache_kib
+            .map(|kib| ("cache_size", format!("-{kib}"))),
+        options
+            .sqlite_mmap_bytes
+            .map(|bytes| ("mmap_size", bytes.to_string())),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+pub(crate) fn sqlite_options(
+    mut config: sqlx::sqlite::SqliteConnectOptions,
+    options: &AdapterOptions,
+) -> Result<sqlx::sqlite::SqliteConnectOptions, String> {
+    config = config.busy_timeout(busy_timeout(options)?);
+    for (name, value) in sqlite_pragmas(options) {
+        config = config.pragma(name, value);
+    }
+    Ok(config)
 }
 
 /// SQLx and redis-rs accept an empty PEM as a trust store. Check that at
@@ -80,4 +190,65 @@ pub(crate) fn read_certificates(path: &str) -> Result<Vec<u8>, String> {
         return Err("Invalid PEM certificate file".into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::postgres::tls::testdata;
+    use rustls::{
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
+        server::WebPkiClientVerifier,
+        RootCertStore, ServerConfig,
+    };
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    // db-example.pem is a self-signed test leaf for db.example using the
+    // existing fixture key. The server separately verifies the client CA.
+    async fn handshake(name: &str, options: &AdapterOptions) -> bool {
+        let cert = CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(testdata("client-key.pem")).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(testdata("ca.pem")).unwrap())
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
+        let server = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let connector = TlsConnector::from(verified_config(name, options).unwrap());
+        let (client, server) = tokio::io::duplex(65536);
+        let (connected, accepted) = tokio::join!(
+            connector.connect(ServerName::try_from(name.to_owned()).unwrap(), client),
+            acceptor.accept(server)
+        );
+        connected.is_ok() && accepted.is_ok()
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_checks_the_remote_name_trust_root_and_client_identity() {
+        let path = |name| Some(testdata(name).to_string_lossy().into_owned());
+        let mut options = AdapterOptions {
+            ca_path: path("db-example.pem"),
+            client_cert: path("client.pem"),
+            client_key: path("client-key.pem"),
+            ..Default::default()
+        };
+        assert!(handshake("db.example", &options).await);
+        assert!(!handshake("other.example", &options).await);
+        options.ca_path = None;
+        assert!(!handshake("db.example", &options).await);
+        options.ca_path = path("db-example.pem");
+        options.client_cert = None;
+        options.client_key = None;
+        assert!(!handshake("db.example", &options).await);
+    }
 }

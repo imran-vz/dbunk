@@ -273,7 +273,10 @@ pub fn build_postgres_uri(
                 .server_name
                 .as_ref()
                 .is_some_and(|name| !name.is_empty()),
-            driver_options: options.statement_timeout_ms.is_some()
+            driver_options: options.application_name.is_some()
+                || options.time_zone.is_some()
+                || options.lock_timeout_ms.is_some()
+                || options.statement_timeout_ms.is_some()
                 || options.idle_in_transaction_timeout_ms.is_some()
                 || options.connect_timeout_ms.is_some()
                 || options.keepalive_seconds.is_some()

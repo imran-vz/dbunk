@@ -40,9 +40,14 @@ required-features = ["isolated-profile"]
 default = []
 # Honors DBUNK_DEV_CONFIG_DIR in optimized builds, for measurement runs
 # against a disposable profile, and exposes the native host facade.
-isolated-profile = []
+isolated-profile = ["dep:num-bigint", "dep:scylla", "dep:tiberius", "dep:tokio-util"]
 
 [dependencies]
+num-bigint = { version = "0.4", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+scylla = { version = "=1.10.0", optional = true, default-features = false, features = ["rustls-023"] }
+tiberius = { version = "=0.12.3", optional = true, default-features = false, features = ["chrono", "tds73", "rustls"] }
+tokio-util = { version = "0.7", optional = true, features = ["compat"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

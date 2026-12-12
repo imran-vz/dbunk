@@ -358,6 +358,7 @@ mod sqlite_live_tests {
 
     fn connection(path: &str) -> StoredConnection {
         StoredConnection::SQLite(SqliteStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "seed-sqlite-test".into(),
             name: "seed sqlite test".into(),
@@ -693,6 +694,7 @@ mod mysql_live_tests {
 
     fn test_connection() -> StoredConnection {
         StoredConnection::MySQL(MySqlStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "seed-mysql-test".into(),
             name: "seed mysql test".into(),

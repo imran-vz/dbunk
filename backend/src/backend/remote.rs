@@ -1,0 +1,592 @@
+//! Stateful native TDS and CQL sessions. The registry invalidates live handles
+//! during credential, connection and bastion changes. No user statement is retried.
+mod cassandra;
+mod catalog;
+mod sql_server;
+mod statement;
+pub use statement::single_editor_statement;
+
+use super::clickhouse::{
+    ClickHouseColumn, ClickHouseRows, ClickHouseTruncation, StatementClassSummary,
+};
+use super::{bastions, Backend};
+use crate::safety::{
+    gate,
+    policy::{
+        assert_permitted, resolve_policy, AuditDisposition, ResolvedSafetyPolicy, SafetyRefusal,
+        WriteIntent,
+    },
+};
+use crate::{credentials, storage, ConnectResult, DatabaseEngine, StoredConnection};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Mutex as AsyncMutex};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const QUERY_LIMITS: Limits = Limits {
+    max_rows: 10_000,
+    max_bytes: 32 * 1024 * 1024,
+};
+
+/// Only built inside the backend, never serialized, logged or retained in the UI.
+struct Endpoint {
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    database: String,
+    tls: bool,
+    verify: bool,
+    ca_path: Option<String>,
+    client_cert: Option<String>,
+    client_key: Option<String>,
+    server_name: Option<String>,
+    read_only: bool,
+    aad_token: bool,
+    local_dc: Option<String>,
+    consistency: Option<String>,
+    serial_consistency: Option<String>,
+    compression: Option<String>,
+}
+
+impl Endpoint {
+    fn from_connection(connection: &StoredConnection) -> Result<Self, String> {
+        let (StoredConnection::SqlServer(c) | StoredConnection::Cassandra(c)) = connection else {
+            return Err("Choose a SQL Server or Cassandra connection".into());
+        };
+        let o = &c.options;
+        Ok(Self {
+            host: c.host.clone(),
+            port: connection.effective_port(),
+            user: c.user.clone(),
+            password: c.password.clone(),
+            database: c.database.clone(),
+            tls: c.use_tls,
+            verify: c.verify_tls_cert,
+            ca_path: o.ca_path.clone(),
+            client_cert: o.client_cert.clone(),
+            client_key: o.client_key.clone(),
+            server_name: o
+                .server_name
+                .clone()
+                .or_else(|| o.tunnel_server_name.clone()),
+            read_only: c.read_only,
+            aad_token: o.aad_token,
+            local_dc: o.local_dc.clone(),
+            consistency: o.consistency.clone(),
+            serial_consistency: o.serial_consistency.clone(),
+            compression: o.compression.clone(),
+        })
+    }
+}
+
+pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
+    let endpoint = Endpoint::from_connection(connection)?;
+    if connection.engine() == DatabaseEngine::SqlServer {
+        if endpoint.host.contains('\\')
+            && connection.ssh_tunnel().is_some_and(|route| route.enabled)
+        {
+            return Err(
+                "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
+            );
+        }
+        sql_server::validate(&endpoint)
+    } else {
+        cassandra::validate(&endpoint)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct Rows {
+    columns: Vec<(String, String)>,
+    rows: Vec<Vec<Option<String>>>,
+    additional: Vec<Rows>,
+    bytes: usize,
+    truncated: bool,
+    affected: Option<u64>,
+    runtime_ms: u64,
+}
+
+impl Rows {
+    fn new(columns: Vec<(String, String)>) -> Self {
+        let bytes = columns
+            .iter()
+            .map(|(name, ty)| name.len() + ty.len() + std::mem::size_of::<(String, String)>())
+            .sum();
+        Self {
+            columns,
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, row: Vec<Option<String>>, limits: Limits) -> bool {
+        let bytes = std::mem::size_of_val(&row)
+            + std::mem::size_of_val(row.as_slice())
+            + row.iter().flatten().map(String::len).sum::<usize>();
+        if self.rows.len() >= limits.max_rows || bytes > limits.max_bytes.saturating_sub(self.bytes)
+        {
+            self.truncated = true;
+            return false;
+        }
+        self.bytes += bytes;
+        self.rows.push(row);
+        true
+    }
+
+    fn into_grid(self) -> ClickHouseRows {
+        ClickHouseRows {
+            columns: self
+                .columns
+                .into_iter()
+                .map(|(name, type_name)| ClickHouseColumn { name, type_name })
+                .collect(),
+            truncated: self
+                .truncated
+                .then_some(if self.rows.len() >= QUERY_LIMITS.max_rows {
+                    ClickHouseTruncation::Rows
+                } else {
+                    ClickHouseTruncation::Bytes
+                }),
+            rows: self.rows,
+            runtime_ms: self.runtime_ms,
+            written_rows: self.affected,
+            approximate_order: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Query,
+    User(Option<Review>),
+    Metadata,
+    Page { offset: u64, limit: usize },
+}
+
+enum Client {
+    SqlServer(sql_server::Client),
+    Cassandra(Box<cassandra::Client>),
+}
+
+impl Client {
+    async fn connect(connection: &StoredConnection) -> Result<Self, String> {
+        let endpoint = Endpoint::from_connection(connection)?;
+        if connection.engine() == DatabaseEngine::SqlServer {
+            Ok(Self::SqlServer(
+                sql_server::Client::connect(&endpoint).await?,
+            ))
+        } else {
+            Ok(Self::Cassandra(Box::new(
+                cassandra::Client::connect(&endpoint).await?,
+            )))
+        }
+    }
+
+    async fn run(&mut self, sql: &str, limits: Limits, request: Request) -> Result<Rows, String> {
+        match self {
+            Self::SqlServer(client) if matches!(request, Request::User(_)) => {
+                client.script(sql, limits).await
+            }
+            Self::SqlServer(client) => client.query(sql, limits).await,
+            Self::Cassandra(client) => match request {
+                Request::Metadata => client.catalog(sql, limits).await,
+                Request::Query | Request::User(_) => client.query(sql, limits).await,
+                Request::Page { offset, limit } => client.browse(sql, offset, limit).await,
+            },
+        }
+    }
+}
+
+async fn connect(connection: &StoredConnection) -> Result<Client, String> {
+    let mut client = Client::connect(connection).await?;
+    let limits = Limits {
+        max_rows: 1,
+        max_bytes: 4096,
+    };
+    let rows = match &mut client {
+        Client::SqlServer(c) => c.query("SELECT 1", limits).await?,
+        Client::Cassandra(c) => {
+            c.catalog("SELECT release_version FROM system.local", limits)
+                .await?
+        }
+    };
+    if rows.rows.len() != 1 || rows.truncated {
+        return Err("Unexpected connection test response".into());
+    }
+    Ok(client)
+}
+
+pub(crate) async fn ping(connection: &StoredConnection) -> Result<ConnectResult, String> {
+    let start = Instant::now();
+    tokio::time::timeout(CONNECT_TIMEOUT, connect(connection))
+        .await
+        .map_err(|_| "Connection timed out")??;
+    Ok(ConnectResult {
+        latency_ms: start.elapsed().as_millis() as u64,
+        redis_capabilities: None,
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Registry(Mutex<Vec<Weak<Session>>>);
+
+impl Registry {
+    fn register(&self, session: &Arc<Session>) {
+        let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.retain(|weak| weak.strong_count() > 0);
+        sessions.push(Arc::downgrade(session));
+    }
+
+    pub(super) fn retire(&self, id: Option<&str>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|weak| {
+                let Some(session) = weak.upgrade() else {
+                    return false;
+                };
+                if id.is_some_and(|id| id != session.id) {
+                    return true;
+                }
+                session.invalidate();
+                false
+            });
+    }
+}
+
+/// A review is tied to the exact source and the current state of the shared
+/// session. A query in another tab can change database, role or transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Review {
+    generation: uuid::Uuid,
+    digest: [u8; 32],
+}
+
+impl Review {
+    fn new(generation: uuid::Uuid, sql: &str) -> Self {
+        Self {
+            generation,
+            digest: Sha256::digest(sql.as_bytes()).into(),
+        }
+    }
+}
+
+struct Socket {
+    generation: uuid::Uuid,
+    client: Client,
+    _route: Route,
+}
+
+struct Route(Option<bastions::ProbeRoute>, tokio::runtime::Handle);
+impl Drop for Route {
+    fn drop(&mut self) {
+        if let Some(route) = self.0.take() {
+            self.1.spawn_blocking(move || drop(route));
+        }
+    }
+}
+
+struct Session {
+    id: String,
+    engine: DatabaseEngine,
+    pool: sqlx::SqlitePool,
+    policy: ResolvedSafetyPolicy,
+    socket: AsyncMutex<Option<Socket>>,
+    closed: watch::Sender<bool>,
+    running: Mutex<Option<(String, watch::Sender<bool>)>>,
+}
+
+impl Session {
+    fn invalidate(&self) {
+        self.closed.send_replace(true);
+        if let Ok(mut socket) = self.socket.try_lock() {
+            socket.take();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RemoteSession(Arc<Session>);
+
+pub enum QueryOutcome<R = Review> {
+    Results(Vec<ClickHouseRows>),
+    NeedsConfirmation(Vec<StatementClassSummary>, R),
+}
+
+impl Backend {
+    pub async fn open_remote_session(&self, id: String) -> Result<RemoteSession, String> {
+        let authority = self.development()?;
+        let inner = self.0.clone();
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let open = self.development_call(move |state| async move {
+            Ok(async {
+                let _guard = credentials::mutation_guard(&state.credentials).await;
+                let (mut connection, valid) =
+                    storage::read_native_connection_by_id(&state.pool, &id)
+                        .await?
+                        .ok_or("Connection no longer exists")?;
+                if !valid || !authority.permits(&connection) {
+                    return Err("Unsupported connection settings".to_owned());
+                }
+                validate(&connection)?;
+                if !credentials::onboarding_completed(&state.pool).await? {
+                    return Err("Configure credential storage first".into());
+                }
+                let mode = crate::app::current_credential_mode(&state).await?;
+                let secrets = credentials::read_all_cached(&state.credentials, mode).await?;
+                connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
+                let session = Arc::new(Session {
+                    id,
+                    engine: connection.engine(),
+                    pool: state.pool.clone(),
+                    policy: resolve_policy(connection.policy()),
+                    socket: AsyncMutex::new(None),
+                    closed: watch::channel(false).0,
+                    running: Mutex::new(None),
+                });
+                inner.remote.register(&session);
+                drop(_guard);
+                let (route, connection) = bastions::route_probe(&state, connection, deadline)
+                    .await
+                    .map_err(|_| "SSH route could not be opened")?;
+                let route = Route(Some(route), tokio::runtime::Handle::current());
+                Ok((session, route, connection))
+            }
+            .await)
+        });
+        // Keep the global profile gate out of network I/O. Credentials and the
+        // registration are captured atomically above, retirement interrupts dial.
+        let (session, route, connection) = tokio::time::timeout_at(deadline, open)
+            .await
+            .map_err(|_| "Connection timed out")?
+            .map_err(|_| "Backend is closing")??;
+        let mut closed = session.closed.subscribe();
+        if *closed.borrow() {
+            return Err("Connection changed during setup".into());
+        }
+        let client = tokio::select! {
+            _ = closed.changed()=>return Err("Connection changed during setup".into()),
+            connected=tokio::time::timeout_at(deadline,connect(&connection))=>connected.map_err(|_|"Connection timed out")??,
+        };
+        let mut socket = session.socket.lock().await;
+        if *closed.borrow() || self.0.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Connection changed during setup".into());
+        }
+        *socket = Some(Socket {
+            generation: uuid::Uuid::new_v4(),
+            client,
+            _route: route,
+        });
+        drop(socket);
+        Ok(RemoteSession(session))
+    }
+}
+
+/// Hold the socket outside the shared slot while a request is in flight.
+/// Dropping the future mid-packet discards the socket, never reuses it.
+struct InFlight<'a> {
+    session: &'a Session,
+    socket: Option<Socket>,
+    slot: tokio::sync::MutexGuard<'a, Option<Socket>>,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.session
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if self.socket.is_some() {
+            self.session.invalidate();
+        }
+    }
+}
+
+impl RemoteSession {
+    fn engine(&self) -> DatabaseEngine {
+        self.0.engine
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn is_closed(&self) -> bool {
+        *self.0.closed.borrow()
+    }
+
+    pub async fn close(&self) {
+        self.0.invalidate();
+        self.0.socket.lock().await.take();
+    }
+
+    pub fn cancel(&self, id: &str) {
+        let running = self.0.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((active, signal)) = running.as_ref() {
+            if active == id {
+                signal.send_replace(true);
+            }
+        }
+    }
+
+    async fn run(
+        &self,
+        sql: &str,
+        limits: Limits,
+        id: &str,
+        request: Request,
+    ) -> Result<Rows, String> {
+        let started = Instant::now();
+        let mut closed = self.0.closed.subscribe();
+        let mut slot = self.0.socket.lock().await;
+        if *closed.borrow() {
+            return Err("Session closed. Reconnect to continue".into());
+        }
+        if let Request::User(review) = request {
+            let socket = slot.as_mut().ok_or("Session is unavailable")?;
+            if review.is_some_and(|review| review != Review::new(socket.generation, sql)) {
+                return Err("Statement or session changed. Run again to review.".into());
+            }
+            socket.generation = uuid::Uuid::new_v4();
+        }
+        let socket = slot.take().ok_or("Session is unavailable")?;
+        let mut flight = InFlight {
+            session: &self.0,
+            socket: Some(socket),
+            slot,
+        };
+        let (signal, mut stop) = watch::channel(false);
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.into(), signal));
+        let socket = flight
+            .socket
+            .as_mut()
+            .expect("the request owns this socket");
+        let timeout = if matches!(request, Request::Query | Request::User(_)) {
+            300
+        } else {
+            30
+        };
+        let result = tokio::select! {
+            biased;
+            _=closed.changed()=>return Err("Session closed during request".into()),
+            _=stop.changed()=>return Err("Stopped waiting. The server may still be running the statement".into()),
+            result=tokio::time::timeout(Duration::from_secs(timeout),socket.client.run(sql,limits,request))=>
+                result.map_err(|_|"Request timed out. Check the outcome before retrying")?,
+        };
+        let reusable = match &socket.client {
+            Client::SqlServer(c) => !c.is_closed(),
+            Client::Cassandra(_) => true,
+        };
+        if reusable && !self.is_closed() {
+            *flight.slot = flight.socket.take();
+        }
+        let mut rows = result?;
+        rows.runtime_ms = started.elapsed().as_millis() as u64;
+        Ok(rows)
+    }
+
+    async fn read(&self, sql: &str, limits: Limits, id: &str) -> Result<Rows, String> {
+        self.run(sql, limits, id, Request::Query).await
+    }
+
+    async fn browse_cql(
+        &self,
+        sql: &str,
+        offset: u64,
+        limit: usize,
+        query_id: &str,
+    ) -> Result<Rows, String> {
+        self.run(sql, QUERY_LIMITS, query_id, Request::Page { offset, limit })
+            .await
+    }
+
+    async fn metadata(&self, sql: &str, limits: Limits, id: &str) -> Result<Rows, String> {
+        self.run(sql, limits, id, Request::Metadata).await
+    }
+
+    pub async fn query(
+        &self,
+        sql: &str,
+        review: Option<Review>,
+        id: &str,
+    ) -> Result<QueryOutcome, String> {
+        let classes = statement::classify(self.engine(), sql)?;
+        let read_only = matches!(
+            classes.as_slice(),
+            [crate::postgres::sql_class::StatementClass::Read]
+        );
+        let intent = WriteIntent::Statement { classes };
+        let auth = match assert_permitted(&self.0.policy, &intent, review.is_some()) {
+            Err(SafetyRefusal::Blocked { reason, .. }) => return Err(reason.into()),
+            Err(SafetyRefusal::NeedsConfirmation { statements }) => {
+                let slot = self.0.socket.lock().await;
+                let socket = slot
+                    .as_ref()
+                    .ok_or("Session closed. Reconnect to continue")?;
+                return Ok(QueryOutcome::NeedsConfirmation(
+                    statements,
+                    Review::new(socket.generation, sql),
+                ));
+            }
+            Ok(auth) => auth,
+        };
+        let mut rows = self
+            .run(sql, QUERY_LIMITS, id, Request::User(review))
+            .await?;
+        if rows.truncated && self.is_closed() && !read_only {
+            return Err(
+                "Incomplete SQL Server response. Check the outcome before retrying.".into(),
+            );
+        }
+        if auth.audit_disposition() == AuditDisposition::RequiredAfterSuccess {
+            let command = if self.engine() == DatabaseEngine::SqlServer {
+                "sql_server_query"
+            } else {
+                "cassandra_query"
+            };
+            gate::record_override(&self.0.pool, &self.0.id, command, &intent).await;
+        }
+        let additional = std::mem::take(&mut rows.additional);
+        Ok(QueryOutcome::Results(
+            std::iter::once(rows)
+                .chain(additional)
+                .map(Rows::into_grid)
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_cannot_move_between_statements_or_session_states() {
+        let generation = uuid::Uuid::new_v4();
+        let review = Review::new(generation, "DELETE FROM t");
+        assert!(review != Review::new(generation, "DELETE FROM u"));
+        assert!(review != Review::new(uuid::Uuid::new_v4(), "DELETE FROM t"));
+    }
+
+    #[test]
+    fn rows_charge_null_slots_and_never_retain_a_partial_row() {
+        let mut rows = Rows::new(vec![("id".into(), "int".into())]);
+        let limits = Limits {
+            max_rows: 2,
+            max_bytes: rows.bytes
+                + std::mem::size_of::<Vec<Option<String>>>()
+                + std::mem::size_of::<Option<String>>(),
+        };
+        assert!(rows.push(vec![None], limits));
+        assert!(!rows.push(vec![Some("7".into())], limits));
+        assert_eq!(rows.rows, vec![vec![None]]);
+        assert!(rows.truncated);
+    }
+}

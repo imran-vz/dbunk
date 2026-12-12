@@ -72,6 +72,7 @@ pub struct RedisWorkspace {
     jobs: Vec<tokio::task::AbortHandle>,
     policy: Option<RedisPolicy>,
     version: Option<String>,
+    cluster_node: bool,
     keyspace: Keyspace,
     console: Console,
     rows: Rc<[(SharedString, Tone)]>,
@@ -127,6 +128,7 @@ impl RedisWorkspace {
             jobs: Vec::new(),
             policy: None,
             version: None,
+            cluster_node: false,
             keyspace: Keyspace::default(),
             console: Console::default(),
             rows: Rc::from(Vec::new()),
@@ -226,6 +228,7 @@ impl RedisWorkspace {
         let policy = session.policy();
         self.policy = Some(policy);
         self.version = overview.version;
+        self.cluster_node = overview.cluster_node;
         self.console.db = overview.default_db;
         self.keyspace = Keyspace::new(&overview.databases, overview.default_db);
         self.session = Some(session);
@@ -368,6 +371,7 @@ impl RedisWorkspace {
             |session| async move { session.overview().await },
             |this, result, cx| {
                 if let Ok(overview) = result {
+                    this.cluster_node = overview.cluster_node;
                     for db in this.keyspace.refresh(&overview.databases) {
                         this.load_page(db, cx);
                     }
@@ -840,6 +844,17 @@ impl RedisWorkspace {
             .flex()
             .flex_col()
             .child(header)
+            .when(self.cluster_node && self.session.is_some(), |tree| {
+                tree.child(
+                    div()
+                        .flex_none()
+                        .px(px(style::INSET_BAR))
+                        .py(px(style::S3))
+                        .text_size(px(style::FONT_SMALL))
+                        .text_color(style::dim())
+                        .child("Cluster node only. Scans and counts exclude other shards."),
+                )
+            })
             .child(body)
             .into_any_element()
     }

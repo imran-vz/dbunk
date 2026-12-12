@@ -528,6 +528,10 @@ impl Form {
         let mut section = ui::section("Connection").child(endpoint);
         if engine == Engine::Sqlite {
             section = section.child(hint("Choose an existing database file."));
+        } else if engine == Engine::SqlServer {
+            section = section.child(hint(
+                r"For a named instance, use host\instance and clear Port. SSH requires a host and TCP port.",
+            ));
         }
         content = content.child(section);
 
@@ -566,9 +570,17 @@ impl Form {
 
         let driver_fields: &[&str] = match engine {
             Engine::Postgres => &engine::POSTGRES_ONLY,
-            Engine::Sqlite => &["busy-timeout"],
+            Engine::Sqlite => &["busy-timeout", "sqlite-cache", "sqlite-mmap"],
+            Engine::MySql => &[
+                "mysql-socket",
+                "mysql-charset",
+                "mysql-collation",
+                "mysql-time-zone",
+            ],
+            Engine::ClickHouse => &["ch-threads", "ch-time", "ch-memory"],
+            Engine::Redis => &["redis-sentinel"],
+            Engine::SqlServer => &[],
             Engine::Cassandra => &["consistency", "serial-consistency", "compression"],
-            _ => &[],
         };
         if !driver_fields.is_empty() {
             let mut driver = grid(2);
@@ -585,6 +597,11 @@ impl Form {
                     self.toggles.get(toggle),
                     cx,
                 ));
+            }
+            if engine == Engine::Redis {
+                let toggle = engine::Toggle::RedisResp3;
+                driver=driver.child(self.button("RESP3",FormAction::EngineToggle(toggle),self.toggles.get(toggle),cx))
+                    .child(hint("For Sentinel, enter the service name and use the Sentinel hosts and port above. Credentials apply to the primary.").col_span_full());
             }
             content = content.child(ui::section("Driver options").child(driver));
         }

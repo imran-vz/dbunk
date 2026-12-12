@@ -10,7 +10,7 @@ The app is built with Rust and [GPUI](https://www.gpui.rs/) (Zed's UI framework,
 
 dbunk is **pre-alpha** and under heavy development. Expect rough edges, missing features, and breaking changes between releases. Do not point it at production databases yet.
 
-PostgreSQL has the most complete native support today. MySQL, SQLite, ClickHouse and Redis support exists in the backend and is being brought into the native app.
+The native app connects to PostgreSQL, MySQL, SQLite, ClickHouse, Redis, Microsoft SQL Server and Cassandra. PostgreSQL has the broadest editing and administration tools. SQL Server and Cassandra have read-only grids and support writes through the query editor, subject to the connection policy. See [adapter coverage and gaps](docs/adapter-coverage.html) for authentication, TLS and workflow limits.
 
 ## Install (pre-alpha)
 

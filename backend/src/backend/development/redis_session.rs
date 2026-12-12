@@ -11,7 +11,7 @@ use crate::redis::key_inspector::{
     self, FetchHashPayload, FetchListPayload, FetchSetPayload, FetchSortedSetPayload,
     FetchStreamPayload, FetchStringPayload, HashMode, KeyPayload, SetMode, ZsetMode,
 };
-use crate::redis::client::VerifiedTls;
+use crate::redis::topology;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
@@ -92,6 +92,8 @@ pub struct RedisDatabase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisOverview {
+    /// SCAN, INFO keyspace and DBSIZE are scoped to this single node.
+    pub cluster_node: bool,
     pub databases: Vec<RedisDatabase>,
     pub default_db: u8,
     pub version: Option<String>,
@@ -108,7 +110,7 @@ pub struct RedisKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisScanPage {
     pub keys: Vec<RedisKey>,
-    /// `None` when the scan is complete.
+    /// `None` when the selected node has returned cursor zero.
     pub next_cursor: Option<String>,
 }
 
@@ -165,9 +167,13 @@ struct Lane {
 }
 
 impl Lane {
-    async fn open(stored: &RedisStoredConnection, tls: Option<&VerifiedTls>) -> Result<Self, String> {
-        let (connection, driver) = redis_connection::open_oneshot(stored, tls).await?;
-        Ok(Self { connection, _driver: driver, db: stored.db_number, in_multi: false })
+    fn new((connection, driver): topology::Socket, db: u8) -> Self {
+        Self {
+            connection,
+            _driver: driver,
+            db,
+            in_multi: false,
+        }
     }
 }
 
@@ -194,8 +200,8 @@ pub struct RedisSession {
 impl Backend {
     /// Opens one owned Redis session for a saved connection. Credentials and
     /// the SSH route are resolved under the development gate; the sockets
-    /// open after it is released, all within [`REDIS_OPEN_TIMEOUT`]. There is
-    /// no retry: a failure returns and the caller decides.
+    /// open after it is released, all within [`REDIS_OPEN_TIMEOUT`]. Sentinel
+    /// discovery may try multiple endpoints before any user command runs.
     pub async fn open_redis_session(&self, id: String) -> Result<RedisSession, String> {
         let authority = self.development()?;
         let deadline = tokio::time::Instant::now() + REDIS_OPEN_TIMEOUT;
@@ -263,11 +269,7 @@ impl RedisSession {
         let policy = crate::safety::policy::resolve_policy(
             StoredConnection::Redis(connection.clone()).policy(),
         );
-        let tls = VerifiedTls::prepare(&connection).await?;
-        let (console, browse) = tokio::try_join!(
-            Lane::open(&connection, tls.as_ref()),
-            Lane::open(&connection, tls.as_ref()),
-        )?;
+        let [console, browse] = topology::open::<2>(&connection).await?;
         Ok(Self {
             connection_id: connection.id.clone(),
             policy: RedisPolicy {
@@ -275,8 +277,8 @@ impl RedisSession {
                 confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
             },
             default_db: connection.db_number,
-            console: tokio::sync::Mutex::new(console),
-            browse: tokio::sync::Mutex::new(browse),
+            console: tokio::sync::Mutex::new(Lane::new(console, connection.db_number)),
+            browse: tokio::sync::Mutex::new(Lane::new(browse, connection.db_number)),
             lost: std::sync::Mutex::new(None),
             _route: route,
         })
@@ -400,18 +402,35 @@ impl RedisSession {
         let server: String = self
             .query(&mut lane.connection, redis::cmd("INFO").arg("server"))
             .await?;
-        let configured = match self
-            .query::<Vec<String>>(
-                &mut lane.connection,
-                redis::cmd("CONFIG").arg("GET").arg("databases"),
-            )
-            .await
-        {
-            Ok(reply) => reply.get(1).and_then(|count| count.parse::<u32>().ok()),
-            Err(RedisSessionError::Failed(_)) => None,
-            Err(lost) => return Err(lost),
+        let cluster_node = match info_field(&server, "redis_mode").as_deref() {
+            Some("cluster") => true,
+            Some("standalone") => false,
+            _ => {
+                let cluster: String = self
+                    .query(&mut lane.connection, redis::cmd("INFO").arg("cluster"))
+                    .await?;
+                info_field(&cluster, "cluster_enabled").as_deref() == Some("1")
+            }
+        };
+        // Cluster nodes accept only database zero, even if CONFIG lists more.
+        let configured = if cluster_node {
+            Some(1)
+        } else {
+            match self
+                .query::<redis::Value>(
+                    &mut lane.connection,
+                    redis::cmd("CONFIG").arg("GET").arg("databases"),
+                )
+                .await
+            {
+                Ok(reply) => crate::redis::capabilities::parse_config_get_value(reply)
+                    .and_then(|count| count.parse::<u32>().ok()),
+                Err(RedisSessionError::Failed(_)) => None,
+                Err(lost) => return Err(lost),
+            }
         };
         Ok(RedisOverview {
+            cluster_node,
             databases: databases(configured, &parse_keyspace(&keyspace), self.default_db),
             default_db: self.default_db,
             version: info_field(&server, "redis_version")
@@ -449,16 +468,19 @@ impl RedisSession {
                         .arg(REDIS_SCAN_COUNT),
                 )
                 .await?;
+            // COUNT is only a hint. Advancing the cursor after truncating
+            // a batch would hide keys and could report a false completion.
+            if batch.len() > REDIS_PAGE_KEYS - names.len() {
+                return Err(RedisSessionError::Failed(format!(
+                    "Scan incomplete. The server returned more than {REDIS_PAGE_KEYS} keys in one page. Narrow the pattern."
+                )));
+            }
             names.extend(batch);
             cursor = next;
             if cursor == "0" || names.len() >= REDIS_SCAN_COUNT as usize {
                 break;
             }
         }
-        // COUNT is a hint; a large batch is cut and resumed from the server's
-        // cursor, so the cut names are skipped for this page only. Callers
-        // treat pages as samples, never as an exact listing.
-        names.truncate(REDIS_PAGE_KEYS);
         let kinds: Vec<String> = if names.is_empty() {
             Vec::new()
         } else {
@@ -468,6 +490,11 @@ impl RedisSession {
             }
             self.pipeline(&mut lane.connection, &pipe).await?
         };
+        if kinds.len() != names.len() {
+            return Err(RedisSessionError::Failed(
+                "Scan incomplete. Redis omitted key types".into(),
+            ));
+        }
         Ok(RedisScanPage {
             keys: names
                 .into_iter()
@@ -1279,7 +1306,9 @@ pub(crate) fn databases(
             .map_or(0, |(_, keys)| *keys)
     };
     let indexes: Vec<u8> = match configured {
-        Some(count) => (0..count.min(u32::from(REDIS_MAX_DATABASES))).map(|db| db as u8).collect(),
+        Some(count) => (0..count.min(u32::from(REDIS_MAX_DATABASES)))
+            .map(|db| db as u8)
+            .collect(),
         None => {
             let mut indexes: Vec<u8> = keyspace
                 .iter()

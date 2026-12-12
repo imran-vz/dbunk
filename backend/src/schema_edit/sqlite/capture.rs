@@ -121,8 +121,7 @@ pub(super) async fn capture_table(
 ) -> Result<SchemaBaseline, String> {
     for _ in 0..CAPTURE_ATTEMPTS {
         let before = drift_token(connection, schema).await.map_err(db_error)?;
-        let mut baseline =
-            capture_once(connection, schema, table, sqlite_version, before).await?;
+        let mut baseline = capture_once(connection, schema, table, sqlite_version, before).await?;
         let after = drift_token(connection, schema).await.map_err(db_error)?;
         if after == baseline.drift {
             if estimate_rows && baseline.editable == Editability::Editable {

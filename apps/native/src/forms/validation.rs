@@ -26,7 +26,9 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         let host = trimmed("host");
         if host.is_empty() {
             errors.push(("host", "Enter a host".into()));
-        } else if engine == Engine::Cassandra {
+        } else if engine == Engine::Cassandra
+            || (engine == Engine::Redis && !trimmed("redis-sentinel").is_empty())
+        {
             if host
                 .split(',')
                 .map(str::trim)
@@ -38,7 +40,11 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
             errors.push(("host", "Host cannot contain spaces".into()));
         }
     }
-    if engine.shows("port") && !matches!(trimmed("port").parse::<u16>(), Ok(1..)) {
+    if engine == Engine::SqlServer && trimmed("host").contains('\\') {
+        if !trimmed("port").is_empty() {
+            errors.push(("port", "Clear for a named instance".into()));
+        }
+    } else if engine.shows("port") && !matches!(trimmed("port").parse::<u16>(), Ok(1..)) {
         errors.push(("port", "1–65535".into()));
     }
     if engine == Engine::Postgres {

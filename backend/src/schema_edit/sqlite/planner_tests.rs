@@ -557,10 +557,9 @@ fn the_inbound_note_names_each_referencing_table_once() {
     draft.add_column("extra", "TEXT");
     let preview = plan_review(&baseline, &draft, &PlanOptions::default()).unwrap();
     assert!(
-        preview
-            .notes
-            .iter()
-            .any(|note| note.text.contains("Foreign keys in sessions, audit reference")),
+        preview.notes.iter().any(|note| note
+            .text
+            .contains("Foreign keys in sessions, audit reference")),
         "{:?}",
         preview.notes
     );

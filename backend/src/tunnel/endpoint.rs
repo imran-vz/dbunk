@@ -216,7 +216,10 @@ mod tests {
         };
         assert_eq!(redis.host, "127.0.0.1");
         assert_eq!(redis.port, 49152);
-        assert_eq!(redis.options.tunnel_server_name.as_deref(), Some("redis.internal"));
+        assert_eq!(
+            redis.options.tunnel_server_name.as_deref(),
+            Some("redis.internal")
+        );
         assert_eq!(redis.db_number, 2);
         assert!(redis.ssh_tunnel.enabled);
     }

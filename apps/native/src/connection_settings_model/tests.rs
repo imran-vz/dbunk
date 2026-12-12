@@ -36,6 +36,7 @@ fn identity_and_supported_dispatch_are_exact() {
     records[1].engine = "SQLite".into();
     records[1].settings = Some(DevelopmentEngineConnection::SQLite(
         DevelopmentSqliteConnection {
+            options: Default::default(),
             name: "file".into(),
             path: "/data/app.db".into(),
             environment: Default::default(),

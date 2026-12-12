@@ -392,6 +392,7 @@ fn form(
     read_only: bool,
 ) -> DevelopmentEngineConnection {
     DevelopmentEngineConnection::ClickHouse(DevelopmentClickHouseConnection {
+        options: Default::default(),
         name: format!("Events {port} {environment:?} {read_only}"),
         host: "127.0.0.1".into(),
         port,

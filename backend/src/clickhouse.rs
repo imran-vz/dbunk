@@ -110,8 +110,14 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
     if ch.use_https && url.scheme() != "https" {
         return Err("ClickHouse HTTPS cannot use an HTTP URL".into());
     }
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-        return Err("Use a ClickHouse host without credentials, query parameters or a fragment".into());
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "Use a ClickHouse host without credentials, query parameters or a fragment".into(),
+        );
     }
     let path = if ch.url_path.trim().is_empty() {
         "/".to_string()
@@ -124,6 +130,20 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("default_format", "JSONCompact");
+        // Keep engine settings separate from HTTP controls, credentials and
+        // the statement body. Zero is an explicit server value, not omission.
+        for (key, value) in [
+            ("max_threads", ch.options.max_threads.map(u64::from)),
+            (
+                "max_execution_time",
+                ch.options.max_execution_time.map(u64::from),
+            ),
+            ("max_memory_usage", ch.options.max_memory_usage),
+        ] {
+            if let Some(value) = value {
+                pairs.append_pair(key, &value.to_string());
+            }
+        }
         if !ch.database.is_empty() {
             pairs.append_pair("database", &ch.database);
         }
@@ -1358,24 +1378,39 @@ mod tests {
     #[tokio::test]
     async fn client_auth_uses_the_remote_tls_name_and_never_falls_back_to_http() {
         let mut connection = ch_conn("127.0.0.1", "", 38443);
-        let path = |name| crate::postgres::tls::testdata(name).to_string_lossy().into_owned();
+        let path = |name| {
+            crate::postgres::tls::testdata(name)
+                .to_string_lossy()
+                .into_owned()
+        };
         let ch = ch_mut(&mut connection);
         ch.options.tunnel_server_name = Some("ch.internal".into());
         ch.options.ca_path = Some(path("ca.pem"));
         ch.options.client_cert = Some(path("client.pem"));
         ch.options.client_key = Some(path("client-key.pem"));
         ch.user = "analyst".into();
-        assert!(http::request(as_ch(&connection).unwrap(), url(&connection).unwrap()).await.is_err());
+        assert!(
+            http::request(as_ch(&connection).unwrap(), url(&connection).unwrap())
+                .await
+                .is_err()
+        );
         ch_mut(&mut connection).use_https = true;
         let request = http::request(as_ch(&connection).unwrap(), url(&connection).unwrap())
-            .await.unwrap().build().unwrap();
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
         assert_eq!(request.url().host_str(), Some("ch.internal"));
         assert_eq!(request.url().port(), Some(38443));
         assert_eq!(request.headers()["X-ClickHouse-User"], "analyst");
         assert_eq!(request.headers()["X-ClickHouse-SSL-Certificate-Auth"], "on");
         assert!(!request.headers().contains_key("Authorization"));
         ch_mut(&mut connection).options.tunnel_server_name = Some("192.0.2.1".into());
-        assert!(http::request(as_ch(&connection).unwrap(), url(&connection).unwrap()).await.is_err());
+        assert!(
+            http::request(as_ch(&connection).unwrap(), url(&connection).unwrap())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -1393,6 +1428,21 @@ mod tests {
         let built = url(&connection).expect("url");
         assert_eq!(built.scheme(), "https");
         assert_eq!(built.host_str(), Some("ch.example.com"));
+    }
+
+    #[test]
+    fn request_limits_preserve_zero_and_large_memory_values() {
+        let mut connection = ch_conn("localhost", "events", 0);
+        let options = &mut ch_mut(&mut connection).options;
+        options.max_execution_time = Some(0);
+        options.max_memory_usage = Some(8 * 1024 * 1024 * 1024);
+        let url = url(&connection).unwrap();
+        let pairs = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(pairs["max_execution_time"], "0");
+        assert_eq!(pairs["max_memory_usage"], "8589934592");
+        assert!(!pairs.contains_key("max_threads"));
     }
 
     #[test]

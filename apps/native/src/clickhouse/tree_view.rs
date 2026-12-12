@@ -1,6 +1,7 @@
 //! Sidebar object tree for the selected ClickHouse connection. The catalog is
 //! read once per session (and on explicit Refresh) by an owned task that is
 //! aborted when the connection, session or view goes away.
+use super::driver::TabularSession;
 use super::{
     sessions::{ClickHouseSessions, SessionsChanged},
     tree_model::{self, ObjectKind, Row, RowKind, TreeState},
@@ -8,7 +9,7 @@ use super::{
 use crate::{
     accessible_editor::AccessibleEditor, controller::Host, document_view::ConnectionPhase, style,
 };
-use dbunk_lib::backend::clickhouse::{ClickHouseCatalog, ClickHouseErrorKind, ClickHouseSession};
+use dbunk_lib::backend::clickhouse::{ClickHouseCatalog, ClickHouseErrorKind};
 use editor::{Editor, EditorEvent};
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Role, SharedString, Subscription,
@@ -31,7 +32,7 @@ pub enum TreeEvent {
 struct Loaded {
     catalog: Option<Arc<ClickHouseCatalog>>,
     /// The session the catalog was read with; a new session reloads it.
-    session: Option<ClickHouseSession>,
+    session: Option<TabularSession>,
     state: TreeState,
     error: Option<String>,
 }
@@ -170,7 +171,7 @@ impl ClickHouseTree {
         cx.notify();
     }
 
-    fn start_load(&mut self, id: String, session: ClickHouseSession, cx: &mut Context<Self>) {
+    fn start_load(&mut self, id: String, session: TabularSession, cx: &mut Context<Self>) {
         let reader = session.clone();
         let read = self
             .host
@@ -410,7 +411,7 @@ impl Render for ClickHouseTree {
         div()
             .id("clickhouse-objects")
             .role(Role::Group)
-            .aria_label("ClickHouse databases and objects")
+            .aria_label("Database objects")
             .flex()
             .flex_col()
             .flex_1()
@@ -434,7 +435,7 @@ impl Render for ClickHouseTree {
                     )
                     .child(self.header_button(
                         "clickhouse-new-query",
-                        "New ClickHouse query",
+                        "New query",
                         "icons/terminal.svg",
                         self.connection.is_some(),
                         cx,

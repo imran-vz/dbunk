@@ -219,6 +219,7 @@ fn build_connection(
             ssh_tunnel: SshTunnelConfig::default(),
         }),
         DatabaseEngine::MySQL => StoredConnection::MySQL(MySqlStoredConnection {
+            options: Default::default(),
             id: connection_id.to_string(),
             name: server.name.clone(),
             database: server.database.clone(),

@@ -11,6 +11,8 @@
 pub mod admin;
 pub mod bastions;
 pub mod clickhouse;
+pub mod remote;
+pub use crate::types::{AdapterOptions, MySqlTlsMode};
 pub mod completion;
 pub mod connection_diagnosis;
 pub mod connection_uri;
@@ -84,7 +86,8 @@ pub use development::row_write_policy;
 pub use development::WorkspaceShell;
 pub use development::{
     DevelopmentClickHouseConnection, DevelopmentEndpoint, DevelopmentEngineConnection,
-    DevelopmentMySqlConnection, DevelopmentRedisConnection, DevelopmentSqliteConnection,
+    DevelopmentMySqlConnection, DevelopmentRedisConnection, DevelopmentRemoteConnection,
+    DevelopmentSqliteConnection,
 };
 pub use development::{
     DevelopmentConnection, DevelopmentConnectionFailure, DevelopmentConnectionOrganization,
@@ -174,12 +177,14 @@ struct Inner {
     _profile_lock: std::fs::File,
     development: Option<Arc<development::Authority>>,
     development_gate: Arc<Mutex<()>>,
+    /// Audit cursors are profile-instance specific without retaining this allocation.
+    audit_owner: uuid::Uuid,
     /// In-flight PostgreSQL opens, so a close can cancel one without waiting
-    /// on the gate. Boxed for the same `size_of::<Inner>()` budget as below.
+    /// on the gate.
     opens: Box<OpenTickets>,
-    /// Plan 031 step 4: live native MySQL sessions. Boxed: safety-audit
-    /// cursors count `size_of::<Inner>()` against a fixed budget.
+    /// Live native sessions, retired on profile and credential changes.
     mysql: Box<mysql_sessions::Registry>,
+    remote: remote::Registry,
 }
 
 /// An opaque, cloneable service handle for an explicitly validated native profile.
@@ -205,6 +210,9 @@ impl Backend {
         profile_lock: std::fs::File,
         development: Option<Arc<development::Authority>>,
     ) -> Self {
+        // The native graph includes both AWS-LC and ring. Keep a predictable
+        // default for clients that rely on rustls provider inference.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let tasks = DriverJoins::default();
         let tool_jobs = pg_tools::Registry::default();
         let csv_transfers = csv_transfers::Registry::default();
@@ -252,6 +260,8 @@ impl Backend {
             development_gate: Arc::new(Mutex::new(())),
             opens: Default::default(),
             mysql: Default::default(),
+            remote: Default::default(),
+            audit_owner: uuid::Uuid::new_v4(),
         }))
     }
 
@@ -601,6 +611,7 @@ impl Backend {
             self.0.table_copy.close();
             self.0.table_seed.close();
             self.0.mysql.close();
+            self.0.remote.retire(None);
             self.0.schema_comparisons.close();
         }
         let mut shutdown = self.0.shutdown.lock().await;

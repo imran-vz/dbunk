@@ -32,6 +32,7 @@ fn fixture() -> Authority {
 
 fn mysql() -> DevelopmentMySqlConnection {
     DevelopmentMySqlConnection {
+        options: Default::default(),
         name: "Orders".into(),
         host: "mysql.invalid".into(),
         port: 3306,
@@ -47,6 +48,7 @@ fn mysql() -> DevelopmentMySqlConnection {
 
 fn sqlite(path: &str) -> DevelopmentSqliteConnection {
     DevelopmentSqliteConnection {
+        options: Default::default(),
         name: "Local file".into(),
         path: path.into(),
         environment: DevelopmentEnvironment::Development,
@@ -57,6 +59,7 @@ fn sqlite(path: &str) -> DevelopmentSqliteConnection {
 
 fn clickhouse() -> DevelopmentClickHouseConnection {
     DevelopmentClickHouseConnection {
+        options: Default::default(),
         name: "Events".into(),
         host: "ch.invalid".into(),
         port: 8443,
@@ -73,6 +76,7 @@ fn clickhouse() -> DevelopmentClickHouseConnection {
 
 fn redis() -> DevelopmentRedisConnection {
     DevelopmentRedisConnection {
+        options: Default::default(),
         name: "Cache".into(),
         host: "redis.invalid".into(),
         port: 6380,
@@ -87,12 +91,34 @@ fn redis() -> DevelopmentRedisConnection {
     }
 }
 
+fn remote(host: &str, port: u16) -> DevelopmentRemoteConnection {
+    DevelopmentRemoteConnection {
+        name: host.into(),
+        host: host.into(),
+        port,
+        user: "app".into(),
+        database: "events".into(),
+        environment: DevelopmentEnvironment::Production,
+        safe_mode: DevelopmentSafeMode::Strict,
+        read_only: true,
+        use_tls: true,
+        verify_tls_cert: true,
+        ssh_tunnel: None,
+        options: crate::AdapterOptions {
+            ca_path: Some("/certs/root.pem".into()),
+            ..Default::default()
+        },
+    }
+}
+
 fn all_forms() -> Vec<DevelopmentEngineConnection> {
     vec![
         DevelopmentEngineConnection::MySQL(mysql()),
         DevelopmentEngineConnection::SQLite(sqlite("/var/data/app.sqlite")),
         DevelopmentEngineConnection::ClickHouse(clickhouse()),
         DevelopmentEngineConnection::Redis(redis()),
+        DevelopmentEngineConnection::SqlServer(remote("sql.invalid", 1433)),
+        DevelopmentEngineConnection::Cassandra(remote("cql.invalid", 9042)),
     ]
 }
 
@@ -323,6 +349,8 @@ fn endpoint_labels_never_include_secrets() {
             "/var/data/app.sqlite",
             "ch.invalid:8443/analytics",
             "redis.invalid:6380/3",
+            "sql.invalid:1433/events",
+            "cql.invalid:9042/events",
         ]
     );
     let mut m = mysql();
@@ -470,7 +498,7 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
         saved.push(row);
     }
     let listed = backend.development_connections().await.unwrap();
-    assert_eq!(listed.len(), 4);
+    assert_eq!(listed.len(), saved.len());
     for row in &listed {
         let settings = row.settings.as_ref().expect("supported engine settings");
         assert_eq!(settings.engine(), row.engine);
@@ -485,6 +513,8 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
             DevelopmentEngineConnection::MySQL(c) => c.name = "Edited".into(),
             DevelopmentEngineConnection::SQLite(c) => c.name = "Edited".into(),
             DevelopmentEngineConnection::ClickHouse(c) => c.name = "Edited".into(),
+            DevelopmentEngineConnection::SqlServer(c)
+            | DevelopmentEngineConnection::Cassandra(c) => c.name = "Edited".into(),
             DevelopmentEngineConnection::Redis(c) => c.name = "Edited".into(),
             DevelopmentEngineConnection::PostgreSQL(_) => unreachable!(),
         }
@@ -541,6 +571,21 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
         )
         .await
         .is_err());
+
+    // Switching from a password to a bearer token must never reuse the old secret.
+    let mut token = remote("sql.invalid", 1433);
+    token.user.clear();
+    token.options.aad_token = true;
+    assert!(backend
+        .save_development_engine_connection(
+            Some(saved[4].id.clone()),
+            DevelopmentEngineConnection::SqlServer(token),
+            String::new(),
+            organization.clone()
+        )
+        .await
+        .unwrap_err()
+        .contains("new credential"));
 
     // Duplicate copies metadata and secret; delete removes both.
     for row in &saved {
@@ -624,4 +669,34 @@ async fn general_profile_saves_tests_duplicates_and_deletes_every_engine() {
     assert!(backend.development_connections().await.unwrap().is_empty());
     assert!(database.exists());
     backend.shutdown().await.unwrap();
+}
+
+#[test]
+fn trust_changes_require_new_credentials_and_mismatched_options_are_rejected() {
+    let mut input = remote("sql.invalid", 1433);
+    let build = |form| DevelopmentEngineConnection::SqlServer(form).into_stored("sql".into(), None);
+    let old = build(input.clone()).unwrap();
+    input.options.ca_path = Some("/certs/other.pem".into());
+    assert!(!credentials::destination_matches(
+        &build(input.clone()).unwrap(),
+        &old
+    ));
+    input.use_tls = false;
+    assert!(build(input.clone()).is_err());
+    input.options.ca_path = None;
+    assert!(build(input.clone()).is_ok());
+    input.options.aad_token = true;
+    assert!(build(input).is_err());
+    let mut cluster = remote("node1.invalid,node2.invalid", 9042);
+    cluster.options.consistency = Some("LOCAL_QUORUM".into());
+    let cql =
+        |form| DevelopmentEngineConnection::Cassandra(form).into_stored("cluster".into(), None);
+    let old = cql(cluster.clone()).unwrap();
+    cluster.options.consistency = Some("ONE".into());
+    assert!(credentials::destination_matches(
+        &old,
+        &cql(cluster.clone()).unwrap()
+    ));
+    cluster.options.mysql_tls = Some(crate::MySqlTlsMode::Required);
+    assert!(cql(cluster).is_err());
 }

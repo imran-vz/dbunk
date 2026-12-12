@@ -1,5 +1,4 @@
 //! Native-only bounded SQLite reader. Existing Tauri audit reads/writes unchanged.
-use super::super::Inner;
 use super::{types::*, *};
 use futures_util::TryStreamExt;
 use serde::{
@@ -7,14 +6,14 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 use sqlx::{Row, SqlitePool};
-use std::{fmt, mem::size_of, sync::Weak};
+use std::{fmt, mem::size_of};
 
 // Fixed reserve covers page keys, connection, next cursor and comma separators.
 const ENVELOPE_RESERVE: usize = 4096;
 
 pub(super) async fn load(
     pool: &SqlitePool,
-    owner: Weak<Inner>,
+    owner: uuid::Uuid,
     connection_id: String,
     cursor: Option<SafetyAuditCursor>,
 ) -> Result<SafetyAuditPage, SafetyAuditError> {

@@ -422,13 +422,16 @@ impl Backend {
                     let StoredConnection::SQLite(sqlite) = &connection else {
                         return Err("Connection is not a SQLite database".into());
                     };
-                    Ok((SqliteSessionConfig {
-                        connection_id: sqlite.id.clone(),
-                        path: sqlite.database.clone(),
-                        read_only: sqlite.read_only,
-                        policy: crate::safety::gate::resolved_policy(&connection),
-                        audit: Some(state.pool.clone()),
-                    }, sqlite.options.clone()))
+                    Ok((
+                        SqliteSessionConfig {
+                            connection_id: sqlite.id.clone(),
+                            path: sqlite.database.clone(),
+                            read_only: sqlite.read_only,
+                            policy: crate::safety::gate::resolved_policy(&connection),
+                            audit: Some(state.pool.clone()),
+                        },
+                        sqlite.options.clone(),
+                    ))
                 }
                 .await)
             })
@@ -450,14 +453,17 @@ impl SqliteSession {
         Self::open_with_options(config, &crate::AdapterOptions::default()).await
     }
 
-    async fn open_with_options(config: SqliteSessionConfig, settings: &crate::AdapterOptions) -> Result<Self, String> {
+    async fn open_with_options(
+        config: SqliteSessionConfig,
+        settings: &crate::AdapterOptions,
+    ) -> Result<Self, String> {
         let options = SqliteConnectOptions::new()
             .filename(&config.path)
             .create_if_missing(false)
             .read_only(config.read_only)
-            .busy_timeout(crate::dispatch::transport::busy_timeout(settings)?)
             .foreign_keys(settings.foreign_keys.unwrap_or(false))
             .statement_cache_capacity(32);
+        let options = crate::dispatch::transport::sqlite_options(options, settings)?;
         let mut connection =
             tokio::time::timeout(OPEN_TIMEOUT, SqliteConnection::connect_with(&options))
                 .await

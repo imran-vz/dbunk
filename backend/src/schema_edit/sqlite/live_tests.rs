@@ -8,7 +8,7 @@ use super::*;
 use crate::schema_edit::{
     plan_review, CheckModel, DefaultValue, Deferrable, Editability, ForeignKeyModel, Generated,
     Identity, IndexTarget, KeyModel, NoteKind, PlanOptions, ReferentialAction, SchemaEditFailure,
-    SchemaEngine, SqlFragment,
+    SchemaEditOutcome, SchemaEngine, SqlFragment,
 };
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::Connection;
@@ -535,8 +535,8 @@ async fn every_rebuild_operation_round_trips_and_keeps_the_rows() {
             "{label} should rebuild"
         );
         let outcome = execute(&mut db.connection, &baseline, &draft, &preview)
-        .await
-        .outcome;
+            .await
+            .outcome;
         assert!(outcome.applied(), "{label}: {outcome:?}");
         let recaptured = db.capture("people").await;
         assert_eq!(recaptured.editable, Editability::Editable, "{label}");

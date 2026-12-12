@@ -2,7 +2,7 @@
 //! Keep them in the connected client, never in a document or saved profile.
 use super::{PagingState, Rows};
 use std::collections::VecDeque;
-use std::ops::AsyncFnMut;
+use std::future::Future;
 
 const MAX_ENTRIES: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
@@ -78,12 +78,14 @@ impl Cache {
     /// there is another page. Save the token *before* the lookahead read so
     /// the row is the first row of the next page. Empty and short server
     /// pages may precede more data, especially around tombstones.
-    pub(super) async fn read(
+    pub(super) async fn read<
+        F: Future<Output = Result<(Rows, Option<PagingState>), String>> + Send,
+    >(
         &mut self,
         sql: &str,
         offset: u64,
         limit: usize,
-        mut fetch: impl AsyncFnMut(PagingState, i32, &mut Rows) -> Result<Option<PagingState>, String>,
+        mut fetch: impl FnMut(PagingState, i32, Rows) -> F,
     ) -> Result<Rows, String> {
         if !(2..=crate::backend::clickhouse::BROWSE_PAGE_ROWS).contains(&limit) {
             return Err("Cassandra browsing requires a page and one lookahead row".into());
@@ -95,7 +97,8 @@ impl Cache {
         let next = loop {
             let before = rows.rows.len();
             let size = (width - before).max(1);
-            let following = fetch(state.clone(), size as i32, &mut rows).await?;
+            let following;
+            (rows, following) = fetch(state.clone(), size as i32, rows).await?;
             if rows.truncated {
                 return Ok(rows);
             }
@@ -138,18 +141,18 @@ mod tests {
         let mut calls = Vec::new();
         // Six records. Each protocol page carries at most two, and one
         // intermediate page is empty even though more records follow.
-        let mut fetch = async |state: PagingState, size: i32, rows: &mut Rows| {
+        let mut fetch = |state: PagingState, size: i32, mut rows: Rows| {
             let start = state.as_bytes_slice().map_or(0, |bytes| bytes[0]);
             calls.push((start, size));
             if start == 3 {
-                return Ok(Some(token(33)));
+                return std::future::ready(Ok((rows, Some(token(33)))));
             }
             let first = if start == 33 { 3 } else { start };
             let end = (first + size.min(2) as u8).min(6);
             for i in first..end {
                 rows.rows.push(vec![Some(i.to_string())]);
             }
-            Ok((end < 6).then(|| token(end)))
+            std::future::ready(Ok((rows, (end < 6).then(|| token(end)))))
         };
         let first = cache.read("a", 0, 4, &mut fetch).await.unwrap();
         let second = cache.read("a", 3, 4, &mut fetch).await.unwrap();

@@ -1,4 +1,4 @@
-use crate::{quote_double, PgDriverOptions};
+use crate::{quote_double, quote_literal, PgDriverOptions};
 
 pub(crate) const READ_ONLY_SESSION_SQL: &str = "SET default_transaction_read_only = on";
 
@@ -7,6 +7,12 @@ pub(crate) fn driver_option_sql(options: &PgDriverOptions, read_only: bool) -> V
     let mut statements = Vec::new();
     if let Some(ms) = options.statement_timeout_ms {
         statements.push(format!("SET statement_timeout = {ms}"));
+    }
+    if let Some(ms) = options.lock_timeout_ms {
+        statements.push(format!("SET lock_timeout = {ms}"));
+    }
+    if let Some(zone) = &options.time_zone {
+        statements.push(format!("SET TIME ZONE {}", quote_literal(zone)));
     }
     if let Some(ms) = options.idle_in_transaction_timeout_ms {
         statements.push(format!("SET idle_in_transaction_session_timeout = {ms}"));
@@ -40,6 +46,23 @@ pub(crate) fn driver_option_sql(options: &PgDriverOptions, read_only: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_zero_and_quoted_time_zones_do_not_change_the_statement_boundary() {
+        let options = PgDriverOptions {
+            lock_timeout_ms: Some(0),
+            time_zone: Some(r"UTC\'; RESET ROLE; --".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            driver_option_sql(&options, true),
+            [
+                "SET lock_timeout = 0",
+                r"SET TIME ZONE E'UTC\\''; RESET ROLE; --'",
+                READ_ONLY_SESSION_SQL,
+            ]
+        );
+    }
+
     #[test]
     fn options_are_ordered_and_identifiers_are_quoted() {
         let options = PgDriverOptions {

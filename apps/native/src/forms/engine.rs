@@ -24,6 +24,7 @@ pub(super) enum Toggle {
     Https,
     RedisTls,
     RedisVerify,
+    RedisResp3,
     SqlServerTls,
     SqlServerVerify,
     EntraToken,
@@ -39,6 +40,7 @@ pub(super) struct Toggles {
     pub(super) https: bool,
     pub(super) redis_tls: bool,
     pub(super) redis_verify: bool,
+    redis_resp3: bool,
     pub(super) sql_tls: bool,
     pub(super) sql_verify: bool,
     pub(super) aad_token: bool,
@@ -55,6 +57,7 @@ impl Default for Toggles {
             https: false,
             redis_tls: false,
             redis_verify: true,
+            redis_resp3: false,
             sql_tls: true,
             sql_verify: true,
             aad_token: false,
@@ -76,6 +79,7 @@ impl Toggles {
             DevelopmentEngineConnection::ClickHouse(c) => toggles.https = c.use_https,
             DevelopmentEngineConnection::Redis(c) => {
                 toggles.redis_tls = c.use_tls;
+                toggles.redis_resp3 = c.options.redis_resp3;
                 toggles.redis_verify = c.verify_tls_cert;
             }
             DevelopmentEngineConnection::SqlServer(c) => {
@@ -106,6 +110,7 @@ impl Toggles {
             Toggle::Https => self.https,
             Toggle::RedisTls => self.redis_tls,
             Toggle::RedisVerify => self.redis_verify,
+            Toggle::RedisResp3 => self.redis_resp3,
             Toggle::SqlServerTls => self.sql_tls,
             Toggle::SqlServerVerify => self.sql_verify,
             Toggle::EntraToken => self.aad_token,
@@ -121,6 +126,7 @@ impl Toggles {
             Toggle::Https => self.https = value,
             Toggle::RedisTls => self.redis_tls = value,
             Toggle::RedisVerify => self.redis_verify = value,
+            Toggle::RedisResp3 => self.redis_resp3 = value,
             Toggle::SqlServerTls => self.sql_tls = value,
             Toggle::SqlServerVerify => self.sql_verify = value,
             Toggle::EntraToken => {
@@ -227,7 +233,11 @@ impl Engine {
         match key {
             "host" | "port" | "user" | "password" => self != Self::Sqlite,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
-            "path" | "busy-timeout" => self == Self::Sqlite,
+            "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" => self == Self::Sqlite,
+            "mysql-socket" | "mysql-charset" | "mysql-collation" | "mysql-time-zone" => {
+                self == Self::MySql
+            }
+            "ch-threads" | "ch-time" | "ch-memory" => self == Self::ClickHouse,
             "local-dc" | "consistency" | "serial-consistency" | "compression" => {
                 self == Self::Cassandra
             }
@@ -238,7 +248,7 @@ impl Engine {
                 Self::Postgres | Self::Redis | Self::SqlServer | Self::Cassandra
             ),
             "url-path" => self == Self::ClickHouse,
-            "db-number" => self == Self::Redis,
+            "db-number" | "redis-sentinel" => self == Self::Redis,
             _ => true,
         }
     }
@@ -295,6 +305,14 @@ pub(super) fn initial_values(
         PostgreSQL(_) => return Vec::new(),
         SQLite(c) => {
             values.push(("path", c.path.clone()));
+            for (key, number) in [
+                ("sqlite-cache", c.options.sqlite_cache_kib),
+                ("sqlite-mmap", c.options.sqlite_mmap_bytes),
+            ] {
+                if let Some(n) = number {
+                    values.push((key, n.to_string()));
+                }
+            }
             values.push((
                 "busy-timeout",
                 c.options
@@ -307,6 +325,15 @@ pub(super) fn initial_values(
         MySQL(c) => &c.options,
         ClickHouse(c) => {
             values.push(("url-path", c.url_path.clone()));
+            for (key, number) in [
+                ("ch-threads", c.options.max_threads.map(u64::from)),
+                ("ch-time", c.options.max_execution_time.map(u64::from)),
+                ("ch-memory", c.options.max_memory_usage),
+            ] {
+                if let Some(n) = number {
+                    values.push((key, n.to_string()));
+                }
+            }
             &c.options
         }
         Redis(c) => &c.options,
@@ -317,9 +344,14 @@ pub(super) fn initial_values(
     } else {
         "database"
     };
+    let port = if matches!(settings, SqlServer(_)) && endpoint.host.contains('\\') {
+        String::new()
+    } else {
+        endpoint.port.unwrap_or_default().to_string()
+    };
     values.extend([
         ("host", endpoint.host),
-        ("port", endpoint.port.unwrap_or_default().to_string()),
+        ("port", port),
         (database_key, endpoint.database),
         ("user", endpoint.user),
     ]);
@@ -328,6 +360,11 @@ pub(super) fn initial_values(
         ("client-cert", &options.client_cert),
         ("client-key", &options.client_key),
         ("server-name", &options.server_name),
+        ("redis-sentinel", &options.redis_sentinel),
+        ("mysql-socket", &options.mysql_socket),
+        ("mysql-charset", &options.mysql_charset),
+        ("mysql-collation", &options.mysql_collation),
+        ("mysql-time-zone", &options.mysql_time_zone),
         ("local-dc", &options.local_dc),
         ("consistency", &options.consistency),
         ("serial-consistency", &options.serial_consistency),
@@ -391,6 +428,14 @@ pub(super) fn input(
     ssh_tunnel: Option<DevelopmentSshTunnel>,
 ) -> Result<DevelopmentEngineConnection, String> {
     let port = || {
+        if engine == Engine::SqlServer && value("host").contains('\\') {
+            if !value("port").trim().is_empty() {
+                return Err("Clear Port to look up a named SQL Server instance".into());
+            }
+            // The instance suffix selects discovery. The stored port remains
+            // the engine default and is never used as a fallback target.
+            return Ok(1433);
+        }
         value("port")
             .trim()
             .parse::<u16>()
@@ -410,11 +455,35 @@ pub(super) fn input(
         let text = value(key).trim().to_owned();
         (!text.is_empty()).then_some(text)
     };
+    let number = |key: &str| {
+        optional(key)
+            .map(|v| {
+                v.parse::<u32>()
+                    .map_err(|_| format!("Enter a non-negative whole number for {key}"))
+            })
+            .transpose()
+    };
     let options = AdapterOptions {
+        mysql_socket: optional("mysql-socket"),
+        mysql_charset: optional("mysql-charset"),
+        mysql_collation: optional("mysql-collation"),
+        mysql_time_zone: optional("mysql-time-zone"),
+        sqlite_cache_kib: number("sqlite-cache")?,
+        sqlite_mmap_bytes: number("sqlite-mmap")?,
+        max_threads: number("ch-threads")?,
+        max_execution_time: number("ch-time")?,
+        max_memory_usage: optional("ch-memory")
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| "Enter a memory limit in bytes")
+            })
+            .transpose()?,
         ca_path: optional("root-cert"),
         client_cert: optional("client-cert"),
         client_key: optional("client-key"),
         server_name: optional("server-name"),
+        redis_sentinel: optional("redis-sentinel"),
+        redis_resp3: engine == Engine::Redis && toggles.redis_resp3,
         local_dc: optional("local-dc"),
         consistency: optional("consistency"),
         serial_consistency: optional("serial-consistency"),
@@ -703,6 +772,15 @@ mod tests {
             ("serial-consistency", "SERIAL"),
             ("compression", "lz4"),
             ("busy-timeout", "0"),
+            ("sqlite-cache", "16384"),
+            ("sqlite-mmap", "0"),
+            ("ch-time", "10"),
+            ("ch-memory", "8589934592"),
+            ("ch-threads", "2"),
+            ("mysql-charset", "utf8mb4"),
+            ("mysql-time-zone", "+00:00"),
+            ("mysql-collation", "utf8mb4_bin"),
+            ("redis-sentinel", "orders"),
         ];
         for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::Postgres) {
             let mut fields = pairs.to_vec();
@@ -744,11 +822,40 @@ mod tests {
                 (engine == Engine::Sqlite).then_some(0)
             );
             assert_eq!(options.mysql_tls.is_some(), engine == Engine::MySql);
+            assert_eq!(options.mysql_charset.is_some(), engine == Engine::MySql);
+            assert_eq!(
+                options.max_memory_usage.is_some(),
+                engine == Engine::ClickHouse
+            );
+            assert_eq!(
+                options.sqlite_mmap_bytes.is_some(),
+                engine == Engine::Sqlite
+            );
+            assert_eq!(options.redis_sentinel.is_some(), engine == Engine::Redis);
             assert_eq!(
                 options.client_key.is_some(),
                 !matches!(engine, Engine::SqlServer | Engine::Sqlite)
             );
         }
+    }
+
+    #[test]
+    fn sql_server_discovery_is_distinct_from_an_explicit_port() {
+        let build = |port: &str| {
+            input(
+                Engine::SqlServer,
+                values(&[("host", r"db\instance"), ("port", port), ("user", "reader")]),
+                policy(),
+                Toggles::default(),
+                None,
+            )
+        };
+        assert!(build("1433").is_err());
+        assert!(build("50120").is_err());
+        let saved = build("").unwrap();
+        let fields = initial_values(&saved);
+        assert!(fields.contains(&("host", r"db\instance".into())));
+        assert!(fields.contains(&("port", String::new())));
     }
 
     #[test]

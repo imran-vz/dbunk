@@ -157,9 +157,10 @@ impl Client {
             max_bytes: super::catalog::BROWSE_BYTES,
         };
         self.pages
-            .read(sql, offset, limit, async |state, size, rows| {
+            .read(sql, offset, limit, |state, size, mut rows| async move {
                 let statement = Statement::new(sql).with_page_size(size);
-                Self::fetch(session, statement, state, rows, limits).await
+                let next = Self::fetch(session, statement, state, &mut rows, limits).await?;
+                Ok((rows, next))
             })
             .await
     }

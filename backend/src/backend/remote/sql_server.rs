@@ -1,6 +1,7 @@
 //! SQL Server over TDS. A connection is reusable only after a complete response.
 //! Cancellation or a partial stream must never leave unread tokens on a
 //! socket that might later run another statement.
+pub(super) mod batches;
 mod browser;
 mod values;
 
