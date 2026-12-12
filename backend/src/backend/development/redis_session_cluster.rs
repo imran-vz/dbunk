@@ -798,12 +798,28 @@ impl RedisSession {
         db: u8,
         key: &[u8],
     ) -> Result<RedisKeyInspection, RedisSessionError> {
+        self.inspect_at(db, key, None).await
+    }
+
+    pub async fn inspect_page(
+        &self,
+        page: &RedisKeyPage,
+    ) -> Result<RedisKeyInspection, RedisSessionError> {
+        self.inspect_at(page.db, &page.key, Some(page)).await
+    }
+
+    async fn inspect_at(
+        &self,
+        db: u8,
+        key: &[u8],
+        page: Option<&RedisKeyPage>,
+    ) -> Result<RedisKeyInspection, RedisSessionError> {
         let mut attempt = Attempt::default();
         if self.sentinel {
             return self
                 .checked_sentinel(true)
                 .await?
-                .inspect(db, key, &mut attempt)
+                .inspect(db, key, page, &mut attempt)
                 .await;
         }
         let Some(seed) = &self.cluster_seed else {
@@ -811,11 +827,11 @@ impl RedisSession {
                 .active
                 .read()
                 .await
-                .inspect(db, key, &mut attempt)
+                .inspect(db, key, page, &mut attempt)
                 .await;
         };
         let mut active = self.active.write().await;
-        let result = active.inspect(db, key, &mut attempt).await;
+        let result = active.inspect(db, key, page, &mut attempt).await;
         let Some(redirect) = attempt.redirect else {
             return result;
         };
@@ -823,7 +839,7 @@ impl RedisSession {
         // Dropping an inspection after ASKING must not leave that flag armed
         // for an unrelated request on the browse lane.
         let mut guard = InFlight(Some(&active));
-        let result = active.inspect(db, key, &mut retry).await;
+        let result = active.inspect(db, key, page, &mut retry).await;
         guard.0 = None;
         if retry.redirect.is_some() {
             return Err(active.lose(cluster::CHANGED.into()));

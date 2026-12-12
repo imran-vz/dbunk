@@ -653,7 +653,8 @@ fn stream_script() -> Vec<Exchange> {
         ("OBJECT ENCODING events", "+stream\r\n"),
         ("XLEN events", ":1\r\n"),
         (
-            "XRANGE events - + COUNT 200",
+            // One extra entry tells the inspector whether another page exists.
+            "XRANGE events - + COUNT 201",
             "*1\r\n*2\r\n$4\r\n10-0\r\n*2\r\n$1\r\nk\r\n$4\r\nseed\r\n",
         ),
     ]

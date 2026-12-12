@@ -120,7 +120,7 @@ impl RedisWorkspace {
         {
             return;
         }
-        let KeyState::Loaded(inspection) = &tab.state else {
+        let KeyState::Loaded { inspection, .. } = &tab.state else {
             return;
         };
         let Some(kind) = inspection.module_edit() else {
@@ -176,11 +176,10 @@ impl RedisWorkspace {
         {
             return;
         }
-        let KeyState::Loaded(RedisKeyInspection {
-            value: RedisKeyValue::Json(document),
-            ..
-        }) = &tab.state
-        else {
+        let KeyState::Loaded { inspection, .. } = &tab.state else {
+            return;
+        };
+        let RedisKeyValue::Json(document) = &inspection.value else {
             return;
         };
         if document.text().len() > document.edit_limit() {
@@ -225,7 +224,7 @@ impl RedisWorkspace {
         {
             return;
         }
-        let KeyState::Loaded(inspection) = &tab.state else {
+        let KeyState::Loaded { inspection, .. } = &tab.state else {
             return;
         };
         let Some((label, original)) = inspection.entry(index) else {
@@ -262,7 +261,7 @@ impl RedisWorkspace {
         {
             return;
         }
-        let KeyState::Loaded(inspection) = &tab.state else {
+        let KeyState::Loaded { inspection, .. } = &tab.state else {
             return;
         };
         let Some((stamp, original)) = inspection.sample(index) else {
@@ -299,7 +298,7 @@ impl RedisWorkspace {
         let Some(edit) = tab.edit.as_mut() else {
             return;
         };
-        let KeyState::Loaded(inspection) = &tab.state else {
+        let KeyState::Loaded { inspection, .. } = &tab.state else {
             return;
         };
         if tab.generation != self.generation {

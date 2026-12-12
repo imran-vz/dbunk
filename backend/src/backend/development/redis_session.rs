@@ -9,7 +9,7 @@
 use super::*;
 use crate::redis::key_inspector::{
     self, FetchHashPayload, FetchListPayload, FetchSetPayload, FetchSortedSetPayload,
-    FetchStreamPayload, FetchStringPayload, HashMode, KeyPayload, SetMode, ZsetMode,
+    FetchStreamPayload, HashMode, KeyPayload, SetMode, ZsetMode,
 };
 use crate::redis::topology::{
     self,
@@ -19,7 +19,10 @@ use crate::redis::topology::{
 mod cluster_session;
 #[path = "redis_session_entry.rs"]
 mod entry;
+#[path = "redis_session_page.rs"]
+mod page;
 pub use entry::RedisEntryReview;
+pub use page::RedisKeyPage;
 #[path = "redis_session_json.rs"]
 mod json;
 pub use json::{RedisJsonDocument, RedisJsonReview};
@@ -62,7 +65,7 @@ pub const REDIS_REPLY_NODES: usize = 2_000;
 pub const REDIS_REPLY_BYTES: usize = 256 * 1024;
 /// Elements fetched for one inspected collection.
 pub const REDIS_INSPECT_ITEMS: u32 = 200;
-/// Prefix fetched for one inspected string.
+/// Byte limit for each page of an inspected string.
 pub const REDIS_INSPECT_STRING_BYTES: u32 = 64 * 1024;
 /// Whole-value console reads (`GET`, `MGET`, …) are refused above this many
 /// bytes, measured with `STRLEN` first. A reply is fully allocated before it
@@ -179,6 +182,11 @@ pub enum RedisKeyValue {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RedisKeyInspection {
+    pub next_page: Option<RedisKeyPage>,
+    /// An oversized item on this page had to be shortened.
+    pub page_cut: bool,
+    /// Starting byte for a string or zero-based row offset for collections.
+    pub offset: usize,
     // The public rows are display values. Reviews bind only to this immutable
     // database, epoch, key and module snapshot captured on the browse lane.
     entries: Option<std::sync::Arc<entry::Snapshot>>,
@@ -191,7 +199,7 @@ pub struct RedisKeyInspection {
     /// Collection length, or string length in bytes.
     pub length: Option<u64>,
     pub value: RedisKeyValue,
-    /// The value shows only the first elements or bytes.
+    /// More rows are available, or the inspector cut an oversized value.
     pub truncated: bool,
 }
 
@@ -765,14 +773,20 @@ impl Connections {
         console.run(self, tokens, confirmed, attempt).await
     }
 
-    /// Metadata and the first elements of one key on the browse lane.
+    /// Metadata and one page of a key on the browse lane.
     pub async fn inspect(
         &self,
         db: u8,
         key: &[u8],
+        page: Option<&RedisKeyPage>,
         attempt: &mut Attempt,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         self.check()?;
+        if page.is_some_and(|p| p.epoch != self.epoch) {
+            return Err(RedisSessionError::Failed(
+                "The Redis session changed. Refresh the key".into(),
+            ));
+        }
         let node = self.routes.as_ref().map_or(0, |routes| {
             let slot = routing::slot(key);
             attempt.slot = Some(slot);
@@ -788,6 +802,7 @@ impl Connections {
                 self.epoch,
                 db,
                 key,
+                page,
             ),
         )
         .await;
@@ -1177,6 +1192,7 @@ async fn inspect_on(
     epoch: uuid::Uuid,
     db: u8,
     key: &[u8],
+    page: Option<&RedisKeyPage>,
 ) -> Result<RedisKeyInspection, String> {
     let id = || connection_id.to_owned();
     let metadata = key_inspector::fetch_key_metadata_on(
@@ -1187,45 +1203,68 @@ async fn inspect_on(
         },
     )
     .await?;
-    let items = u64::from(REDIS_INSPECT_ITEMS);
+    if page.is_some_and(|p| p.kind != metadata.r#type) {
+        return Err("The Redis key type changed. Refresh the key".into());
+    }
+    let first = page::Position::default();
+    let position = page.map_or(&first, |p| &p.position);
+    let start = position.rank()?;
+    let mut next = None;
     let mut budget = Budget::default();
     let mut series = None;
     let mut module = None;
-    let mut longer = metadata.element_count.is_some_and(|count| count > items);
+    let mut longer = false;
     let value = match metadata.r#type.as_str() {
         "none" => RedisKeyValue::Missing,
         "string" => {
-            let reply = key_inspector::fetch_string_on(
-                connection,
-                &FetchStringPayload {
-                    connection_id: id(),
-                    key,
-                    max_bytes: REDIS_INSPECT_STRING_BYTES,
-                },
-            )
-            .await?;
-            longer = reply.truncated;
+            // A one-byte lookahead distinguishes a full last page from a
+            // prefix without relying on a separate STRLEN observation.
+            let end = start
+                .checked_add(i64::from(REDIS_INSPECT_STRING_BYTES))
+                .ok_or("Invalid byte offset")?;
+            let mut bytes: Vec<u8> = redis::cmd("GETRANGE")
+                .arg(key)
+                .arg(start)
+                .arg(end)
+                .query_async(connection)
+                .await
+                .map_err(redis_connection::redis_err)?;
+            if start > 0 && bytes.is_empty() {
+                return Err("The string changed. Refresh the key".into());
+            }
+            let extent = start as u64 + bytes.len() as u64;
+            next = position.string(&mut bytes);
+            let total_bytes = if next.is_some() {
+                metadata.element_count.unwrap_or_default().max(extent)
+            } else {
+                extent
+            };
             RedisKeyValue::String {
-                value: bound(reply.value, &mut budget),
-                total_bytes: reply.total_bytes,
+                value: bound_bytes(bytes, &mut budget),
+                total_bytes,
             }
         }
         "hash" => {
-            let mut reply = key_inspector::fetch_hash_on(
+            let reply = key_inspector::fetch_hash_on(
                 connection,
                 &FetchHashPayload {
                     connection_id: id(),
                     key,
                     mode: HashMode::Scan,
                     count: REDIS_INSPECT_ITEMS,
-                    cursor: None,
+                    cursor: position.cursor.clone(),
                     pattern: None,
                 },
             )
             .await?;
-            longer |= reply.next_cursor.is_some() || reply.entries.len() > items as usize;
-            reply.entries.truncate(items as usize);
-            RedisKeyValue::Hash(bound_pairs(reply.entries, &mut budget))
+            let (rows, more) = position.scan(
+                reply.entries,
+                reply.next_cursor,
+                &mut budget,
+                |(k, v), b| (bound(k, b), bound(v, b)),
+            )?;
+            next = more;
+            RedisKeyValue::Hash(rows)
         }
         "list" => {
             let reply = key_inspector::fetch_list_on(
@@ -1233,30 +1272,33 @@ async fn inspect_on(
                 &FetchListPayload {
                     connection_id: id(),
                     key,
-                    start: 0,
-                    stop: i64::from(REDIS_INSPECT_ITEMS) - 1,
+                    start,
+                    stop: start + i64::from(REDIS_INSPECT_ITEMS),
                     reverse: false,
                 },
             )
             .await?;
-            RedisKeyValue::List(bound_all(reply.items, &mut budget))
+            let (rows, more) = position.range(reply.items, &mut budget, bound);
+            next = more;
+            RedisKeyValue::List(rows)
         }
         "set" => {
-            let mut reply = key_inspector::fetch_set_on(
+            let reply = key_inspector::fetch_set_on(
                 connection,
                 &FetchSetPayload {
                     connection_id: id(),
                     key,
                     mode: SetMode::Scan,
                     count: REDIS_INSPECT_ITEMS,
-                    cursor: None,
+                    cursor: position.cursor.clone(),
                     pattern: None,
                 },
             )
             .await?;
-            longer |= reply.next_cursor.is_some() || reply.members.len() > items as usize;
-            reply.members.truncate(items as usize);
-            RedisKeyValue::Set(bound_all(reply.members, &mut budget))
+            let (rows, more) =
+                position.scan(reply.members, reply.next_cursor, &mut budget, bound)?;
+            next = more;
+            RedisKeyValue::Set(rows)
         }
         "zset" => {
             let reply = key_inspector::fetch_sorted_set_on(
@@ -1265,22 +1307,19 @@ async fn inspect_on(
                     connection_id: id(),
                     key,
                     mode: ZsetMode::Rank,
-                    start: 0,
-                    stop: i64::from(REDIS_INSPECT_ITEMS) - 1,
+                    start,
+                    stop: start + i64::from(REDIS_INSPECT_ITEMS),
                     reverse: false,
                     score_min: None,
                     score_max: None,
                 },
             )
             .await?;
-            RedisKeyValue::SortedSet(
-                reply
-                    .entries
-                    .into_iter()
-                    .take(REDIS_INSPECT_ITEMS as usize)
-                    .map(|(member, score)| (bound(member, &mut budget), score))
-                    .collect(),
-            )
+            let (rows, more) = position.range(reply.entries, &mut budget, |(member, score), b| {
+                (bound(member, b), score)
+            });
+            next = more;
+            RedisKeyValue::SortedSet(rows)
         }
         "stream" => {
             let reply = key_inspector::fetch_stream_on(
@@ -1288,29 +1327,35 @@ async fn inspect_on(
                 &FetchStreamPayload {
                     connection_id: id(),
                     key,
-                    start: "-".into(),
+                    start: position.cursor.clone().unwrap_or_else(|| "-".into()),
                     end: "+".into(),
-                    count: REDIS_INSPECT_ITEMS,
+                    count: REDIS_INSPECT_ITEMS + 1,
                     reverse: false,
                 },
             )
             .await?;
-            module = module_edit::Snapshot::stream(
-                epoch,
-                db,
-                key,
-                metadata.element_count,
-                &reply.entries,
-            )
-            .map(std::sync::Arc::new);
-            RedisKeyValue::Stream(
-                reply
-                    .entries
-                    .into_iter()
-                    .take(REDIS_INSPECT_ITEMS as usize)
-                    .map(|entry| (entry.id, bound_pairs(entry.fields, &mut budget)))
-                    .collect(),
-            )
+            if page.is_none() {
+                let prefix =
+                    &reply.entries[..reply.entries.len().min(REDIS_INSPECT_ITEMS as usize)];
+                module =
+                    module_edit::Snapshot::stream(epoch, db, key, metadata.element_count, prefix)
+                        .map(std::sync::Arc::new);
+            }
+            let (rows, more) = position.range(reply.entries, &mut budget, |entry, b| {
+                (entry.id, bound_pairs(entry.fields, b))
+            });
+            next = more;
+            if let (Some(pos), Some((id, _))) = (&mut next, rows.last()) {
+                let (ms, sequence) = id.split_once('-').ok_or("Invalid stream ID")?;
+                let ms = ms.parse::<u64>().map_err(|_| "Invalid stream ID")?;
+                let sequence = sequence.parse::<u64>().map_err(|_| "Invalid stream ID")?;
+                // An inclusive lower bound also works before Redis 6.2.
+                pos.cursor = Some(match sequence.checked_add(1) {
+                    Some(n) => format!("{ms}-{n}"),
+                    None => format!("{}-0", ms.checked_add(1).ok_or("Invalid stream ID")?),
+                });
+            }
+            RedisKeyValue::Stream(rows)
         }
         other if json::is_json(other) => json::read(connection, epoch, db, key.to_vec()).await?,
         other => {
@@ -1338,12 +1383,31 @@ async fn inspect_on(
     };
     // A collection can have more pages while the displayed elements are
     // complete. A cut byte sequence, by contrast, must never reach a review.
-    let entries = if budget.truncated || (longer && metadata.r#type == "string") {
+    let entries = if budget.truncated
+        || (metadata.r#type == "string" && (page.is_some() || next.is_some()))
+    {
         None
     } else {
-        entry::Snapshot::capture(epoch, db, key, &value, metadata.element_count)
+        entry::Snapshot::capture(
+            epoch,
+            db,
+            key,
+            &value,
+            metadata.element_count,
+            position.offset,
+        )
     };
+    longer |= next.is_some();
     Ok(RedisKeyInspection {
+        offset: position.offset,
+        page_cut: budget.truncated,
+        next_page: next.map(|position| RedisKeyPage {
+            epoch,
+            db,
+            position,
+            kind: metadata.r#type.clone(),
+            key: page.map_or_else(|| key.into(), |page| page.key.clone()),
+        }),
         entries,
         series,
         module,
@@ -1370,19 +1434,6 @@ impl Default for Budget {
             truncated: false,
         }
     }
-}
-
-fn bound_all(values: Vec<SerializedValue>, budget: &mut Budget) -> Vec<RedisValue> {
-    let total = values.len();
-    let mut out = Vec::with_capacity(total.min(REDIS_INSPECT_ITEMS as usize));
-    for (index, value) in values.into_iter().enumerate() {
-        if budget.nodes == 0 || index >= REDIS_INSPECT_ITEMS as usize {
-            budget.truncated = true;
-            break;
-        }
-        out.push(bound(value, budget));
-    }
-    out
 }
 
 fn bound_pairs(

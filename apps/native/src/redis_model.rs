@@ -666,16 +666,18 @@ fn write_value(value: &RedisValue, indent: &str, lines: &mut Vec<String>, omitte
 }
 
 fn escape(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            '\n' => vec!['\\', 'n'],
-            '\r' => vec!['\\', 'r'],
-            '\t' => vec!['\\', 't'],
-            c => vec![c],
-        })
-        .collect()
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A one-line cell for the inspector table.
@@ -699,7 +701,7 @@ pub fn inspector_rows(inspection: &RedisKeyInspection) -> Vec<(String, String)> 
         RedisKeyValue::List(items) => items
             .iter()
             .enumerate()
-            .map(|(index, item)| (index.to_string(), cell(item)))
+            .map(|(index, item)| ((inspection.offset + index).to_string(), cell(item)))
             .collect(),
         RedisKeyValue::Set(members) => members
             .iter()

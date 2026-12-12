@@ -574,7 +574,7 @@ async fn main() -> Result<(), String> {
         }
         "redis" | "redis8" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster"
         | "sentinel" => {
-            json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":true,"redisCluster":kind=="redis-cluster"}})
+            json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":kind!="redis-unix","redisCluster":kind=="redis-cluster"}})
         }
         "clickhouse"
         | "clickhouse-tcp"
@@ -2696,6 +2696,22 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
             _ => Err("Binary Redis fixture command failed".into()),
         }
     }
+    if matches!(kind, "redis" | "redis-unix") {
+        let info = session
+            .run(vec![b"CLIENT".to_vec(), b"INFO".to_vec()], false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let expected = if kind == "redis-unix" {
+            "resp=2"
+        } else {
+            "resp=3"
+        };
+        assert!(
+            matches!(info, RedisConsoleOutcome::Reply{value: RedisValue::Text(ref line) | RedisValue::Status(ref line),..}
+            if line.split_ascii_whitespace().any(|part|part == expected)),
+            "Unexpected client protocol"
+        );
+    }
     let binary = &b"item:\xff\x00"[..];
     let literal = &br"item:\xff\x00"[..];
     let fixtures = [(binary, "raw"), (literal, "literal"), (b"", "empty")];
@@ -2789,7 +2805,33 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
         );
         run(session, &[b"DEL", binary]).await?;
     }
-    if kind == "redis" {
+    if matches!(kind, "redis" | "redis-unix") {
+        for (tail, binary_value) in [("🌊x".as_bytes(), false), (&[0xff, 0x00, 0x01][..], true)] {
+            let script = b"return redis.call('SET',KEYS[1],string.rep('a',65535)..ARGV[1])";
+            run(session, &[b"EVAL", script, b"1", binary, tail]).await?;
+            let first = session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert!(first.entry(0).is_none());
+            let rest = session
+                .inspect_page(first.next_page.as_ref().unwrap())
+                .await
+                .map_err(|e| e.to_string())?;
+            assert!(rest.next_page.is_none() && rest.entry(0).is_none());
+            if binary_value {
+                assert_eq!(rest.offset, 65536);
+                assert!(
+                    matches!(rest.value,RedisKeyValue::String {value:RedisValue::Bytes(ref s), ..} if s=="0x0001")
+                );
+            } else {
+                assert_eq!(rest.offset, 65535);
+                assert!(
+                    matches!(rest.value,RedisKeyValue::String {value:RedisValue::Text(ref s), ..} if s=="🌊x")
+                );
+            }
+            run(session, &[b"DEL", binary]).await?;
+        }
         let mut list = vec![b"RPUSH".as_slice(), binary];
         list.extend(std::iter::repeat_n(b"old".as_slice(), 225));
         run(session, &list).await?;
@@ -2812,7 +2854,83 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
         assert_eq!(after.entry(199).unwrap().1, "new");
         assert!(after.entry(200).is_none());
         assert_eq!(after.length, Some(225));
+        let token = after.next_page.unwrap();
+        let second = session
+            .inspect_page(&token)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(second.offset, 200);
+        assert!(second.next_page.is_none());
+        let reviewed = session
+            .review_entry(&second, 0, "second page".into())
+            .map_err(|e| e.to_string())?;
+        assert!(reviewed.command().ends_with(r#"200 "second page""#));
+        session
+            .apply_entry(reviewed)
+            .await
+            .map_err(|e| e.to_string())?;
+        let changed = session
+            .inspect_page(&token)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(changed.entry(0).unwrap().1, "second page");
+        let first = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(first.entry(0).unwrap().1, "old");
         run(session, &[b"DEL", binary]).await?;
+        run(session, &[b"SET", binary, b"changed type"]).await?;
+        assert!(matches!(
+            session.inspect_page(&token).await,
+            Err(RedisSessionError::Failed(_))
+        ));
+        run(session, &[b"DEL", binary]).await?;
+
+        for make in [
+            "redis.call('HSET',KEYS[1],i,i)",
+            "redis.call('SADD',KEYS[1],i)",
+            "redis.call('ZADD',KEYS[1],i,i)",
+            "redis.call('XADD',KEYS[1],i..'-0','n',i)",
+        ] {
+            let script = format!("for i=1,405 do {make} end return 1");
+            run(session, &[b"EVAL", script.as_bytes(), b"1", binary]).await?;
+            let mut page = session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut seen = std::collections::BTreeSet::new();
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                assert!(pages <= 10);
+                let mut add = |value: &RedisValue| {
+                    let RedisValue::Text(item) = value else {
+                        panic!("expected text")
+                    };
+                    seen.insert(item.parse::<usize>().unwrap());
+                };
+                match &page.value {
+                    RedisKeyValue::Set(values) => values.iter().for_each(&mut add),
+                    RedisKeyValue::Hash(entries) => entries.iter().for_each(|(v, _)| add(v)),
+                    RedisKeyValue::SortedSet(entries) => entries.iter().for_each(|(v, _)| add(v)),
+                    RedisKeyValue::Stream(rows) => {
+                        rows.iter().for_each(|(_, fields)| add(&fields[0].1))
+                    }
+                    _ => panic!("expected a collection"),
+                }
+                let Some(token) = page.next_page else { break };
+                page = session
+                    .inspect_page(&token)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            assert_eq!(
+                seen.into_iter().collect::<Vec<_>>(),
+                (1..=405).collect::<Vec<_>>()
+            );
+            run(session, &[b"DEL", binary]).await?;
+        }
         // The original value still matches after the prepend. Length also
         // has to match, or the edit could land on another occurrence.
         for (initial, concurrent) in [

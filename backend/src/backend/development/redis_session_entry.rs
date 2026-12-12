@@ -96,6 +96,7 @@ impl Snapshot {
         key: &[u8],
         value: &RedisKeyValue,
         length: Option<u64>,
+        offset: usize,
     ) -> Option<Arc<Self>> {
         if key.len() + SCRIPT.len() + 64 > REDIS_COMMAND_BYTES {
             return None;
@@ -120,7 +121,7 @@ impl Snapshot {
                 values
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| Cell::new(i.to_string().into_bytes(), v))
+                    .map(|(i, v)| Cell::new((offset + i).to_string().into_bytes(), v))
                     .collect(),
             ),
             RedisKeyValue::Set(values) => {
@@ -373,7 +374,7 @@ mod tests {
             value: RedisValue::Bytes("0xff".into()),
             total_bytes: 2,
         };
-        assert!(Snapshot::capture(Uuid::new_v4(), 0, b"k", &prefix, None).is_none());
+        assert!(Snapshot::capture(Uuid::new_v4(), 0, b"k", &prefix, None, 0).is_none());
     }
 
     #[test]
@@ -387,6 +388,7 @@ mod tests {
                 RedisValue::Text("old".into()),
             )]),
             Some(1),
+            0,
         )
         .unwrap();
         let mut review = RedisEntryReview {

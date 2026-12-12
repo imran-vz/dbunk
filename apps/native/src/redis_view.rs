@@ -17,8 +17,8 @@ use crate::{
     style, ui,
 };
 use dbunk_lib::backend::{
-    RedisConsoleOutcome, RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy,
-    RedisSession, RedisSessionError,
+    RedisConsoleOutcome, RedisKeyInspection, RedisKeyPage, RedisKeyValue, RedisOverview,
+    RedisPolicy, RedisSession, RedisSessionError,
 };
 use editor::Editor;
 use gpui::{
@@ -26,7 +26,12 @@ use gpui::{
     SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
     svg, uniform_list,
 };
-use std::{collections::BTreeMap, future::Future, rc::Rc, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    rc::Rc,
+    sync::Arc,
+};
 
 /// Width of the field/index column in a key inspector row.
 const KEY_LABEL_WIDTH: f32 = 160.;
@@ -42,6 +47,8 @@ struct KeyTab {
     key: Vec<u8>,
     label: String,
     state: KeyState,
+    // Only retain bounded, opaque positions. None names the first page.
+    pages: VecDeque<Option<RedisKeyPage>>,
     generation: u64,
     edit: Option<json_edit::Draft>,
     appended_id: Option<String>,
@@ -49,7 +56,10 @@ struct KeyTab {
 
 enum KeyState {
     Loading,
-    Loaded(RedisKeyInspection),
+    Loaded {
+        inspection: Arc<RedisKeyInspection>,
+        rows: Rc<[(SharedString, SharedString)]>,
+    },
     Failed(String),
 }
 
@@ -662,6 +672,7 @@ impl RedisWorkspace {
             key: name.to_vec(),
             label: redis_model::display_key(name),
             state: KeyState::Loading,
+            pages: VecDeque::new(),
             generation: self.generation,
             edit: None,
             appended_id: None,
@@ -671,6 +682,43 @@ impl RedisWorkspace {
     }
 
     fn load_key(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self
+            .keys
+            .iter_mut()
+            .find(|tab| tab.id == id && tab.edit.is_none())
+        {
+            tab.pages.clear();
+            tab.pages.push_back(None);
+            self.load_key_after_edit(id, None, cx);
+        }
+    }
+
+    fn turn_page(&mut self, id: u64, forward: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.edit.is_some() || tab.generation != self.generation || self.session.is_none() {
+            return;
+        }
+        let KeyState::Loaded {
+            inspection: page, ..
+        } = &tab.state
+        else {
+            return;
+        };
+        if forward {
+            let Some(next) = page.next_page.clone() else {
+                return;
+            };
+            if tab.pages.len() == 128 {
+                tab.pages.pop_front();
+            }
+            tab.pages.push_back(Some(next));
+        } else if tab.pages.len() > 1 {
+            tab.pages.pop_back();
+        } else {
+            return;
+        }
         self.load_key_after_edit(id, None, cx);
     }
 
@@ -690,13 +738,29 @@ impl RedisWorkspace {
         tab.state = KeyState::Loading;
         tab.appended_id = appended_id;
         let (db, key) = (tab.db, tab.key.clone());
+        let page = tab.pages.back().cloned().flatten();
         let started = self.spawn(
             cx,
-            move |session| async move { session.inspect_bytes(db, &key).await },
+            move |session| async move {
+                let inspection = match page {
+                    Some(token) => session.inspect_page(&token).await,
+                    None => session.inspect_bytes(db, &key).await,
+                }?;
+                // Escape the bounded page once on the worker. Repaints and
+                // editor keystrokes only need handles to the visible rows.
+                let rows = redis_model::inspector_rows(&inspection)
+                    .into_iter()
+                    .map(|(k, v)| (SharedString::from(k), SharedString::from(v)))
+                    .collect::<Vec<_>>();
+                Ok((inspection, rows))
+            },
             move |this, result, _| {
                 if let Some(tab) = this.keys.iter_mut().find(|tab| tab.id == id) {
                     tab.state = match result {
-                        Ok(inspection) => KeyState::Loaded(inspection),
+                        Ok((inspection, rows)) => KeyState::Loaded {
+                            inspection: Arc::new(inspection),
+                            rows: rows.into(),
+                        },
                         Err(error) => KeyState::Failed(error.to_string()),
                     };
                 }
@@ -1254,7 +1318,7 @@ impl RedisWorkspace {
                 .p(px(style::INSET_BAR))
                 .child(ui::error_banner(("redis-key-error", id), error.clone()))
                 .into_any_element(),
-            KeyState::Loaded(inspection) => {
+            KeyState::Loaded { inspection, rows } => {
                 toolbar = toolbar
                     .child(ui::badge(inspection.kind.clone()))
                     .child(format!(
@@ -1288,8 +1352,7 @@ impl RedisWorkspace {
                     }
                     self.json_body(tab, document, cx)
                 } else {
-                    let rows: Rc<Vec<(String, String)>> =
-                        Rc::new(redis_model::inspector_rows(inspection));
+                    let rows = rows.clone();
                     let count = rows.len();
                     let series = inspection.kind == "TSDB-TYPE";
                     let can_edit = connected
@@ -1337,15 +1400,23 @@ impl RedisWorkspace {
                         _ if series && inspection.truncated => Some(format!(
                             "Showing the latest {count} samples. Use TS.RANGE with COUNT for earlier values"
                         )),
-                        _ if inspection.truncated => Some(format!(
-                            "Showing the first {} {}; use the console for the rest",
-                            count,
-                            if inspection.kind == "string" {
-                                "bytes"
-                            } else {
-                                "items"
-                            }
-                        )),
+                        _ if inspection.page_cut => {
+                            Some("This item exceeds the preview limit".into())
+                        }
+                        (RedisKeyValue::String { total_bytes, .. }, _)
+                            if inspection.offset > 0 || inspection.next_page.is_some() =>
+                        {
+                            Some(format!(
+                                "From byte {} of {total_bytes}",
+                                inspection.offset + 1
+                            ))
+                        }
+                        _ if inspection.next_page.is_some() || tab.pages.len() > 1 => {
+                            Some(format!("{count} items on this page"))
+                        }
+                        _ if inspection.truncated => {
+                            Some("Preview limited. Use the console for the rest".into())
+                        }
                         _ => None,
                     };
                     div()
@@ -1401,7 +1472,8 @@ impl RedisWorkspace {
                                                     div()
                                                         .w(px(KEY_LABEL_WIDTH))
                                                         .flex_none()
-                                                        .overflow_hidden()
+                                                        .id(("redis-key-field", index))
+                                                        .overflow_x_scroll()
                                                         .text_color(style::dim())
                                                         .child(label),
                                                 )
@@ -1409,7 +1481,8 @@ impl RedisWorkspace {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .overflow_hidden()
+                                                        .id(("redis-key-value", index))
+                                                        .overflow_x_scroll()
                                                         .text_color(style::text())
                                                         .child(value),
                                                 )
@@ -1468,6 +1541,38 @@ impl RedisWorkspace {
             }
         };
         let refresh = connected && !matches!(tab.state, KeyState::Loading) && tab.edit.is_none();
+        if let KeyState::Loaded { inspection, .. } = &tab.state
+            && (tab.pages.len() > 1 || inspection.next_page.is_some())
+        {
+            let enabled = refresh && tab.generation == self.generation;
+            for (forward, available, button_id, label, icon) in [
+                (
+                    false,
+                    tab.pages.len() > 1,
+                    "redis-page-prev",
+                    "Previous page",
+                    "icons/chevron_left.svg",
+                ),
+                (
+                    true,
+                    inspection.next_page.is_some(),
+                    "redis-page-next",
+                    "Next page",
+                    "icons/chevron_right.svg",
+                ),
+            ] {
+                toolbar = toolbar.child(
+                    ui::icon_button((button_id, id), label, icon, enabled && available).when(
+                        enabled && available,
+                        |button| {
+                            button.on_click(
+                                cx.listener(move |this, _, _, cx| this.turn_page(id, forward, cx)),
+                            )
+                        },
+                    ),
+                );
+            }
+        }
         let toolbar = toolbar.child(
             ui::icon_button(
                 ("redis-key-refresh", id),

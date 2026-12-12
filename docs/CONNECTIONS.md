@@ -186,6 +186,8 @@ For Cluster, enable **Cluster**, use DB 0 and provide one or more seed hosts sep
 
 Open a key from the browser to inspect it. Each tab keeps its database and exact key bytes when you run `SELECT` elsewhere. An empty name appears as `""`. The byte `\xff` and the literal text `\\xff` open different keys.
 
+Use **Next page** and **Previous page** to browse strings, hashes, lists, sets, sorted sets and streams. Pages show up to 200 items or 64 KiB of a string. The tab remembers the last 128 page positions. Each page reads the current data, so a change to a collection can move or repeat items. **Refresh** starts again at the first page. You can scroll sideways within a field or value. Partial strings and oversized items stay read-only.
+
 Choose **Edit** beside a string, hash field, list item, set member or sorted-set score. Enter binary values as pairs of hex digits after `0x`. Choose **Review value** to check the command before applying. The inspector needs the complete value of the item and a writable connection. The command, including the original value and the guard script, must fit in 64 KiB.
 
 These edits require Redis 7 or later, `EVAL` and permission to read and update the key. Redis checks the original value before writing and keeps the key’s current expiry. It refuses a changed list length or a duplicate set member. If a hash field has its own expiry, Redis 8 and later use [HSETEX](https://redis.io/docs/latest/commands/hsetex/) to keep it. Earlier versions refuse that change. A replacement with identical observed data can be indistinguishable from the original. If a connection drops during a write, check the key before retrying.
