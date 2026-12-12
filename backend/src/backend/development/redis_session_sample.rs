@@ -41,21 +41,7 @@ impl Snapshot {
         {
             return None;
         }
-        let points = rows
-            .iter()
-            .map(|(stamp, value)| {
-                let RedisValue::Int(timestamp @ 0..) = stamp else {
-                    return None;
-                };
-                let text = match value {
-                    RedisValue::Text(v) | RedisValue::Status(v) => v.clone(),
-                    RedisValue::Int(n) => n.to_string(),
-                    _ => return None,
-                };
-                finite(&text)?;
-                Some((*timestamp, text))
-            })
-            .collect();
+        let points = rows.iter().map(point).collect();
         Some(Self {
             epoch,
             db,
@@ -63,6 +49,19 @@ impl Snapshot {
             points,
         })
     }
+}
+
+pub(super) fn point((stamp, value): &(RedisValue, RedisValue)) -> Option<(i64, String)> {
+    let RedisValue::Int(timestamp @ 0..) = stamp else {
+        return None;
+    };
+    let text = match value {
+        RedisValue::Text(v) | RedisValue::Status(v) => v.clone(),
+        RedisValue::Int(n) => n.to_string(),
+        _ => return None,
+    };
+    finite(&text)?;
+    Some((*timestamp, text))
 }
 
 impl RedisKeyInspection {
@@ -217,7 +216,9 @@ impl RedisSession {
             Ok(Ok(Value::Int(-2))) => Err(failed(
                 "Cannot edit a series with compaction rules or an unverified source",
             )),
-            Ok(Ok(Value::Int(-3))) => Err(failed("The latest sample has an active IGNORE filter")),
+            Ok(Ok(Value::Int(-3))) => Err(failed(
+                "This change falls inside the latest sample’s IGNORE threshold",
+            )),
             Ok(Err(error)) if error.code() == Some("NOPERM") => Err(failed(ACCESS)),
             _ => Err(active.lose(UNKNOWN.into())),
         }

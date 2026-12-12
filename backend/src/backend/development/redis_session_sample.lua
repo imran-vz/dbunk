@@ -36,9 +36,12 @@ end
 if fields.sourceKey ~= false or type(fields.rules) ~= 'table' or next(fields.rules) then
     return -2
 end
-if fields.ignoreMaxValDiff ~= nil and tonumber(scalar(fields.ignoreMaxValDiff)) ~= 0
-    and fields.lastTimestamp == tonumber(ts) then
-    return -3
+-- For a replacement at the latest timestamp the time delta is zero.
+-- RedisTimeSeries ignores the sample only within the value threshold too.
+if fields.lastTimestamp == tonumber(ts) and fields.ignoreMaxValDiff ~= nil then
+    local maxDiff = tonumber(scalar(fields.ignoreMaxValDiff))
+    if not maxDiff or not (maxDiff >= 0) then return -1 end
+    if math.abs(tonumber(after) - tonumber(before)) <= maxDiff then return -3 end
 end
 
 -- No retry beyond this point. TS.ADD can acknowledge an ignored value, so

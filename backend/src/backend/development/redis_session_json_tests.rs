@@ -445,7 +445,7 @@ async fn module_preflight_honors_epoch_policy_and_counter_bounds() {
 #[tokio::test]
 async fn append_requires_an_explicit_later_time_and_eligible_series() {
     let mut script = series_script();
-    let check = "EVAL_RO <guard> 1 metrics  11 TS.ADD 12 2.5 ON_DUPLICATE BLOCK";
+    let check = "EVAL_RO <guard> 1 metrics  11 TS.ADD 12 2.5 ON_DUPLICATE BLOCK 3";
     script.extend([(check, ":-5\r\n"), (check, PREFLIGHT)]);
     let (session, peer) = fixture(script).await;
     let series = session.inspect(0, "metrics".into()).await.unwrap();
@@ -468,6 +468,117 @@ async fn append_requires_an_explicit_later_time_and_eligible_series() {
         .await
         .unwrap();
     assert_eq!(review.command(), "TS.ADD metrics 12 2.5 ON_DUPLICATE BLOCK");
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn sample_backfill_retains_latest_observation_and_refuses_occupied_targets() {
+    let mut script = series_script();
+    let check = "EVAL_RO <guard> 1 metrics  11 TS.ADD 9 1.5 ON_DUPLICATE BLOCK 3";
+    let apply = "EVAL <guard> 1 metrics 0123456789012345678901234567890123456789 11 TS.ADD 9 1.5 ON_DUPLICATE BLOCK 3";
+    script.extend([
+        (check, ":-6\r\n"),
+        (check, ":-8\r\n"),
+        (check, PREFLIGHT),
+        (apply, ":-8\r\n"),
+    ]);
+    let (session, peer) = fixture(script).await;
+    let mut series = session.inspect(0, "metrics".into()).await.unwrap();
+    // Supplying an earlier timestamp to the legacy append API is still
+    // rejected locally. Mutating the public grid must not change the guard.
+    series.value = RedisKeyValue::Missing;
+    assert!(session
+        .review_append(&series, 9, "1.5".into())
+        .await
+        .is_err());
+    for invalid in [-1, 11, i64::MAX] {
+        assert!(session
+            .review_insert_sample(&series, invalid, "1.5".into())
+            .await
+            .is_err());
+    }
+    for expected in ["retention", "exists"] {
+        let error = session
+            .review_insert_sample(&series, 9, "1.5".into())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RedisSessionError::Failed(reason) if reason.contains(expected)));
+    }
+    let review = session
+        .review_insert_sample(&series, 9, "1.5".into())
+        .await
+        .unwrap();
+    assert_eq!(review.command(), "TS.ADD metrics 9 1.5 ON_DUPLICATE BLOCK");
+    assert!(
+        matches!(session.apply_module(review).await, Err(RedisSessionError::Failed(reason)) if reason.contains("exists"))
+    );
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn configured_series_filter_refusals_are_distinct_from_uncertain_execution() {
+    let mut script = series_script();
+    let check = "EVAL_RO <guard> 1 metrics  11 TS.ADD 12 3.1 ON_DUPLICATE BLOCK 3";
+    let apply = "EVAL <guard> 1 metrics 0123456789012345678901234567890123456789 11 TS.ADD 12 3.1 ON_DUPLICATE BLOCK 3";
+    script.extend([(check, ":-7\r\n"), (check, PREFLIGHT), (apply, ":-9\r\n")]);
+    let (session, peer) = fixture(script).await;
+    let series = session.inspect(0, "metrics".into()).await.unwrap();
+    assert!(
+        matches!(session.review_insert_sample(&series, 12, "3.1".into()).await, Err(RedisSessionError::Failed(reason)) if reason.contains("IGNORE"))
+    );
+    let review = session
+        .review_insert_sample(&series, 12, "3.1".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.apply_module(review).await,
+        Err(RedisSessionError::Lost(_))
+    ));
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn topk_increments_require_membership_and_bound_the_requested_work() {
+    let check = "EVAL <guard> 1 leaders  5 TOPK.INCRBY alice 3";
+    let apply =
+        "EVAL <guard> 1 leaders 0123456789012345678901234567890123456789 5 TOPK.INCRBY alice 3";
+    let (session, peer) = fixture(vec![
+        ("TYPE leaders", "+TopK-TYPE\r\n"),
+        ("TTL leaders", ":-1\r\n"),
+        ("OBJECT ENCODING leaders", "+raw\r\n"),
+        ("TOPK.INFO leaders", "*4\r\n+k\r\n:5\r\n+depth\r\n:7\r\n"),
+        (check, ":-3\r\n"),
+        (check, ":-10\r\n"),
+        (check, PREFLIGHT),
+        (apply, ":1\r\n"),
+    ])
+    .await;
+    let inspected = session.inspect(0, "leaders".into()).await.unwrap();
+    for by in [0, 100_001, u32::MAX] {
+        assert!(session
+            .review_module(&inspected, "alice".into(), Some(by))
+            .await
+            .is_err());
+    }
+    for expected in ["ranked", "depth"] {
+        let error = session
+            .review_module(&inspected, "alice".into(), Some(3))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, RedisSessionError::Failed(reason) if reason.contains(expected)));
+    }
+    let review = session
+        .review_module(&inspected, "alice".into(), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(review.count(), Some(2));
+    assert_eq!(review.command(), "TOPK.INCRBY leaders alice 3");
+    session.apply_module(review).await.unwrap();
     drop(session);
     peer.await.unwrap();
 }

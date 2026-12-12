@@ -42,6 +42,7 @@ pub(super) struct Snapshot {
     key: String,
     kind: RedisModuleEdit,
     metric: i64,
+    latest_value: Option<String>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -70,11 +71,18 @@ impl Snapshot {
             "TSDB-TYPE" if !key.eq_ignore_ascii_case("DEBUG") => RedisModuleEdit::TimeSeries,
             _ => return None,
         };
+        let mut latest_value = None;
         let metric = if kind == RedisModuleEdit::TimeSeries {
             match fields.first() {
-                Some((RedisValue::Int(time @ 0..=MAX_EXACT), _)) => *time,
+                Some(row) => {
+                    let (time, value) = sample::point(row)?;
+                    if time > MAX_EXACT {
+                        return None;
+                    }
+                    latest_value = Some(value);
+                    time
+                }
                 None => -1,
-                _ => return None,
             }
         } else {
             fields
@@ -93,6 +101,7 @@ impl Snapshot {
             key: key.into(),
             kind,
             metric,
+            latest_value,
         })
     }
 }
@@ -133,7 +142,9 @@ impl RedisModuleReview {
     ) -> Result<Self, RedisSessionError> {
         use RedisModuleEdit::*;
         let kind = snapshot.kind;
-        if (kind != CountMin && amount.is_some()) || (kind == TimeSeries) != timestamp.is_some() {
+        if (!matches!(kind, CountMin | TopK) && amount.is_some())
+            || (kind == TimeSeries) != timestamp.is_some()
+        {
             return Err(failed("Unexpected module edit options"));
         }
         if value.is_empty() || value.len() > ITEM_BYTES || value.chars().any(char::is_control) {
@@ -177,14 +188,21 @@ impl RedisModuleReview {
                 }
                 vec!["CMS.INCRBY".into(), key, value, n.to_string()]
             }
-            TopK => vec!["TOPK.ADD".into(), key, value],
+            TopK => match amount {
+                None => vec!["TOPK.ADD".into(), key, value],
+                Some(n @ 1..=100_000) => vec!["TOPK.INCRBY".into(), key, value, n.to_string()],
+                _ => return Err(failed("Enter a Top-K increment from 1 to 100000")),
+            },
             TDigest => vec!["TDIGEST.ADD".into(), key, numeric()?],
             TimeSeries => {
                 let ts = timestamp
-                    .filter(|ts| (0..=MAX_EXACT).contains(ts) && *ts > snapshot.metric)
-                    .ok_or_else(|| {
-                        failed("Enter a timestamp in milliseconds after the latest sample")
-                    })?;
+                    .filter(|ts| (0..=MAX_EXACT).contains(ts))
+                    .ok_or_else(|| failed("Enter a nonnegative timestamp in milliseconds"))?;
+                if ts == snapshot.metric {
+                    return Err(failed(
+                        "A sample exists at this timestamp. Edit the existing sample",
+                    ));
+                }
                 vec![
                     "TS.ADD".into(),
                     key,
@@ -224,6 +242,11 @@ impl RedisModuleReview {
             self.write[0].clone(),
         ];
         args.extend_from_slice(&self.write[2..]);
+        if self.snapshot.kind == RedisModuleEdit::TimeSeries {
+            // Guard input only. The script removes this before ACL checks
+            // and executes exactly the command displayed in the review.
+            args.push(self.snapshot.latest_value.clone().unwrap_or_default());
+        }
         for command in [&self.write, &args] {
             let words: Vec<_> = command.iter().map(|s| s.as_bytes().to_vec()).collect();
             match admit(&words, true, policy, false) {
@@ -245,8 +268,8 @@ fn failed(reason: &str) -> RedisSessionError {
 }
 
 impl RedisSession {
-    /// One new filter item, a positive count-min increment, one additional
-    /// occurrence of a ranked item, or a finite t-digest observation.
+    /// One new filter item, a positive count-min or ranked Top-K increment,
+    /// or a finite t-digest observation. The default increment is one.
     pub async fn review_module(
         &self,
         inspection: &RedisKeyInspection,
@@ -257,6 +280,27 @@ impl RedisSession {
     }
 
     pub async fn review_append(
+        &self,
+        inspection: &RedisKeyInspection,
+        timestamp: i64,
+        value: String,
+    ) -> Result<RedisModuleReview, RedisSessionError> {
+        if inspection
+            .module
+            .as_ref()
+            .is_some_and(|m| timestamp <= m.metric)
+        {
+            return Err(failed(
+                "Enter a timestamp in milliseconds after the latest sample",
+            ));
+        }
+        self.review_insert_sample(inspection, timestamp, value)
+            .await
+    }
+
+    /// Add an absent point inside the retained range, or append without
+    /// expiring any existing point. Never modify a compaction source or target.
+    pub async fn review_insert_sample(
         &self,
         inspection: &RedisKeyInspection,
         timestamp: i64,
@@ -332,7 +376,19 @@ impl RedisSession {
             )),
             Ok(Ok(Value::Int(-4))) => Err(failed("This addition could overflow a module counter")),
             Ok(Ok(Value::Int(-5))) => Err(failed(
-                "Append requires a series without retention, compaction rules or IGNORE filters",
+                "Check compaction rules and retention settings before adding samples",
+            )),
+            Ok(Ok(Value::Int(-6))) => Err(failed(
+                "This timestamp is outside retention or would expire an existing sample",
+            )),
+            Ok(Ok(Value::Int(-7))) => Err(failed(
+                "This sample falls inside the series IGNORE thresholds",
+            )),
+            Ok(Ok(Value::Int(-8))) => Err(failed(
+                "A sample exists at this timestamp. Edit the existing sample",
+            )),
+            Ok(Ok(Value::Int(-10))) => Err(failed(
+                "This Top-K increment is too large for the sketch depth",
             )),
             Ok(Err(error)) if error.code() == Some("NOPERM") => Err(failed(ACCESS)),
             Ok(Err(error)) if checking && error.code().is_some() => Err(failed(ACCESS)),
@@ -355,12 +411,16 @@ local types = {
     ['CF.INSERTNX'] = {'MBbloomCF', 'CF.INFO', 'Number of items inserted'},
     ['CMS.INCRBY']  = {'CMSk-TYPE', 'CMS.INFO', 'count'},
     ['TOPK.ADD']    = {'TopK-TYPE', 'TOPK.INFO', 'k'},
+    ['TOPK.INCRBY'] = {'TopK-TYPE', 'TOPK.INFO', 'k'},
     ['TDIGEST.ADD'] = {'TDIS-TYPE', 'TDIGEST.INFO', 'Observations'},
     ['TS.ADD']      = {'TSDB-TYPE', 'TS.INFO', 'lastTimestamp'}
 }
 local spec, allowed = types[op], redis.acl_check_cmd
+local write = {op,key,unpack(ARGV,4)}
+local latest
+if op == 'TS.ADD' then latest = table.remove(write) end
 if not spec or not allowed or not allowed('TYPE',key) or not allowed('PEXPIRETIME',key)
-    or not allowed(spec[2],key) or not allowed(op,key,unpack(ARGV,4)) then return -1 end
+    or not allowed(spec[2],key) or not allowed(unpack(write)) then return -1 end
 if redis.pcall('TYPE',key).ok ~= spec[1] then return 0 end
 local expiry = redis.pcall('PEXPIRETIME',key)
 if type(expiry) ~= 'number' or expiry > 9007199254740991 then return -1 end
@@ -373,15 +433,49 @@ local info = redis.pcall(spec[2],key)
 if info.err or #info > 64 or #info % 2 ~= 0 then return -1 end
 local fields = {}
 for i=1,#info,2 do fields[scalar(info[i])] = info[i+1] end
+-- A one-point range is bounded regardless of series length. Return false
+-- only for an absent timestamp and nil for access or protocol errors.
+local function point(ts)
+    if not allowed('TS.RANGE',key,ts,ts,'COUNT',1) then return nil end
+    local rows = redis.pcall('TS.RANGE',key,ts,ts,'COUNT',1)
+    if rows.err then return nil end
+    if #rows == 0 then return false end
+    if #rows ~= 1 or type(rows[1]) ~= 'table' or rows[1][1] ~= tonumber(ts) then return nil end
+    return tonumber(scalar(rows[1][2]))
+end
+local function exact(v)
+    return type(v) == 'number' and v >= 0 and v <= 9007199254740991
+end
 local metric, count = fields[spec[3]], -1
 if op == 'TS.ADD' then
+    local ts, value = tonumber(ARGV[4]), tonumber(ARGV[5])
+    local first, retention = fields.firstTimestamp, fields.retentionTime
+    local gap = fields.ignoreMaxTimeDiff or 0
+    local delta = tonumber(scalar(fields.ignoreMaxValDiff or 0))
     if fields.sourceKey ~= false or type(fields.rules) ~= 'table' or next(fields.rules)
-        or fields.retentionTime ~= 0 or (fields.ignoreMaxTimeDiff or 0) ~= 0
-        or tonumber(scalar(fields.ignoreMaxValDiff or 0)) ~= 0 then return -5 end
-    if fields.totalSamples == 0 then metric = -1 end
-    if not metric or tonumber(ARGV[4]) <= metric then return 0 end
+        or not exact(fields.totalSamples) or not exact(retention) or not exact(gap)
+        or not delta or not (delta >= 0 and delta < math.huge) then return -5 end
+    if fields.totalSamples == 0 then
+        metric, first = -1, 0
+        if latest ~= '' then return 0 end
+    else
+        if metric ~= expected then return 0 end
+        if not exact(first) or not exact(metric) or first > metric then return -5 end
+        local current = point(ARGV[2])
+        if current == nil then return -1 end
+        if current ~= tonumber(latest) then return 0 end
+        -- Advancing the last timestamp can silently trim old data.
+        -- A backfill must also be on or after the retained boundary.
+        if retention > 0 and (ts - first > retention or metric - ts > retention) then return -6 end
+        if ts > metric and ts - metric <= gap and math.abs(value-current) <= delta then return -7 end
+    end
+    local target = point(ARGV[4])
+    if target == nil then return -1 end
+    if target ~= false then return -8 end
     -- Do not include arbitrary labels, rules or key names in the token.
-    info = {fields.totalSamples,fields.firstTimestamp,fields.chunkSize,fields.duplicatePolicy}
+    -- cjson rounds long integer values, so preserve timestamps as strings.
+    info = {string.format('%.0f/%.0f/%.0f/%.0f/%.17g',fields.totalSamples,first,retention,gap,delta),
+            fields.chunkSize,fields.duplicatePolicy}
 end
 if metric ~= expected then return 0 end
 if metric >= 9007199254740991 then return -4 end
@@ -390,9 +484,12 @@ if op == 'BF.INSERT' or op == 'CF.INSERTNX' then
     local present = redis.pcall(lookup,key,ARGV[6])
     if present == 1 then return -2 end
     if present ~= 0 then return -1 end
-elseif op == 'CMS.INCRBY' or op == 'TOPK.ADD' then
-    local top = op == 'TOPK.ADD'
+elseif op == 'CMS.INCRBY' or op == 'TOPK.ADD' or op == 'TOPK.INCRBY' then
+    local top = op ~= 'CMS.INCRBY'
+    local by = op == 'TOPK.ADD' and 1 or tonumber(ARGV[5])
     if top then
+        -- Worst-case work includes a decay loop per counter per increment.
+        if not exact(fields.depth) or fields.depth == 0 or fields.depth * by > 500000 then return -10 end
         local ranked = redis.pcall('TOPK.QUERY',key,ARGV[4])
         if ranked.err then return -1 end
         if ranked[1] ~= 1 then return -3 end
@@ -400,7 +497,9 @@ elseif op == 'CMS.INCRBY' or op == 'TOPK.ADD' then
     local result = redis.pcall(top and 'TOPK.COUNT' or 'CMS.QUERY',key,ARGV[4])
     count = result[1]
     if type(count) ~= 'number' or count < 0 then return -1 end
-    local by = top and 1 or tonumber(ARGV[5])
+    -- For a ranked item a zero estimate can mean its matching counters
+    -- decayed below the heap minimum. Their headroom is unknowable.
+    if top and count == 0 then return -4 end
     if count + by >= 4294967295 or metric + by >= 9007199254740991 then return -4 end
 end
 local token = redis.sha1hex(cjson.encode(info)..string.format('/%.0f/%.0f',expiry,count))
@@ -408,14 +507,14 @@ if prior == '' then return {token,count} end
 if prior ~= token then return 0 end
 
 -- Exactly one write. Any unexpected result beyond this point is ambiguous.
-local reply = redis.pcall(op,key,unpack(ARGV,4))
+local reply = redis.pcall(unpack(write))
 if redis.pcall('PEXPIRETIME',key) ~= expiry then return -9 end
 if op == 'TS.ADD' then
-    if reply ~= tonumber(ARGV[4]) then return -9 end
+    if reply ~= tonumber(ARGV[4]) or point(ARGV[4]) ~= tonumber(ARGV[5]) then return -9 end
 elseif type(reply) ~= 'table' or reply.err then return -9
 elseif op == 'TDIGEST.ADD' then
     if reply.ok ~= 'OK' then return -9 end
-elseif op == 'TOPK.ADD' then
+elseif op == 'TOPK.ADD' or op == 'TOPK.INCRBY' then
     if #reply ~= 1 or reply[1] ~= false then return -9 end
 elseif op == 'CMS.INCRBY' then
     if reply[1] ~= count + tonumber(ARGV[5]) then return -9 end
@@ -436,6 +535,7 @@ mod tests {
                 key: "key".into(),
                 kind,
                 metric: 2,
+                latest_value: None,
             });
             RedisModuleReview::prepare(snapshot, value.into(), amount, None)
         };
@@ -452,7 +552,9 @@ mod tests {
         ] {
             let review = prepare(kind, "a b", None).unwrap();
             assert_eq!(review.command(), command);
-            assert!(prepare(kind, "a b", Some(1)).is_err());
+            if kind != RedisModuleEdit::TopK {
+                assert!(prepare(kind, "a b", Some(1)).is_err());
+            }
             assert!(prepare(kind, &"x".repeat(ITEM_BYTES + 1), None).is_err());
         }
         for invalid in ["NaN", "inf", "-inf", "1e999", "1 2"] {
