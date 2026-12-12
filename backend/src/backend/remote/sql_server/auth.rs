@@ -14,7 +14,7 @@ const AZURE_ZONES: [&str; 3] = [
     ".database.chinacloudapi.cn",
 ];
 
-fn fqdn(host: &str) -> bool {
+pub(super) fn fqdn(host: &str) -> bool {
     host.len() <= 128
         && host.contains('.')
         && host.parse::<std::net::IpAddr>().is_err()

@@ -8,6 +8,7 @@ pub(super) mod batches;
 mod browser;
 mod managed;
 mod values;
+mod vault;
 
 use std::panic::AssertUnwindSafe;
 
@@ -44,13 +45,17 @@ pub(super) fn validate_key_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), String> {
-    let Some(path) = &endpoint.sql_keystore else {
-        if endpoint.sql_keystore_sha256.is_some() || endpoint.sql_key_alias.is_some() {
-            return Err("Choose an Always Encrypted keystore first".into());
+    let vault = vault::validate(endpoint)?;
+    if endpoint.sql_keystore.is_none() && vault.is_none() {
+        if endpoint.sql_keystore_sha256.is_some()
+            || endpoint.sql_key_alias.is_some()
+            || endpoint.sql_enclave_hgs.is_some()
+            || !endpoint.sql_keystore_password.is_empty()
+        {
+            return Err("Choose an Always Encrypted key provider first".into());
         }
         return Ok(());
-    };
-    validate_key_path(path)?;
+    }
     if !endpoint.tls
         || !endpoint.verify
         || endpoint.sql_kerberos
@@ -64,6 +69,10 @@ fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), 
             "Always Encrypted requires direct SQL login with a fixed port and verified TLS".into(),
         );
     }
+    let Some(path) = &endpoint.sql_keystore else {
+        return Ok(());
+    };
+    validate_key_path(path)?;
     if !endpoint.sql_key_alias.as_deref().is_some_and(|s| {
         !s.is_empty()
             && s.len() <= 128
@@ -202,7 +211,7 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
         let (host, instance) = validated_target(endpoint)?;
-        let mut session = if endpoint.sql_keystore.is_some() {
+        let mut session = if endpoint.sql_keystore.is_some() || endpoint.sql_vault_key.is_some() {
             Self::Encrypted(Some(Box::new(ae::Client::connect(endpoint).await?)))
         } else {
             let mut config = config(endpoint, host).await?;

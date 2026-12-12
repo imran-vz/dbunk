@@ -54,6 +54,9 @@ struct Endpoint {
     sql_azure_cli: bool,
     sql_managed_identity: bool,
     sql_strict: bool,
+    sql_vault_key: Option<String>,
+    sql_vault_tenant: Option<String>,
+    sql_enclave_hgs: Option<String>,
     sql_keystore: Option<String>,
     sql_keystore_sha256: Option<String>,
     sql_key_alias: Option<String>,
@@ -103,6 +106,9 @@ impl Endpoint {
             sql_azure_cli: o.sql_azure_cli,
             sql_managed_identity: o.sql_managed_identity,
             sql_strict: o.sql_strict,
+            sql_vault_key: o.sql_vault_key.clone(),
+            sql_vault_tenant: o.sql_vault_tenant.clone(),
+            sql_enclave_hgs: o.sql_enclave_hgs.clone(),
             sql_keystore: o.sql_keystore.clone(),
             sql_keystore_sha256: o.sql_keystore_sha256.clone(),
             sql_key_alias: o.sql_key_alias.clone(),
@@ -180,6 +186,7 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
             );
         }
         if (endpoint.sql_keystore.is_some()
+            || endpoint.sql_vault_key.is_some()
             || endpoint.sql_managed_identity
             || endpoint.sql_azure_cli
             || endpoint.sql_kerberos
@@ -187,7 +194,7 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
             && connection.ssh_tunnel().is_some_and(|t| t.enabled)
         {
             return Err(
-                "Kerberos and Azure authentication or redirection require a direct SQL Server connection".into(),
+                "Always Encrypted, Kerberos and Azure authentication or redirection require a direct SQL Server connection".into(),
             );
         }
         sql_server::validate(&endpoint)
@@ -467,7 +474,7 @@ impl Backend {
                 connection.set_password(secrets.get(&id).cloned().unwrap_or_default());
                 credentials::hydrate_keystore(&mut connection,&secrets);
                 let session = Arc::new(Session {
-                    always_encrypted:matches!(&connection,StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some()),
+                    always_encrypted:matches!(&connection,StoredConnection::SqlServer(c) if c.options.sql_keystore.is_some() || c.options.sql_vault_key.is_some()),
                     id,
                     engine: connection.engine(),
                     pool: state.pool.clone(),

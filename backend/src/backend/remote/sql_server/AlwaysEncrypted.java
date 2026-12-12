@@ -1,6 +1,7 @@
 // Java 17 source-file helper. One private stdin/stdout pair, one verified
 // JDBC connection, no shell, interactive prompts, SQL or credential logging.
 import com.microsoft.sqlserver.jdbc.SQLServerDriver;
+import com.microsoft.sqlserver.jdbc.SQLServerColumnEncryptionKeyStoreProvider;
 import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
@@ -39,15 +40,18 @@ public final class AlwaysEncrypted {
     }
 
     // The Java source launcher loads the helper below the application loader.
-    // JDBC resolves socketFactoryClass via its own loader. Expose only this
-    // factory to the pinned jar, and use the driver's public extension APIs.
+    // JDBC resolves socketFactoryClass via its own loader. Share the provider
+    // interface in vault mode so our provider and JDBC have the same class.
     private static final class DriverLoader extends URLClassLoader {
+        private boolean vault;
         DriverLoader() {
             super(new URL[] { SQLServerDriver.class.getProtectionDomain().getCodeSource().getLocation() },
                   ClassLoader.getPlatformClassLoader());
         }
         @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             if (name.equals(SingleSocket.class.getName())) return SingleSocket.class;
+            if (vault && name.equals(SQLServerColumnEncryptionKeyStoreProvider.class.getName()))
+                return SQLServerColumnEncryptionKeyStoreProvider.class;
             return super.loadClass(name, resolve);
         }
     }
@@ -146,6 +150,73 @@ public final class AlwaysEncrypted {
         return file;
     }
 
+    // The helper has no cloud credentials and never opens a vault URL. The
+    // only provider requests are signed key envelopes and enclave signatures.
+    // They are sent between complete result frames on the private pipes.
+    public static final class VaultProvider extends SQLServerColumnEncryptionKeyStoreProvider {
+        private final String key;
+        private final boolean enclave;
+        VaultProvider(String key, boolean enclave) {
+            this.key = key;
+            this.enclave = enclave;
+        }
+        @Override public String getName() { return "AZURE_KEY_VAULT"; }
+        @Override public void setName(String name) {
+            if (!getName().equals(name)) throw new IllegalArgumentException();
+        }
+        private synchronized byte[] request(int op, byte[] data, int size) {
+            String previous = failure;
+            failure = "VAULT";
+            try {
+                check(data != null && data.length > 0 && data.length <= 4096);
+                out.writeByte('V');
+                out.writeByte(op);
+                output(data);
+                out.flush();
+                check(in.readInt() == size);
+                byte[] reply = new byte[size];
+                in.readFully(reply);
+                failure = previous;
+                return reply;
+            } catch (IOException denied) {
+                throw new IllegalStateException();
+            }
+        }
+        @Override public byte[] decryptColumnEncryptionKey(String path, String algorithm,
+                                                            byte[] encrypted) {
+            if (!key.equals(path) || !("RSA_OAEP".equalsIgnoreCase(algorithm)
+                    || "RSA-OAEP".equalsIgnoreCase(algorithm))) {
+                failure = "VAULT";
+                throw new IllegalArgumentException();
+            }
+            return request('U', encrypted, 32);
+        }
+        @Override public boolean verifyColumnMasterKeyMetadata(String path, boolean allowed,
+                                                                 byte[] signature) {
+            return enclave && allowed && key.equals(path) && request('M', signature, 1)[0] == 1;
+        }
+        @Override public byte[] encryptColumnEncryptionKey(String path, String algorithm, byte[] key) {
+            // Provisioning a new column encryption key is an administrative
+            // operation, never required for an encrypted parameter.
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static void configureEnclave(Properties props, String hgs) throws Exception {
+        if (hgs.isEmpty()) return;
+        failure = "ENCLAVE";
+        URI target = new URI(hgs);
+        check("https".equals(target.getScheme()) && target.getHost() != null
+                && target.getRawUserInfo() == null && target.getRawQuery() == null
+                && target.getRawFragment() == null
+                && "/Attestation".equalsIgnoreCase(target.getRawPath()));
+        // JDBC obtains the signing certificates from this HGS base URL.
+        // The JVM trusts its own HTTPS roots, never the SQL Server CA file.
+        HttpURLConnection.setFollowRedirects(false);
+        props.setProperty("enclaveAttestationProtocol", "HGS");
+        props.setProperty("enclaveAttestationUrl", hgs);
+    }
+
     private static Connection connect(DriverLoader loader) throws Exception {
         String host = field(1024);
         int port = Integer.parseInt(field(5));
@@ -153,19 +224,35 @@ public final class AlwaysEncrypted {
         String name = field(1024), ca = field(65536), store = field(65536);
         char[] secret = field(65536).toCharArray();
         String alias = field(4096), strict = field(1), app = field(1024), intent = field(16);
+        String hgs = field(512);
         Properties props = settings(host, port, database, user, password,
                                     name.isEmpty() ? host : name, strict, app, intent);
         Path roots = null;
         try {
-            failure = "KEYSTORE";
-            check(alias.matches("[a-zA-Z0-9._-]{1,128}") && secret.length > 0);
-            Path path = Path.of(store).toAbsolutePath();
-            check(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
-            KeyStore keys = KeyStore.getInstance(store.endsWith(".p12") ? "PKCS12" : "JKS");
-            try (InputStream stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-                keys.load(stream, secret);
+            configureEnclave(props, hgs);
+            loader.vault = store.equals("AZURE_KEY_VAULT");
+            Object provider;
+            String providerName;
+            if (loader.vault) {
+                failure = "VAULT";
+                check(secret.length == 0 && alias.startsWith("https://")
+                        && alias.contains(".vault.azure.net/keys/"));
+                provider = new VaultProvider(alias, !hgs.isEmpty());
+                providerName = "AZURE_KEY_VAULT";
+            } else {
+                failure = "KEYSTORE";
+                check(alias.matches("[a-zA-Z0-9._-]{1,128}") && secret.length > 0);
+                Path path = Path.of(store).toAbsolutePath();
+                check(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
+                KeyStore keys = KeyStore.getInstance(store.endsWith(".p12") ? "PKCS12" : "JKS");
+                try (InputStream stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    keys.load(stream, secret);
+                }
+                check(keys.getKey(alias, secret) instanceof RSAPrivateKey && keys.getCertificate(alias) != null);
+                provider = loader.loadClass(JDBC + "ColumnEncryptionJavaKeyStoreProvider")
+                    .getConstructor(String.class, char[].class).newInstance(path.toString(), secret);
+                providerName = "MSSQL_JAVA_KEYSTORE";
             }
-            check(keys.getKey(alias, secret) instanceof RSAPrivateKey && keys.getCertificate(alias) != null);
             if (!ca.isEmpty()) roots = trustStore(props, Path.of(ca).toAbsolutePath());
 
             failure = "DRIVER";
@@ -174,17 +261,14 @@ public final class AlwaysEncrypted {
             // portNumber was supplied. Never accept a server-chosen alias.
             api.getMethod("setColumnEncryptionTrustedMasterKeyPaths", Map.class)
                 .invoke(null, Map.of(host + ":" + port, List.of(alias)));
-            Object provider = loader.loadClass(JDBC + "ColumnEncryptionJavaKeyStoreProvider")
-                .getConstructor(String.class, char[].class).newInstance(path.toString(), secret);
             Driver driver = (Driver) loader.loadClass(JDBC + "Driver").getConstructor().newInstance();
             failure = "LOGIN";
             Connection db = driver.connect("jdbc:sqlserver://", props);
             check(db != null && SingleSocket.opened.get());
             failure = "DRIVER";
-            // Register exactly one provider. No global, vault, network or
-            // filesystem provider may be selected by column metadata.
+            // Register exactly one provider. No fallback to global providers.
             api.getMethod("registerColumnEncryptionKeyStoreProvidersOnConnection", Map.class)
-                .invoke(db, Map.of("MSSQL_JAVA_KEYSTORE", provider));
+                .invoke(db, Map.of(providerName, provider));
             return db;
         } finally {
             Arrays.fill(secret, '\0');
@@ -302,7 +386,17 @@ public final class AlwaysEncrypted {
     private static void execute(Connection db, DriverLoader loader, String sql) throws Exception {
         failure = "PROTOCOL";
         int count = in.readInt();
-        check(count >= 0 && count <= 2100);
+        check(count >= 0 && count <= 256);
+        // Consume the complete command before any JDBC call can request a
+        // key. A key response shares this input pipe with command fields.
+        String[] types = new String[count], values = new String[count];
+        int remaining = 1024 * 1024;
+        for (int i = 0; i < count; i++) {
+            types[i] = field(32);
+            int n = in.readInt();
+            values[i] = n == -1 ? null : input(n, remaining);
+            if (n != -1) remaining -= n;
+        }
         failure = "QUERY";
         try (Statement stmt = count == 0 ? db.createStatement() : db.prepareStatement(sql)) {
             boolean result;
@@ -311,14 +405,8 @@ public final class AlwaysEncrypted {
             } else {
                 Class<?> api = loader.loadClass(JDBC + "PreparedStatement");
                 PreparedStatement prepared = (PreparedStatement) stmt;
-                int remaining = MAX;
-                for (int i = 1; i <= count; i++) {
-                    failure = "PROTOCOL";
-                    String type = field(32);
-                    int n = in.readInt();
-                    String value = n == -1 ? null : input(n, remaining);
-                    if (n != -1) remaining -= n;
-                    bind(api, prepared, i, type, value);
+                for (int i = 0; i < count; i++) {
+                    bind(api, prepared, i + 1, types[i], values[i]);
                 }
                 failure = "QUERY";
                 result = prepared.execute();

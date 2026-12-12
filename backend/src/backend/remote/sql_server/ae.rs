@@ -7,13 +7,14 @@ mod tests;
 mod wire;
 
 use super::super::EncryptedParameter;
-use super::{Endpoint, Limits, Rows, Sink};
+use super::{vault, Endpoint, Limits, Rows, Sink};
 use tokio::{
     io::BufReader,
     process::{Child, ChildStdin, ChildStdout},
 };
 
 pub(in crate::backend::remote) struct Client {
+    vault: Option<vault::Target>,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -38,14 +39,19 @@ impl Client {
                 "Always Encrypted requires verified TLS and an explicit TCP endpoint".into(),
             );
         }
-        let alias = endpoint
-            .sql_key_alias
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .ok_or("Choose the trusted Always Encrypted key alias")?;
-        if endpoint.sql_keystore_password.is_empty() {
-            return Err("An Always Encrypted keystore password is required".into());
-        }
+        let vault = vault::validate(endpoint)?;
+        let alias = if let Some(target) = &vault {
+            target.key()
+        } else {
+            if endpoint.sql_keystore_password.is_empty() {
+                return Err("An Always Encrypted keystore password is required".into());
+            }
+            endpoint
+                .sql_key_alias
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .ok_or("Choose the trusted Always Encrypted key alias")?
+        };
         let mut command = process::launcher().await?;
         let workspace = process::Workspace::prepare(endpoint).await?;
         let mut child = command
@@ -73,9 +79,11 @@ impl Client {
             } else {
                 "ReadWrite"
             },
+            endpoint.sql_enclave_hgs.as_deref().unwrap_or(""),
         ];
         wire::login(&mut input, &mut output, fields).await?;
         Ok(Self {
+            vault,
             child,
             input,
             output,
@@ -94,11 +102,15 @@ impl Client {
             return Err("Table export cancelled".into());
         }
         wire::request(&mut self.input, sql, params).await?;
+        let mut broker = self
+            .vault
+            .as_ref()
+            .map(|target| target.broker(&mut self.input));
         if let Some(sink) = sink {
-            wire::export(&mut self.output, sink).await?;
+            wire::export(&mut self.output, sink, broker.as_mut()).await?;
             Ok(Rows::default())
         } else {
-            wire::collect(&mut self.output, limits).await
+            wire::collect(&mut self.output, limits, broker.as_mut()).await
         }
     }
 }

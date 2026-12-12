@@ -1,7 +1,7 @@
 //! Length-prefixed, big-endian UTF-8. Only parameter and cell values can be
 //! null. Never forward a JDBC exception, field, or arbitrary helper output as
 //! a diagnostic. The caller retires the JVM on any incomplete response.
-use super::{EncryptedParameter, Limits, Rows, Sink};
+use super::{vault::Broker, EncryptedParameter, Limits, Rows, Sink};
 use std::mem::size_of;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -26,12 +26,12 @@ async fn send(out: &mut (impl AsyncWrite + Unpin), value: Option<&str>) -> std::
 pub(super) async fn login(
     out: &mut (impl AsyncWrite + Unpin),
     input: &mut (impl AsyncRead + Unpin),
-    fields: [&str; 13],
+    fields: [&str; 14],
 ) -> Result<(), String> {
     // Mirror the source helper's individual byte bounds before forwarding
     // any credentials. A malformed early field must not block a pipe write.
-    const CAPS: [usize; 13] = [
-        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16,
+    const CAPS: [usize; 14] = [
+        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16, 512,
     ];
     if fields
         .iter()
@@ -46,7 +46,7 @@ pub(super) async fn login(
             .map_err(|_| super::process::JDK)?;
     }
     out.flush().await.map_err(|_| super::process::JDK)?;
-    match tag(input).await {
+    match tag(input, None).await {
         Ok(b'K') => Ok(()),
         Err(Failure::Message(INTERRUPTED)) => Err(super::process::JDK.into()),
         Err(failure) => Err(failure.message()),
@@ -111,8 +111,24 @@ impl From<std::io::Error> for Failure {
 
 type Input<T> = Result<T, Failure>;
 
-async fn tag(input: &mut (impl AsyncRead + Unpin)) -> Input<u8> {
-    let tag = input.read_u8().await?;
+async fn tag(
+    input: &mut (impl AsyncRead + Unpin),
+    mut broker: Option<&mut Broker<'_>>,
+) -> Input<u8> {
+    // Provider callbacks are allowed between frames only. A local keystore
+    // session can never initiate a cloud request, even from malformed output.
+    let tag = loop {
+        let next = input.read_u8().await?;
+        if next != b'V' {
+            break next;
+        }
+        broker
+            .as_deref_mut()
+            .ok_or(Failure::Message(INVALID))?
+            .respond(input)
+            .await
+            .map_err(Failure::Message)?;
+    };
     if tag != b'E' {
         return Ok(tag);
     }
@@ -130,6 +146,8 @@ async fn tag(input: &mut (impl AsyncRead + Unpin)) -> Input<u8> {
         b"LIMIT" => {
             "SQL Server JDBC result exceeded a safety limit. Check the outcome before retrying"
         }
+        b"VAULT" => "Always Encrypted requires the exact trusted Azure Key Vault key and algorithm",
+        b"ENCLAVE" => "Check the HTTPS Host Guardian Service attestation settings",
         b"DRIVER" => "Could not initialize the bundled SQL Server JDBC driver",
         _ => INVALID,
     }))
@@ -200,9 +218,10 @@ async fn read_sets(
     input: &mut (impl AsyncRead + Unpin),
     mut limits: Limits,
     sets: &mut Vec<Rows>,
+    mut broker: Option<&mut Broker<'_>>,
 ) -> Input<()> {
     loop {
-        match tag(input).await? {
+        match tag(input, broker.as_deref_mut()).await? {
             b'H' => {
                 if sets.len() >= super::super::MAX_RESULT_SETS {
                     return Err(Failure::GridLimit);
@@ -238,9 +257,10 @@ async fn read_sets(
 pub(super) async fn collect(
     input: &mut (impl AsyncRead + Unpin),
     limits: Limits,
+    broker: Option<&mut Broker<'_>>,
 ) -> Result<Rows, String> {
     let mut sets = Vec::new();
-    let truncated = match read_sets(input, limits, &mut sets).await {
+    let truncated = match read_sets(input, limits, &mut sets, broker).await {
         Ok(()) => false,
         Err(Failure::GridLimit) => true,
         Err(error) => return Err(error.message()),
@@ -257,11 +277,19 @@ pub(super) async fn collect(
 
 /// Unlike the grid, export drains one complete result. Awaiting each push
 /// propagates bounded file-writer backpressure through stdout to JDBC.
-pub(super) async fn export(input: &mut (impl AsyncRead + Unpin), sink: Sink) -> Result<(), String> {
+pub(super) async fn export(
+    input: &mut (impl AsyncRead + Unpin),
+    sink: Sink,
+    mut broker: Option<&mut Broker<'_>>,
+) -> Result<(), String> {
     if sink.cancelled() {
         return Err(CANCELLED.into());
     }
-    if tag(input).await.map_err(Failure::message)? != b'H' {
+    if tag(input, broker.as_deref_mut())
+        .await
+        .map_err(Failure::message)?
+        != b'H'
+    {
         return Err("The SQL Server export did not return column names".into());
     }
     let columns = header(input, MAX_ROW).await.map_err(Failure::message)?;
@@ -271,7 +299,10 @@ pub(super) async fn export(input: &mut (impl AsyncRead + Unpin), sink: Sink) -> 
         if writer.cancelled() {
             return Err(CANCELLED.into());
         }
-        match tag(input).await.map_err(Failure::message)? {
+        match tag(input, broker.as_deref_mut())
+            .await
+            .map_err(Failure::message)?
+        {
             b'R' => {
                 writer
                     .push(row(input, width, MAX_ROW).await.map_err(Failure::message)?)

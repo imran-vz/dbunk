@@ -28,13 +28,13 @@ fn snapshot_is_private_pinned_and_removed_on_drop() {
     let bytes = b"sample encrypted keystore";
     std::fs::write(path, bytes).unwrap();
     let pin = format!("{:x}", Sha256::digest(bytes));
-    let workspace = process::Workspace::snapshot(path, &pin, None).unwrap();
+    let workspace = process::Workspace::snapshot(Some((path, &pin)), None).unwrap();
     let directory = workspace.directory.path().to_owned();
     assert_eq!(workspace.keystore, "keys.p12");
     let snapshot = directory.join(workspace.keystore);
     std::fs::write(path, b"changed").unwrap();
     assert_eq!(std::fs::read(&snapshot).unwrap().as_slice(), bytes);
-    assert!(process::Workspace::snapshot(path, &pin, None).is_err());
+    assert!(process::Workspace::snapshot(Some((path, &pin)), None).is_err());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -101,7 +101,7 @@ async fn row_and_memory_allowances_are_shared_across_results() {
     bytes.push(b'R');
     string(&mut bytes, "");
     bytes.extend_from_slice(b"R\xff\xff\xff\xffD");
-    let rows = wire::collect(&mut bytes.as_slice(), limits())
+    let rows = wire::collect(&mut bytes.as_slice(), limits(), None)
         .await
         .unwrap();
     assert_eq!(rows.rows[0][0].as_deref(), Some("京都"));
@@ -120,7 +120,9 @@ async fn row_and_memory_allowances_are_shared_across_results() {
             ..limits()
         },
     ] {
-        let rows = wire::collect(&mut bytes.as_slice(), limits).await.unwrap();
+        let rows = wire::collect(&mut bytes.as_slice(), limits, None)
+            .await
+            .unwrap();
         assert!(rows.truncated && rows.additional[0].truncated);
         assert_eq!(rows.additional[0].rows.len(), 1);
     }
@@ -138,7 +140,7 @@ async fn malformed_or_interrupted_results_never_look_complete_or_expose_helper_t
         [header(), b"R\0\0\0\x01v".to_vec()].concat(),
         [header(), b"R\0\0\0\x01vE\0\0\0\x06secret".to_vec()].concat(),
     ] {
-        let error = wire::collect(&mut bytes.as_slice(), limits())
+        let error = wire::collect(&mut bytes.as_slice(), limits(), None)
             .await
             .unwrap_err();
         assert!(!error.contains("secret"));
@@ -169,7 +171,7 @@ async fn export_streams_beyond_the_grid_and_requires_the_final_done() {
             count
         };
         let mut source = bytes.as_slice();
-        let (result, count) = tokio::join!(wire::export(&mut source, sink), consume);
+        let (result, count) = tokio::join!(wire::export(&mut source, sink, None), consume);
         assert_eq!(result.is_ok(), complete);
         if complete {
             assert_eq!(count, 350);
@@ -195,6 +197,7 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
         "1",
         "dbunk",
         "ReadWrite",
+        "",
     ];
     let mut sent = Vec::new();
     wire::login(&mut sent, &mut &b"K"[..], fields)
@@ -213,5 +216,24 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
             .unwrap_err();
         assert_eq!(message.contains("trusted alias"), code == "KEYSTORE");
         assert!(!message.contains("sql password") && !message.contains("store password"));
+    }
+}
+
+#[tokio::test]
+async fn local_keystores_cannot_start_a_vault_exchange() {
+    let mut unsolicited = &b"VU\0\0\0\x01xD"[..];
+    assert!(wire::collect(&mut unsolicited, limits(), None)
+        .await
+        .is_err());
+    let mut fields = [""; 14];
+    fields[7] = "AZURE_KEY_VAULT";
+    let mut fake = &b"VU\0\0\0\x01xK"[..];
+    assert!(wire::login(&mut Vec::new(), &mut fake, fields)
+        .await
+        .is_err());
+    let workspace = process::Workspace::snapshot(None, None).unwrap();
+    assert_eq!(workspace.keystore, "AZURE_KEY_VAULT");
+    for name in ["keys.p12", "keys.jks"] {
+        assert!(!workspace.directory.path().join(name).exists());
     }
 }

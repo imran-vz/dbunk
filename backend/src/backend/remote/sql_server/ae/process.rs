@@ -22,21 +22,29 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) async fn prepare(endpoint: &Endpoint) -> Result<Self, String> {
-        let path = endpoint
-            .sql_keystore
-            .clone()
-            .ok_or("Choose an Always Encrypted keystore")?;
-        let pin = endpoint
-            .sql_keystore_sha256
-            .clone()
-            .ok_or("Save the keystore before connecting")?;
+        let local = match (
+            &endpoint.sql_keystore,
+            &endpoint.sql_keystore_sha256,
+            &endpoint.sql_vault_key,
+        ) {
+            (Some(path), Some(pin), None) => Some((path.clone(), pin.clone())),
+            (None, None, Some(_)) => None,
+            _ => return Err("Choose one pinned Always Encrypted key provider".into()),
+        };
         let ca = endpoint.ca_path.clone();
-        tokio::task::spawn_blocking(move || Self::snapshot(&path, &pin, ca.as_deref()))
-            .await
-            .map_err(|_| PREPARE)?
+        tokio::task::spawn_blocking(move || {
+            Self::snapshot(
+                local
+                    .as_ref()
+                    .map(|(path, pin)| (path.as_str(), pin.as_str())),
+                ca.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| PREPARE)?
     }
 
-    pub(super) fn snapshot(path: &str, pin: &str, ca: Option<&str>) -> Result<Self, String> {
+    fn key_file(path: &str, pin: &str) -> Result<(&'static str, Vec<u8>), String> {
         if !Path::new(path).is_absolute() {
             return Err("Choose an absolute keystore path".into());
         }
@@ -49,6 +57,10 @@ impl Workspace {
         if bytes.is_empty() || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(pin) {
             return Err("The Always Encrypted keystore changed. Review and save it again".into());
         }
+        Ok((keystore, bytes))
+    }
+
+    pub(super) fn snapshot(local: Option<(&str, &str)>, ca: Option<&str>) -> Result<Self, String> {
         if format!("{:x}", Sha256::digest(DRIVER)) != DRIVER_SHA256 {
             return Err("The bundled SQL Server JDBC driver failed its integrity check".into());
         }
@@ -77,7 +89,13 @@ impl Workspace {
         write("mssql-jdbc.jar", DRIVER)?;
         // Use only the bytes that matched the saved digest. Never give the
         // JVM a path to the original file or copy a password to disk.
-        write(keystore, &bytes)?;
+        let keystore = if let Some((path, pin)) = local {
+            let (keystore, bytes) = Self::key_file(path, pin)?;
+            write(keystore, &bytes)?;
+            keystore
+        } else {
+            "AZURE_KEY_VAULT"
+        };
         let ca = if let Some(path) = ca {
             let certs = read_pem(path).map_err(|_| "Could not read the SQL Server CA")?;
             if certs.is_empty() {
@@ -191,6 +209,8 @@ pub(super) fn runtime() -> Command {
             "-XX:-HeapDumpOnOutOfMemoryError",
             "-XX:ErrorFile=/dev/null",
             "-Dfile.encoding=UTF-8",
+            "-Dsun.net.client.defaultConnectTimeout=5000",
+            "-Dsun.net.client.defaultReadTimeout=8000",
             "-Djava.io.tmpdir=.",
             "-Duser.home=.",
             "-Djava.util.logging.config.file=/dev/null",
