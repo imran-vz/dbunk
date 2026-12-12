@@ -1,0 +1,397 @@
+//! Offline, directional table comparison. Snapshots own bounded, typed
+//! catalog observations only. This module has no session or execution API.
+mod capture;
+mod postgres;
+mod suggest;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use suggest::Scalar;
+
+const SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const SNAPSHOT_LIMIT: &str = "Table metadata exceeds the 4 MiB comparison limit";
+const OUTPUT_LIMIT: &str = "The comparison exceeds the 8 MiB output limit";
+const INVALID: &str = "Table metadata is incomplete or contains duplicate names";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+enum Dialect {
+    #[serde(rename = "SQLite")]
+    Sqlite,
+    #[serde(rename = "MySQL")]
+    Mysql,
+    #[serde(rename = "PostgreSQL")]
+    Postgres,
+    ClickHouse,
+    #[serde(rename = "SQL Server")]
+    SqlServer,
+    Cassandra,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Table,
+    Column,
+    PrimaryKey,
+    SortingKey,
+    PartitionKey,
+    ClusteringKey,
+    SamplingKey,
+    Index,
+    ForeignKey,
+    InboundForeignKey,
+    Constraint,
+    Trigger,
+    Rule,
+    Policy,
+    Privileges,
+    Parent,
+    Partition,
+}
+
+#[derive(Clone, Serialize)]
+struct Endpoint {
+    engine: Dialect,
+    namespace: String,
+    table: String,
+    captured: &'static [Kind],
+    limitations: &'static [&'static str],
+    /// A CREATE statement can contain credentials (for example an external
+    /// table engine). Keep a fingerprint only. Never tokenize it into DDL.
+    definition_sha256: Option<String>,
+}
+
+#[derive(Clone)]
+struct Fact {
+    // Compact serialized values bound the retained storage independently
+    // of the number of empty strings or nested arrays in catalog results.
+    data: Box<[u8]>,
+    add_type: Option<Scalar>,
+}
+
+impl Serialize for Fact {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: serde_json::Value =
+            serde_json::from_slice(&self.data).map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+
+#[derive(Clone)]
+pub struct Snapshot {
+    endpoint: Endpoint,
+    items: BTreeMap<Kind, BTreeMap<String, Fact>>,
+    remaining: usize,
+    allow_add: bool,
+}
+
+#[derive(Clone)]
+pub struct Diff {
+    pub report: String,
+    /// Review text for the target. Always absent for different dialects.
+    pub migration: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    pub manual: usize,
+}
+
+// Limit the writer rather than measuring an already-allocated serialization.
+struct Limited {
+    data: Vec<u8>,
+    limit: usize,
+}
+impl Write for Limited {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.data.len()) {
+            return Err(io::Error::other("comparison size limit"));
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode(data: &impl Serialize, limit: usize) -> Result<Box<[u8]>, String> {
+    let mut buffer = Limited {
+        data: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut buffer, data).map_err(|_| SNAPSHOT_LIMIT)?;
+    Ok(buffer.data.into_boxed_slice())
+}
+
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 4096 && !name.contains('\0')
+}
+
+impl Snapshot {
+    fn new(
+        engine: Dialect,
+        namespace: &str,
+        table: &str,
+        captured: &'static [Kind],
+        limitations: &'static [&'static str],
+        definition: Option<&str>,
+        allow_add: bool,
+    ) -> Result<Self, String> {
+        if !name_ok(table)
+            || !(name_ok(namespace) || (engine == Dialect::ClickHouse && namespace.is_empty()))
+        {
+            return Err(INVALID.into());
+        }
+        let definition = definition.filter(|d| !d.is_empty());
+        let remaining = SNAPSHOT_BYTES
+            .checked_sub(definition.map_or(0, str::len))
+            .ok_or(SNAPSHOT_LIMIT)?;
+        let endpoint = Endpoint {
+            engine,
+            namespace: namespace.into(),
+            table: table.into(),
+            captured,
+            limitations,
+            definition_sha256: definition
+                .map(|ddl| format!("{:x}", Sha256::digest(ddl.as_bytes()))),
+        };
+        let remaining = remaining - encode(&endpoint, remaining)?.len();
+        Ok(Self {
+            endpoint,
+            items: BTreeMap::new(),
+            remaining,
+            allow_add,
+        })
+    }
+
+    fn record(&mut self, kind: Kind, name: &str, details: &impl Serialize) -> Result<(), String> {
+        self.insert(kind, name, details, None)
+    }
+
+    fn insert(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        details: &impl Serialize,
+        add_type: Option<Scalar>,
+    ) -> Result<(), String> {
+        if !name_ok(name) {
+            return Err(INVALID.into());
+        }
+        // Also charge the tree entry, its identifier and migration type.
+        let cost = 192 + name.len() + add_type.as_ref().map_or(0, Scalar::len);
+        self.remaining = self.remaining.checked_sub(cost).ok_or(SNAPSHOT_LIMIT)?;
+        let data = encode(details, self.remaining)?;
+        self.remaining -= data.len();
+        let replaced = self
+            .items
+            .entry(kind)
+            .or_default()
+            .insert(name.into(), Fact { data, add_type });
+        if replaced.is_some() {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
+
+    fn complete(self) -> Result<Self, String> {
+        if !self.items.contains_key(&Kind::Column) {
+            return Err(INVALID.into());
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Serialize)]
+struct Difference<'a> {
+    component: Kind,
+    name: &'a str,
+    action: &'static str,
+    source: Option<&'a Fact>,
+    target: Option<&'a Fact>,
+    manual: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Summary {
+    added: usize,
+    removed: usize,
+    changed: usize,
+    manual: usize,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    direction: &'static str,
+    source: &'a Endpoint,
+    target: &'a Endpoint,
+    comparison: &'static str,
+    definitions: &'static str,
+    definition_status: &'static str,
+    review: &'static str,
+    summary: Summary,
+    differences: Vec<Difference<'a>>,
+}
+
+/// Describe how to bring the target toward the source. An item seen only
+/// on the source is an addition. A missing catalog capability on either
+/// side is not evidence that the corresponding object has been removed.
+pub fn compare(source: &Snapshot, target: &Snapshot) -> Result<Diff, String> {
+    let same = source.endpoint.engine == target.endpoint.engine;
+    let (from_definition, to_definition);
+    let mut summary = Summary::default();
+    let mut differences = Vec::new();
+    let mut additions = Vec::new();
+    let mut migration_bytes = 0usize;
+    let mut folded = BTreeMap::new();
+    if same
+        && matches!(
+            source.endpoint.engine,
+            Dialect::Mysql | Dialect::SqlServer | Dialect::Sqlite
+        )
+    {
+        for side in [source, target] {
+            for name in side.items[&Kind::Column].keys() {
+                *folded.entry(name.to_lowercase()).or_insert(0usize) += 1;
+            }
+        }
+    }
+    for &kind in source.endpoint.captured {
+        if !target.endpoint.captured.contains(&kind)
+            || (!same && !matches!(kind, Kind::Column | Kind::PrimaryKey))
+        {
+            continue;
+        }
+        let left = source.items.get(&kind);
+        let right = target.items.get(&kind);
+        let names = left
+            .into_iter()
+            .chain(right)
+            .flat_map(|items| items.keys())
+            .collect::<BTreeSet<_>>();
+        for name in names {
+            let from = left.and_then(|items| items.get(name));
+            let to = right.and_then(|items| items.get(name));
+            let mut manual = true;
+            let action = match (from, to) {
+                (Some(a), Some(b)) if a.data == b.data => continue,
+                (Some(item), None) => {
+                    summary.added += 1;
+                    if same
+                        && source.allow_add
+                        && target.allow_add
+                        && kind == Kind::Column
+                        && (folded.is_empty() || folded.get(&name.to_lowercase()) == Some(&1))
+                    {
+                        if let Some((position, sql)) = item
+                            .add_type
+                            .as_ref()
+                            .and_then(|ty| ty.statement(target, name))
+                        {
+                            migration_bytes += sql.len() + 1;
+                            if migration_bytes > OUTPUT_BYTES {
+                                return Err(OUTPUT_LIMIT.into());
+                            }
+                            additions.push((position, sql));
+                            manual = false;
+                        }
+                    }
+                    "add"
+                }
+                (None, Some(_)) => {
+                    summary.removed += 1;
+                    "remove"
+                }
+                (Some(_), Some(_)) => {
+                    summary.changed += 1;
+                    "change"
+                }
+                (None, None) => unreachable!("name from union"),
+            };
+            summary.manual += usize::from(manual);
+            differences.push(Difference {
+                component: kind,
+                name,
+                action,
+                source: from,
+                target: to,
+                manual,
+            });
+        }
+    }
+    additions.sort_by_key(|(position, _)| *position);
+    let mut migration = String::with_capacity(migration_bytes);
+    for (_, sql) in additions {
+        migration.push_str(&sql);
+        migration.push('\n');
+    }
+    let definition_status = match (
+        &source.endpoint.definition_sha256,
+        &target.endpoint.definition_sha256,
+    ) {
+        (Some(a), Some(b)) if same && a == b => "equal",
+        (Some(_), Some(_)) if same => "different",
+        _ => "not compared",
+    };
+    // A view body or a SQLite CHECK may be visible only in the native
+    // definition. Flag unaccounted-for changes to the same named object,
+    // without treating a new destination name as a schema difference.
+    if definition_status == "different"
+        && differences.is_empty()
+        && source.endpoint.table == target.endpoint.table
+        && source.endpoint.namespace == target.endpoint.namespace
+    {
+        let digest = |s: &Snapshot| -> Result<Fact, String> {
+            Ok(Fact {
+                data: encode(&s.endpoint.definition_sha256, 128)?,
+                add_type: None,
+            })
+        };
+        from_definition = digest(source)?;
+        to_definition = digest(target)?;
+        summary.changed += 1;
+        summary.manual += 1;
+        differences.push(Difference {
+            component: Kind::Table,
+            name: "definition_sha256",
+            action: "change",
+            source: Some(&from_definition),
+            target: Some(&to_definition),
+            manual: true,
+        });
+    }
+    let report = Report {
+        direction: "Bring target toward source. Additions are source-only. Removals are target-only.",
+        source: &source.endpoint,
+        target: &target.endpoint,
+        comparison: if same {
+            "Compare exact names and captured metadata in shared catalog categories."
+        } else {
+            "Different dialects. Compare columns and available primary keys as reported, without type translation."
+        },
+        definition_status,
+        definitions: "Fingerprints include object names and formatting. The report excludes row counts, storage sizes and PostgreSQL catalog IDs.",
+        review: "Suggestions append plain nullable columns. Verify object kind, permissions, dependencies, column order and collation before use. No renames are inferred.",
+        summary,
+        differences,
+    };
+    let mut output = Limited {
+        data: Vec::new(),
+        limit: OUTPUT_BYTES - migration.len(),
+    };
+    serde_json::to_writer_pretty(&mut output, &report).map_err(|_| OUTPUT_LIMIT)?;
+    Ok(Diff {
+        report: String::from_utf8(output.data).map_err(|_| OUTPUT_LIMIT)?,
+        migration: (!migration.is_empty()).then_some(migration),
+        added: report.summary.added,
+        removed: report.summary.removed,
+        changed: report.summary.changed,
+        manual: report.summary.manual,
+    })
+}
+
+#[cfg(test)]
+mod tests;
