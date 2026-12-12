@@ -57,7 +57,7 @@ pub(crate) enum MySqlEncoding {
     },
 }
 
-/// Only ASCII-compatible single-byte encodings. The grid and editor verify
+/// Only stateless, ASCII-compatible encodings. The grid and editor verify
 /// non-ASCII text against the actual server conversion tables before use.
 pub(crate) fn mysql_legacy_charset(name: &str) -> bool {
     matches!(
@@ -81,6 +81,15 @@ pub(crate) fn mysql_legacy_charset(name: &str) -> bool {
             | "tis620"
             | "macce"
             | "macroman"
+            | "big5"
+            | "cp932"
+            | "eucjpms"
+            | "euckr"
+            | "gb18030"
+            | "gb2312"
+            | "gbk"
+            | "sjis"
+            | "ujis"
     )
 }
 
@@ -120,9 +129,7 @@ pub(crate) fn mysql_encoding(options: &AdapterOptions) -> Result<MySqlEncoding, 
         Some(name) if matches!(name.as_str(), "utf8" | "utf8mb4") => {
             Ok(MySqlEncoding::Utf8(Some(name), collation))
         }
-        _ => {
-            Err("Use utf8mb4, utf8mb3, utf8 or a supported single-byte MySQL character set".into())
-        }
+        _ => Err("Use utf8mb4, utf8mb3, utf8 or a supported legacy MySQL character set".into()),
     }
 }
 

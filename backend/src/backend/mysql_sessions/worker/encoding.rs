@@ -88,7 +88,7 @@ impl Legacy {
     }
 }
 
-/// Only the distinct non-ASCII code points are needed for single-byte
+/// Only the distinct non-ASCII code points are needed for stateless
 /// repertoires. Never interpolate the text or send the whole document twice.
 #[derive(Default)]
 pub(super) struct Repertoire(BTreeSet<char>);
@@ -97,8 +97,10 @@ impl Repertoire {
     pub(super) fn include(&mut self, text: &str) -> Result<(), Failure> {
         for ch in text.chars().filter(|c| !c.is_ascii()) {
             self.0.insert(ch);
-            if self.0.len() > 256 {
-                return Err(refuse(LOSS));
+            if self.0.len() > 65536 {
+                return Err(refuse(
+                    "Split the batch to check up to 65,536 distinct non-ASCII characters at a time",
+                ));
             }
         }
         Ok(())

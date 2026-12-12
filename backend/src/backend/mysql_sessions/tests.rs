@@ -484,6 +484,8 @@ async fn legacy_collations_change_expressions_without_changing_the_driver_wire()
         (None, Some("LATIN1_SWEDISH_CI")),
         (Some("latin2"), None),
         (Some("cp1251"), Some("cp1251_general_ci")),
+        (None, Some("SJIS_JAPANESE_CI")),
+        (Some("gb18030"), Some("gb18030_bin")),
     ] {
         mysql.options.mysql_charset = charset.map(str::to_owned);
         mysql.options.mysql_collation = collation.map(str::to_owned);
