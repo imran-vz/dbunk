@@ -10,7 +10,7 @@ pub use formatting::prepare;
 pub const SHARED_BYTES: usize = 128 * 1024 * 1024;
 pub const FIELD_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE_WORK_BYTES: usize = 36 * 1024 * 1024;
-pub const FORMATS: [(ExportFormat, &str); 10] = [
+pub const FORMATS: [(ExportFormat, &str); 12] = [
     (ExportFormat::Csv, "CSV"),
     (ExportFormat::Json, "JSON"),
     (ExportFormat::Sql, "SQL INSERT"),
@@ -21,11 +21,15 @@ pub const FORMATS: [(ExportFormat, &str); 10] = [
     (ExportFormat::JsonLines, "JSON Lines"),
     (ExportFormat::Xml, "XML"),
     (ExportFormat::Parquet, "Parquet"),
+    (ExportFormat::StreamCsv, "CSV stream"),
+    (ExportFormat::Tsv, "TSV"),
 ];
 
 pub fn stream_format(format: ExportFormat) -> Option<dbunk_lib::backend::table_stream::Format> {
     use dbunk_lib::backend::table_stream::Format;
     match format {
+        ExportFormat::StreamCsv => Some(Format::Csv),
+        ExportFormat::Tsv => Some(Format::Tsv),
         ExportFormat::JsonLines => Some(Format::JsonLines),
         ExportFormat::Xml => Some(Format::Xml),
         ExportFormat::Parquet => Some(Format::Parquet),
@@ -124,7 +128,8 @@ pub fn route(options: &ExportOptions) -> Result<bool, &'static str> {
 }
 pub fn extension(format: ExportFormat) -> &'static str {
     match format {
-        ExportFormat::Csv => "csv",
+        ExportFormat::Csv | ExportFormat::StreamCsv => "csv",
+        ExportFormat::Tsv => "tsv",
         ExportFormat::Json => "json",
         ExportFormat::Sql => "sql",
         ExportFormat::Html => "html",

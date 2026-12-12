@@ -2,6 +2,8 @@
 //! that the query finished. Only a successful driver result AND a drained
 //! file writer can publish the temporary file.
 mod encoder;
+pub(crate) mod parts;
+use super::export_configurations::ExportCompression;
 use super::result_files::{self, Cancellation};
 use encoder::Encoder;
 use std::{
@@ -135,7 +137,8 @@ impl RowWriter {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Format {
     Csv,
     Tsv,
@@ -256,6 +259,23 @@ pub fn export<F: Future<Output = Result<(), String>>>(
     cancel: &Cancellation,
     produce: impl FnOnce(Sink) -> F,
 ) -> Result<Published, String> {
+    let compression = if gzip {
+        ExportCompression::Gzip
+    } else {
+        ExportCompression::None
+    };
+    export_with_compression(runtime, path, format, compression, cancel, produce)
+}
+
+pub fn export_with_compression<F: Future<Output = Result<(), String>>>(
+    runtime: &tokio::runtime::Handle,
+    path: &Path,
+    format: Format,
+    compression: ExportCompression,
+    cancel: &Cancellation,
+    produce: impl FnOnce(Sink) -> F,
+) -> Result<Published, String> {
+    let gzip = compression == ExportCompression::Gzip;
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
@@ -277,32 +297,31 @@ pub fn export<F: Future<Output = Result<(), String>>>(
         .map_err(|e| e.to_string())?;
     let mut buffer = BufWriter::with_capacity(128 * 1024, &mut file);
     let (sink, input) = channel(cancel.clone());
-    let write = |output: &mut (dyn Write + Send)| {
-        runtime.block_on(async {
-            let work = async {
-                let ((), count) =
-                    tokio::try_join!(produce(sink), drain(output, input, format, cancel))?;
-                count.ok_or_else(|| "No table metadata was received".to_owned())
-            };
-            let cancelled = async {
-                while !cancel.is_cancelled() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            tokio::select! {
-                result = work => result,
-                _ = cancelled => Err(CANCELLED.into()),
+    let count = runtime.block_on(async {
+        let write = async {
+            if let Some(rows) = compression.part_rows() {
+                parts::write(&mut buffer, input, format, rows, cancel).await
+            } else if gzip {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(&mut buffer, flate2::Compression::fast());
+                let count = drain(&mut encoder, input, format, cancel).await?;
+                encoder.finish().map_err(|e| e.to_string())?;
+                Ok(count)
+            } else {
+                drain(&mut buffer, input, format, cancel).await
             }
-        })
-    };
-    let count = if gzip {
-        let mut encoder = flate2::write::GzEncoder::new(&mut buffer, flate2::Compression::fast());
-        let count = write(&mut encoder)?;
-        encoder.finish().map_err(|e| e.to_string())?;
-        count
-    } else {
-        write(&mut buffer)?
-    };
+        };
+        let work = async {
+            let ((), count) = tokio::try_join!(produce(sink), write)?;
+            count.ok_or_else(|| "No table metadata was received".to_owned())
+        };
+        let cancelled = async {
+            while !cancel.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {result=work=>result,_=cancelled=>Err(CANCELLED.into())}
+    })?;
     buffer.flush().map_err(|e| e.to_string())?;
     drop(buffer);
     file.as_file().sync_all().map_err(|e| e.to_string())?;

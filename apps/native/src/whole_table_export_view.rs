@@ -119,7 +119,7 @@ impl WholeTableExportView {
         let events = cx.subscribe(&null, |_, _, _: &crate::bounded_field::Changed, cx| {
             cx.notify()
         });
-        Self{host,connection,schema,table,budget,_fields:lease,null,_null_events:events,capture:None,configurations:None,config_busy:false,format:0,encoding:ExportEncoding::Utf8,compression:ExportCompression::None,ready:false,reading:false,can_cancel_read:false,editable:true,saving:false,streaming:false,stream_serial:0,cancellation:None,status:"CSV opens the transfer tool. JSON Lines, XML and Parquet can stream directly to a new file.".into(),root:cx.focus_handle(),buttons:ACTIONS.iter().map(|_|cx.focus_handle()).collect()}
+        Self{host,connection,schema,table,budget,_fields:lease,null,_null_events:events,capture:None,configurations:None,config_busy:false,format:0,encoding:ExportEncoding::Utf8,compression:ExportCompression::None,ready:false,reading:false,can_cancel_read:false,editable:true,saving:false,streaming:false,stream_serial:0,cancellation:None,status:"CSV opens the transfer tool. Select a streaming format to split large exports into a ZIP.".into(),root:cx.focus_handle(),buttons:ACTIONS.iter().map(|_|cx.focus_handle()).collect()}
     }
     pub fn focus(&self) -> FocusHandle {
         self.buttons[2].clone()
@@ -198,11 +198,7 @@ impl WholeTableExportView {
             } else {
                 self.encoding
             },
-            compression: if FORMATS[self.format].0 == ExportFormat::Parquet {
-                ExportCompression::None
-            } else {
-                self.compression
-            },
+            compression: self.compression,
             null_token: if self.stream_format().is_some() {
                 String::new()
             } else {
@@ -244,7 +240,7 @@ impl WholeTableExportView {
                     && FORMATS[self.format].0 != ExportFormat::Xlsx
                     && self.stream_format().is_none()
             }
-            Action::Compression if FORMATS[self.format].0 == ExportFormat::Parquet => false,
+            Action::Compression if FORMATS[self.format].0 == ExportFormat::Csv => false,
             Action::Connect => self.editable && !self.reading && !self.saving && !self.ready,
             Action::Capture => {
                 self.editable
@@ -257,6 +253,7 @@ impl WholeTableExportView {
                     && !self.reading
                     && !self.saving
                     && self.capture.is_some()
+                    && self.compression.part_rows().is_none()
                     && FORMATS[self.format].0 != ExportFormat::Csv
             }
             Action::Clear => !self.reading && !self.saving && self.capture.is_some(),
@@ -296,7 +293,16 @@ impl WholeTableExportView {
                 self.status =
                     "Cancellation requested; publication already admitted may finish".into();
             }
-            Action::Format => self.format = (self.format + 1) % FORMATS.len(),
+            Action::Format => {
+                self.format = (self.format + 1) % FORMATS.len();
+                if FORMATS[self.format].0 == ExportFormat::Csv
+                    || (FORMATS[self.format].0 == ExportFormat::Parquet
+                        && self.compression == ExportCompression::Gzip)
+                    || (self.stream_format().is_none() && self.compression.part_rows().is_some())
+                {
+                    self.compression = ExportCompression::None;
+                }
+            }
             Action::Encoding => {
                 self.encoding = if self.encoding == ExportEncoding::Utf8 {
                     ExportEncoding::Utf16Le
@@ -305,11 +311,10 @@ impl WholeTableExportView {
                 }
             }
             Action::Compression => {
-                self.compression = if self.compression == ExportCompression::None {
-                    ExportCompression::Gzip
-                } else {
-                    ExportCompression::None
-                }
+                self.compression = self.compression.next(
+                    self.stream_format().is_some(),
+                    FORMATS[self.format].0 == ExportFormat::Parquet,
+                );
             }
             Action::Clear => {
                 self.capture = None;
@@ -410,11 +415,12 @@ impl WholeTableExportView {
             }
             Action::Encoding if self.stream_format().is_some() => "UTF-8".into(),
             Action::Encoding => format!("Encoding: {:?}", self.encoding),
-            Action::Compression if FORMATS[self.format].0 == ExportFormat::Parquet => {
-                "Snappy".into()
-            }
             Action::Capture if self.stream_format().is_some() => "Stream whole table".into(),
-            Action::Compression => format!("Compression: {:?}", self.compression),
+            Action::Compression => format!(
+                "Compression: {}",
+                self.compression
+                    .label(FORMATS[self.format].0 == ExportFormat::Parquet)
+            ),
             Action::Capture if FORMATS[self.format].0 == ExportFormat::Csv => {
                 "Open CSV export".into()
             }
@@ -451,7 +457,7 @@ impl Render for WholeTableExportView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = format!("Whole table: {:?}.{:?}", self.schema, self.table);
         let scope_disclosure = "Whole committed table only, including partition rows. No grid filters, projections or staged edits. Stream whole table reads a fresh snapshot. Save captured table uses the existing bounded snapshot.";
-        let format_disclosure = "JSON Lines, XML and Parquet preserve server text and explicit nulls. Parquet uses Snappy. XLSX uses text cells. Existing files are never replaced.";
+        let format_disclosure = "CSV stream and TSV use \\N for NULL. ZIP splits a fresh read into independently readable files. Parquet uses Snappy. Existing files stay intact.";
         div()
             .id("whole-table-export")
             .key_context("WholeTableExport")

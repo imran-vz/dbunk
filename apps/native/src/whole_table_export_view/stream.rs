@@ -11,7 +11,7 @@ pub struct StreamRequest {
     pub cancel: files::Cancellation,
     path: PathBuf,
     format: table_stream::Format,
-    gzip: bool,
+    compression: ExportCompression,
     host: Weak<Host>,
 }
 
@@ -36,11 +36,11 @@ impl StreamRequest {
         let job = host
             .files
             .start(&host.runtime, self.cancel, move |cancel| {
-                table_stream::export(
+                table_stream::export_with_compression(
                     &runtime,
                     &self.path,
                     self.format,
-                    self.gzip,
+                    self.compression,
                     cancel,
                     |sink| async move {
                         backend
@@ -69,11 +69,11 @@ impl WholeTableExportView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let gzip = options.compression == ExportCompression::Gzip;
+        let compression = options.compression;
         let name = format!(
             "table.{}{}",
             model::extension(options.format),
-            if gzip { ".gz" } else { "" }
+            compression.suffix()
         );
         let picker = cx.prompt_for_new_path(std::path::Path::new("/tmp"), Some(&name));
         let cancel = files::Cancellation::default();
@@ -104,7 +104,7 @@ impl WholeTableExportView {
                             cancel,
                             path,
                             format,
-                            gzip,
+                            compression,
                             host,
                         }));
                         cx.notify();

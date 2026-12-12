@@ -27,6 +27,8 @@ pub enum ExportFormat {
     JsonLines,
     Xml,
     Parquet,
+    Tsv,
+    StreamCsv,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +43,45 @@ pub enum ExportCompression {
     #[default]
     None,
     Gzip,
+    Zip10k,
+    Zip100k,
+    Zip1m,
+}
+impl ExportCompression {
+    pub fn part_rows(self) -> Option<u64> {
+        match self {
+            Self::None | Self::Gzip => None,
+            Self::Zip10k => Some(10_000),
+            Self::Zip100k => Some(100_000),
+            Self::Zip1m => Some(1_000_000),
+        }
+    }
+    pub fn next(self, stream: bool, parquet: bool) -> Self {
+        match self {
+            Self::None if !parquet => Self::Gzip,
+            Self::None | Self::Gzip if stream => Self::Zip10k,
+            Self::Zip10k if stream => Self::Zip100k,
+            Self::Zip100k if stream => Self::Zip1m,
+            _ => Self::None,
+        }
+    }
+    pub fn label(self, parquet: bool) -> &'static str {
+        match self {
+            Self::None if parquet => "Snappy",
+            Self::None => "none",
+            Self::Gzip => "gzip",
+            Self::Zip10k => "ZIP · 10k rows/file",
+            Self::Zip100k => "ZIP · 100k rows/file",
+            Self::Zip1m => "ZIP · 1M rows/file",
+        }
+    }
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Gzip => ".gz",
+            _ => ".zip",
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,15 +93,21 @@ pub struct ExportOptions {
 }
 impl ExportOptions {
     pub fn validate(&self) -> Result<(), ExportConfigurationError> {
+        let stream = matches!(
+            self.format,
+            ExportFormat::JsonLines
+                | ExportFormat::Xml
+                | ExportFormat::Parquet
+                | ExportFormat::StreamCsv
+                | ExportFormat::Tsv
+        );
         if self.null_token.len() > MAX_NULL_TOKEN_BYTES
             || self.null_token.capacity() > MAX_CONFIGURATION_HEAP_BYTES
         {
             Err(ExportConfigurationError::TooLarge)
-        } else if (matches!(
-            self.format,
-            ExportFormat::JsonLines | ExportFormat::Xml | ExportFormat::Parquet
-        ) && self.encoding != ExportEncoding::Utf8)
-            || (self.format == ExportFormat::Parquet && self.compression != ExportCompression::None)
+        } else if (stream && self.encoding != ExportEncoding::Utf8)
+            || (!stream && self.compression.part_rows().is_some())
+            || (self.format == ExportFormat::Parquet && self.compression == ExportCompression::Gzip)
         {
             Err(ExportConfigurationError::Invalid)
         } else {

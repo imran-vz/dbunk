@@ -15,6 +15,9 @@ pub fn prepare(
     }
     data.checked_heap_bytes()
         .ok_or("Invalid or oversized complete table capture")?;
+    if options.compression.part_rows().is_some() {
+        return Err("Use Stream whole table for a split ZIP export".into());
+    }
     if route(options)? {
         return Err("CSV requires the streaming transfer tool".into());
     }
