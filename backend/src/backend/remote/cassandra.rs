@@ -2,29 +2,28 @@
 //! Fetch one page at a time so stopping a query also stops page requests.
 mod bundle;
 mod paging;
+mod settings;
 mod tls;
 mod topology;
 mod values;
 
 use super::{Endpoint, Limits, Rows};
-use scylla::client::execution_profile::ExecutionProfile;
 use scylla::client::session::Session;
-use scylla::client::PoolSize;
 use scylla::deserialize::row::ColumnIterator;
 use scylla::errors::{ExecutionError, NewSessionError, RequestAttemptError};
 use scylla::frame::Compression;
-use scylla::policies::retry::FallthroughRetryPolicy;
 use scylla::response::PagingState;
 use scylla::statement::unprepared::Statement;
 use scylla::statement::{Consistency, SerialConsistency};
-use std::num::NonZeroUsize;
+pub(super) use settings::Settings;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) struct Client {
     session: Session,
     pages: paging::Cache,
     page_size: usize,
+    reads: settings::GeneratedReads,
 }
 
 fn consistency(value: Option<&str>) -> Result<Consistency, String> {
@@ -114,19 +113,15 @@ impl Client {
             let (addresses, config) = tls::resolve(endpoint).await?;
             routing.builder(endpoint, &addresses)?.tls_context(config)
         };
-        let profile = ExecutionProfile::builder()
-            .consistency(consistency(endpoint.consistency.as_deref())?)
-            .serial_consistency(Some(serial_consistency(
-                endpoint.serial_consistency.as_deref(),
-            )?))
-            .retry_policy(Arc::new(FallthroughRetryPolicy))
-            .request_timeout(None)
-            .build();
-        let mut builder = builder
+        let settings = &endpoint.cassandra_settings;
+        let (profile, reads) = settings.profiles(
+            consistency(endpoint.consistency.as_deref())?,
+            serial_consistency(endpoint.serial_consistency.as_deref())?,
+        );
+        let mut builder = settings
+            .configure(builder)
             .default_execution_profile_handle(profile.into_handle())
             .driver_config_reporting(false)
-            .pool_size(PoolSize::PerHost(NonZeroUsize::MIN))
-            .fetch_schema_metadata(false)
             .compression(compression(endpoint.compression.as_deref())?);
         if !endpoint.user.is_empty() {
             builder = builder.user(&endpoint.user, &endpoint.password);
@@ -142,12 +137,24 @@ impl Client {
             session,
             pages: paging::Cache::default(),
             page_size: endpoint.cassandra_page_size.unwrap_or(128) as usize,
+            reads,
         })
+    }
+
+    /// The per-page timeout can be longer than the usual catalog budget.
+    /// Keep the outer deadline for long sequences of small or empty pages.
+    pub(super) fn catalog_budget(&self) -> Duration {
+        self.session
+            .get_default_execution_profile_handle()
+            .to_profile()
+            .get_request_timeout()
+            .unwrap_or_default()
+            .max(Duration::from_secs(30))
     }
 
     /// System metadata uses a read consistency even for write-only profiles.
     pub(super) async fn catalog(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
-        let mut statement = Statement::new(sql);
+        let mut statement = self.reads.statement(sql);
         statement.set_consistency(Consistency::One);
         self.execute(statement, limits).await
     }
@@ -157,7 +164,8 @@ impl Client {
         let result = self.execute(Statement::new(sql), limits).await;
         // USE can change the session's keyspace even when the server returns
         // an error. DDL and non-row writes can also invalidate older cursors.
-        if self.session.get_keyspace() != keyspace
+        if result.is_err()
+            || self.session.get_keyspace() != keyspace
             || result.as_ref().is_ok_and(|rows| {
                 rows.columns.is_empty()
                     || rows
@@ -178,6 +186,7 @@ impl Client {
         limit: usize,
     ) -> Result<Rows, String> {
         let session = &self.session;
+        let reads = &self.reads;
         let page_size = self.page_size as i32;
         let limits = Limits {
             max_rows: limit,
@@ -185,7 +194,7 @@ impl Client {
         };
         self.pages
             .read(sql, offset, limit, |state, size, mut rows| async move {
-                let statement = Statement::new(sql).with_page_size(size.min(page_size));
+                let statement = reads.statement(sql).with_page_size(size.min(page_size));
                 let next = Self::fetch(session, statement, state, &mut rows, limits).await?;
                 Ok((rows, next))
             })
@@ -197,7 +206,10 @@ impl Client {
         sql: &str,
         sink: crate::backend::table_stream::Sink,
     ) -> Result<(), String> {
-        let statement = Statement::new(sql).with_page_size(self.page_size.min(256) as i32);
+        let statement = self
+            .reads
+            .statement(sql)
+            .with_page_size(self.page_size.min(256) as i32);
         let mut state = PagingState::start();
         let mut page = Rows::default();
         let limits = Limits {
@@ -312,6 +324,9 @@ fn query_error(error: ExecutionError) -> String {
         }
         ExecutionError::EmptyPlan => {
             "No Cassandra nodes available. Check the local datacenter and peer mappings".into()
+        }
+        ExecutionError::RequestTimeout(_) => {
+            "Cassandra request timed out. Check the outcome before retrying".into()
         }
         ExecutionError::UseKeyspaceError(_) => {
             "Failed to switch Cassandra keyspace. Reconnect before continuing".into()

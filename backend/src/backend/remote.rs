@@ -29,6 +29,15 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(super) fn connect_timeout(connection: &StoredConnection) -> Duration {
+    if let StoredConnection::Cassandra(c) = connection {
+        if let Some(ms) = c.options.cassandra_connect_timeout_ms {
+            return Duration::from_millis(ms.into());
+        }
+    }
+    CONNECT_TIMEOUT
+}
+
 const QUERY_LIMITS: Limits = Limits {
     max_rows: 10_000,
     max_bytes: 32 * 1024 * 1024,
@@ -71,6 +80,7 @@ struct Endpoint {
     cassandra_rack: Option<String>,
     cassandra_page_size: Option<u32>,
     cassandra_keepalive_secs: Option<u32>,
+    cassandra_settings: cassandra::Settings,
     consistency: Option<String>,
     serial_consistency: Option<String>,
     compression: Option<String>,
@@ -123,6 +133,7 @@ impl Endpoint {
             cassandra_rack: o.cassandra_rack.clone(),
             cassandra_page_size: o.cassandra_page_size,
             cassandra_keepalive_secs: o.cassandra_keepalive_secs,
+            cassandra_settings: cassandra::Settings::parse(o)?,
             consistency: o.consistency.clone(),
             serial_consistency: o.serial_consistency.clone(),
             compression: o.compression.clone(),
@@ -354,7 +365,7 @@ async fn connect(connection: &StoredConnection) -> Result<Client, String> {
 
 pub(crate) async fn ping(connection: &StoredConnection) -> Result<ConnectResult, String> {
     let start = Instant::now();
-    tokio::time::timeout(CONNECT_TIMEOUT, connect(connection))
+    tokio::time::timeout(connect_timeout(connection), connect(connection))
         .await
         .map_err(|_| "Connection timed out")??;
     Ok(ConnectResult {
@@ -454,7 +465,8 @@ impl Backend {
     pub async fn open_remote_session(&self, id: String) -> Result<RemoteSession, String> {
         let authority = self.development()?;
         let inner = self.0.clone();
-        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let started = tokio::time::Instant::now();
+        let deadline = started + CONNECT_TIMEOUT;
         let open = self.development_call(move |state| async move {
             Ok(async {
                 let _guard = credentials::mutation_guard(&state.credentials).await;
@@ -485,7 +497,8 @@ impl Backend {
                 });
                 inner.remote.register(&session);
                 drop(_guard);
-                let (route, connection) = bastions::route_probe(&state, connection, deadline)
+                let route_deadline = deadline.min(started + connect_timeout(&connection));
+                let (route, connection) = bastions::route_probe(&state, connection, route_deadline)
                     .await
                     .map_err(|_| "SSH route could not be opened")?;
                 let route = Route(Some(route), tokio::runtime::Handle::current());
@@ -502,6 +515,10 @@ impl Backend {
         let mut closed = session.closed.subscribe();
         if *closed.borrow() {
             return Err("Connection changed during setup".into());
+        }
+        let deadline = started + connect_timeout(&connection);
+        if deadline <= tokio::time::Instant::now() {
+            return Err("Connection timed out".into());
         }
         let client = tokio::select! {
             _ = closed.changed()=>return Err("Connection changed during setup".into()),
@@ -607,17 +624,19 @@ impl RemoteSession {
             .as_mut()
             .expect("the request owns this socket");
         let timeout = if matches!(request, Request::Export(_)) {
-            3600
+            Duration::from_secs(3600)
         } else if matches!(request, Request::Query | Request::User(..)) {
-            300
+            Duration::from_secs(300)
+        } else if let Client::Cassandra(client) = &socket.client {
+            client.catalog_budget()
         } else {
-            30
+            Duration::from_secs(30)
         };
         let result = tokio::select! {
             biased;
             _=closed.changed()=>return Err("Session closed during request".into()),
             _=stop.changed()=>return Err("Stopped waiting. The server may still be running the statement".into()),
-            result=tokio::time::timeout(Duration::from_secs(timeout),socket.client.run(sql,limits,request))=>
+            result=tokio::time::timeout(timeout,socket.client.run(sql,limits,request))=>
                 result.map_err(|_|"Request timed out. Check the outcome before retrying")?,
         };
         let reusable = match &socket.client {

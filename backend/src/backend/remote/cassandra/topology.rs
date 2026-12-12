@@ -2,13 +2,27 @@
 //! the current control connection's port, even when NAT changes that port.
 use super::Endpoint;
 use scylla::client::session_builder::SessionBuilder;
-use scylla::policies::host_filter::AllowListHostFilter;
+use scylla::cluster::metadata::Peer;
+use scylla::policies::host_filter::{AllowListHostFilter, DcHostFilter, HostFilter};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 type PeerMap = HashMap<IpAddr, SocketAddr>;
+
+// SessionBuilder accepts one host filter. A datacenter constraint must not
+// replace the address allowlist when both are selected.
+struct PermittedPeers {
+    routes: AllowListHostFilter,
+    dc: DcHostFilter,
+}
+
+impl HostFilter for PermittedPeers {
+    fn accept(&self, peer: &Peer) -> bool {
+        self.routes.accept(peer) && self.dc.accept(peer)
+    }
+}
 
 pub(super) enum Routing {
     Discover,
@@ -63,16 +77,29 @@ impl Routing {
         if let Some(interval) = endpoint.cassandra_keepalive_secs {
             builder = builder.tcp_keepalive_interval(Duration::from_secs(interval.into()));
         }
+        // DC is learned after first contact. Astra installs the DC filter
+        // from authenticated discovery metadata separately.
+        let local = endpoint
+            .local_dc
+            .as_ref()
+            .filter(|_| endpoint.cassandra_settings.local_only())
+            .map(|dc| DcHostFilter::new(dc.clone()));
         if let Self::Restricted(peers) = self {
             let routes = routes(seeds, &peers);
             let filter = AllowListHostFilter::new(routes.keys().copied())
                 .map_err(|_| "Invalid Cassandra peer allowlist")?;
             // Filter the query plan and fail closed in the translator as well.
             // A server-advertised Scylla shard port must not bypass these routes.
+            let filter: Arc<dyn HostFilter> = match local {
+                Some(dc) => Arc::new(PermittedPeers { routes: filter, dc }),
+                None => Arc::new(filter),
+            };
             builder = builder
-                .host_filter(Arc::new(filter))
+                .host_filter(filter)
                 .address_translator(Arc::new(routes))
                 .disallow_shard_aware_port(true);
+        } else if let Some(dc) = local {
+            builder = builder.host_filter(Arc::new(dc));
         }
         Ok(builder)
     }

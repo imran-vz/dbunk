@@ -41,6 +41,7 @@ pub(super) fn azure_endpoint() -> Endpoint {
         cassandra_rack: None,
         cassandra_page_size: None,
         cassandra_keepalive_secs: None,
+        cassandra_settings: Default::default(),
         consistency: None,
         serial_consistency: None,
         compression: None,
