@@ -178,6 +178,9 @@ impl ClickHouseDocument {
         grid.update(cx, |grid, _| {
             grid.set_inspection_budget(budget);
             grid.set_export_host(host.clone());
+            grid.view_only = mode
+                .object()
+                .is_none_or(|(_, _, kind)| kind != ObjectKind::Table);
         });
         let changes = match mode.object() {
             Some((namespace, table, ObjectKind::Table)) => {
@@ -431,27 +434,24 @@ impl ClickHouseDocument {
                                 this.show_page(rows, request, cx);
                                 if let Some(epoch) = epoch
                                     && let Some(page) = &this.page_data
-                                    && page.truncated_cells == 0
-                                    && page.omitted_rows == 0
                                 {
-                                    let columns = page
-                                        .columns
-                                        .iter()
-                                        .map(|c| c.name.clone())
-                                        .collect::<Vec<_>>();
-                                    this.changes.bind(
-                                        match session {
-                                            TabularSession::Remote(remote) => {
-                                                Driver::Remote(remote, epoch)
-                                            }
-                                            TabularSession::Http(ch) => {
-                                                Driver::ClickHouse(ch, epoch)
-                                            }
-                                        },
-                                        &columns,
-                                        page.rows.len(),
-                                        cx,
-                                    );
+                                    let driver = match session {
+                                        TabularSession::Remote(remote) => {
+                                            Driver::Remote(remote, epoch)
+                                        }
+                                        TabularSession::Http(ch) => Driver::ClickHouse(ch, epoch),
+                                    };
+                                    this.grid.update(cx, |grid, _| {
+                                        grid.table_reader = Some(driver.clone())
+                                    });
+                                    if page.truncated_cells == 0 && page.omitted_rows == 0 {
+                                        let columns = page
+                                            .columns
+                                            .iter()
+                                            .map(|c| c.name.clone())
+                                            .collect::<Vec<_>>();
+                                        this.changes.bind(driver, &columns, page.rows.len(), cx);
+                                    }
                                 }
                             }
                             (Ok(Err(error)), Some(session)) => this.fail(&session, error, cx),

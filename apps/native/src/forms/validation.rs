@@ -22,11 +22,14 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
     if trimmed("name").is_empty() {
         errors.push(("name", "Name the connection".into()));
     }
+    let redis_socket = engine == Engine::Redis && trimmed("host").starts_with('/');
     if engine.shows("host") {
         let host = trimmed("host");
         if host.is_empty() {
             errors.push(("host", "Enter a host".into()));
-        } else if engine == Engine::Cassandra || (engine == Engine::Redis && host.contains(',')) {
+        } else if engine == Engine::Cassandra
+            || (engine == Engine::Redis && !redis_socket && host.contains(','))
+        {
             if host
                 .split(',')
                 .map(str::trim)
@@ -34,7 +37,8 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
             {
                 errors.push(("host", "Separate contact points with commas".into()));
             }
-        } else if host.chars().any(char::is_whitespace)
+        } else if !redis_socket
+            && host.chars().any(char::is_whitespace)
             && !(engine == Engine::Postgres && host.starts_with('/'))
         {
             errors.push(("host", "Host cannot contain spaces".into()));
@@ -44,7 +48,10 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
         if !trimmed("port").is_empty() {
             errors.push(("port", "Clear for a named instance".into()));
         }
-    } else if engine.shows("port") && !matches!(trimmed("port").parse::<u16>(), Ok(1..)) {
+    } else if !redis_socket
+        && engine.shows("port")
+        && !matches!(trimmed("port").parse::<u16>(), Ok(1..))
+    {
         errors.push(("port", "1–65535".into()));
     }
     if engine == Engine::Postgres {

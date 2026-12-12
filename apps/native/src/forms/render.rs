@@ -551,6 +551,14 @@ impl Form {
                 self.toggles.sqlcipher,
                 cx,
             ));
+            if self.toggles.sqlcipher {
+                buttons = buttons.child(self.button(
+                    "Raw key",
+                    FormAction::EngineToggle(engine::Toggle::CipherRawKey),
+                    self.toggles.cipher_raw_key,
+                    cx,
+                ));
+            }
             if self.engine_selectable() {
                 buttons = buttons.child(self.button(
                     "Create new file on save",
@@ -566,6 +574,10 @@ impl Form {
                 } else {
                     "Choose a file or enter :memory: for a temporary database. Closing the session clears its data."
                 }));
+        } else if engine == Engine::Redis && self.value("host", cx).trim().starts_with('/') {
+            section = section.child(hint(
+                "Local socket. Port is ignored. Disable TLS, SSH, Cluster and Sentinel.",
+            ));
         } else if engine == Engine::Postgres && self.value("host", cx).starts_with('/') {
             section = section.child(hint(
                 "For a Unix socket directory, disable TLS and SSH. Port selects the socket.",
@@ -629,6 +641,10 @@ impl Form {
                 "sqlite-cache",
                 "sqlite-mmap",
                 "cipher-compatibility",
+                "cipher-page",
+                "cipher-iter",
+                "cipher-kdf",
+                "cipher-hmac",
                 "attachments",
             ],
             Engine::MySql => &[
@@ -861,11 +877,7 @@ impl Form {
         let mut leading = div().flex().items_center().gap(px(style::S4));
         if matches!(self.kind, Kind::Connection { id: None }) {
             leading = leading.child(self.button(
-                if self.engine == Engine::SqlServer {
-                    "Import connection string"
-                } else {
-                    "Import URI from clipboard"
-                },
+                "Import connection string",
                 FormAction::ImportUri,
                 false,
                 cx,

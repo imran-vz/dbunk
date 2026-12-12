@@ -1,4 +1,4 @@
-//! The only cross-tab state is one bounded, immutable, in-memory source.
+//! Result and structure pins retain separate, bounded, immutable snapshots.
 use super::*;
 use crate::{bounded_field::Field, style, ui};
 use dbunk_lib::backend::dataset::{self, Dataset};
@@ -16,6 +16,8 @@ const ENGINES: [&str; 6] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     File,
+    Whole,
+    Structure,
     Compare,
     Insert,
 }
@@ -28,20 +30,20 @@ pub(crate) struct Pinned {
 pub(super) struct Artifact {
     pub(super) file: &'static str,
     pub(super) content: String,
-    summary: String,
-    source: Option<String>,
+    pub(super) summary: String,
+    pub(super) source: Option<String>,
 }
 
 pub(super) struct Exchange {
     pub(super) mode: Mode,
     pub(super) artifact: Option<Arc<Artifact>>,
     engine: usize,
-    keys: Entity<Field>,
+    pub(super) keys: Entity<Field>,
     namespace: Entity<Field>,
     table: Entity<Field>,
 }
 
-fn comparison_keys(value: &str) -> Result<Vec<String>, String> {
+pub(super) fn comparison_keys(value: &str) -> Result<Vec<String>, String> {
     if value.trim_start().starts_with('[') {
         serde_json::from_str(value).map_err(|_| "Enter a JSON array of key column names".into())
     } else {
@@ -114,9 +116,21 @@ impl Exchange {
         }
     }
 
+    pub(super) fn script_target(
+        &self,
+        cx: &Context<ExportView>,
+    ) -> Result<(&'static str, String, String), String> {
+        let namespace = self.namespace.read(cx).value(cx)?;
+        let table = self.table.read(cx).value(cx)?;
+        if table.trim().is_empty() {
+            return Err("Enter a destination table".into());
+        }
+        Ok((ENGINES[self.engine], namespace, table))
+    }
+
     pub(super) fn fields(&self) -> Vec<&Entity<Field>> {
         match self.mode {
-            Mode::File => vec![],
+            Mode::File | Mode::Whole | Mode::Structure => vec![],
             Mode::Compare => vec![&self.keys],
             Mode::Insert => vec![&self.namespace, &self.table],
         }
@@ -160,6 +174,14 @@ impl ExportView {
                 return;
             }
             _ => return,
+        }
+        if self.exchange.mode == Mode::Structure {
+            self.status = "Pin a source structure, then compare it with a destination table".into();
+            return;
+        }
+        if self.exchange.mode == Mode::Whole {
+            self.status = "A new read starts when you choose a file".into();
+            return;
         }
         self.status = format!(
             "{} rows captured from this grid",
@@ -222,9 +244,7 @@ impl ExportView {
                 })
             }
             Mode::Insert => {
-                let engine = ENGINES[self.exchange.engine];
-                let namespace = value(&self.exchange.namespace)?;
-                let table = value(&self.exchange.table)?;
+                let (engine, namespace, table) = self.exchange.script_target(cx)?;
                 Box::new(move || {
                     let content = dataset::insert_script(&data, engine, &namespace, &table)?;
                     Ok(Artifact {
@@ -238,7 +258,9 @@ impl ExportView {
                     })
                 })
             }
-            Mode::File => return Err("Choose Compare or Insert script".into()),
+            Mode::File | Mode::Whole | Mode::Structure => {
+                return Err("Choose Compare or Insert script".into());
+            }
         };
         let token = files::Cancellation::default();
         let job = self
@@ -285,6 +307,13 @@ impl ExportView {
         {
             bar = bar.child(self.button(i + 6, label.into(), Action::Panel(mode), cx));
         }
+        if self.can_read_structure() {
+            bar =
+                bar.child(self.button(17, "Structure".into(), Action::Panel(Mode::Structure), cx));
+        }
+        if self.whole.is_some() {
+            bar = bar.child(self.button(14, "Whole table".into(), Action::Panel(Mode::Whole), cx));
+        }
         bar = bar
             .child(ui::grow())
             .child(self.button(9, "Pin these rows".into(), Action::Pin, cx))
@@ -312,7 +341,31 @@ impl ExportView {
             .flex_col()
             .p(px(style::S4))
             .gap(px(style::S3));
-        if x.mode == Mode::Compare {
+        if x.mode == Mode::Structure {
+            let pin = x
+                .artifact
+                .as_ref()
+                .and_then(|a| a.source.clone())
+                .or_else(|| {
+                    self.host
+                        .pinned_structure
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|p| p.label.clone())
+                })
+                .unwrap_or_else(|| "No structure pinned".into());
+            let target = self
+                .capture
+                .target
+                .as_ref()
+                .map(|(s, t)| format!("{s}.{t}"))
+                .unwrap_or_default();
+            body = body
+                .child(format!("Source · {pin}"))
+                .child(format!("Destination · {target}"))
+                .child("Review suggested additions and handle other changes manually.");
+        } else if x.mode == Mode::Compare {
             // A different tab may have replaced the pin since this report ran.
             let source = x
                 .artifact
@@ -326,7 +379,7 @@ impl ExportView {
                         .as_ref()
                         .map(Pinned::description)
                 })
-                .unwrap_or_else(|| "Pin a source result first".into());
+                .unwrap_or_else(|| "None. File comparison works without a pin.".into());
             body = body
                 .child(format!("Pinned source · {source}"))
                 .child(field("Row keys", &x.keys))
@@ -340,15 +393,20 @@ impl ExportView {
                     cx,
                 ))
                 .child(field("Schema or keyspace", &x.namespace))
-                .child(field("Table", &x.table));
+                .child(field("Table", &x.table))
+                .child("Files must match grid headers in order. Scripts include duplicate rows. Review before running.");
             if ENGINES[x.engine] == "Cassandra" {
                 body = body.child(div().text_color(style::warn()).child(
                     "Cassandra INSERT can overwrite existing rows. NULL can remove values.",
                 ));
             }
         }
-        if self.capture.data.truncated {
-            body=body.child(div().text_color(style::warn()).child("This result is partial. Run a smaller query to compare or transfer complete values."));
+        if x.mode != Mode::Structure && self.capture.data.truncated {
+            body = body.child(
+                div()
+                    .text_color(style::warn())
+                    .child("Partial grid. Choose complete files or run a smaller query."),
+            );
         }
         let mut bar = ui::toolbar();
         if self.busy {
@@ -374,7 +432,7 @@ impl ExportView {
                 .child(
                     self.button(
                         3,
-                        if x.mode == Mode::Compare {
+                        if artifact.file.ends_with(".json") {
                             "Save report"
                         } else {
                             "Save script"
@@ -384,6 +442,8 @@ impl ExportView {
                         cx,
                     ),
                 );
+        } else if x.mode == Mode::Structure {
+            bar = self.structure_controls(cx);
         } else {
             bar = bar.child(
                 self.button(
@@ -398,6 +458,26 @@ impl ExportView {
                     cx,
                 ),
             );
+        }
+        if x.mode == Mode::Compare && x.artifact.is_none() && !self.busy {
+            bar = bar
+                .child(self.button(
+                    15,
+                    "Compare CSV files…".into(),
+                    Action::CompareFiles(false),
+                    cx,
+                ))
+                .child(self.button(
+                    16,
+                    "Compare TSV files…".into(),
+                    Action::CompareFiles(true),
+                    cx,
+                ));
+        }
+        if x.mode == Mode::Insert && x.artifact.is_none() && !self.busy {
+            bar = bar
+                .child(self.button(22, "CSV to script…".into(), Action::ScriptFile(false), cx))
+                .child(self.button(23, "TSV to script…".into(), Action::ScriptFile(true), cx));
         }
         body.child(bar)
     }

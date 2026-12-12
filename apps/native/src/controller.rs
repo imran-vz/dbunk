@@ -175,6 +175,7 @@ struct Sessions {
 }
 pub struct Host {
     pub files: crate::file_runtime::FileRuntime,
+    pub(crate) pinned_structure: Mutex<Option<Arc<crate::export_view::PinnedStructure>>>,
     pub(crate) pinned_result: Mutex<Option<crate::export_view::Pinned>>,
     pub backend: Backend,
     pub runtime: tokio::runtime::Handle,
@@ -202,6 +203,7 @@ impl Host {
         );
         Arc::new(Self {
             files: crate::file_runtime::FileRuntime::default(),
+            pinned_structure: Mutex::new(None),
             pinned_result: Mutex::new(None),
             backend,
             runtime,
@@ -599,6 +601,7 @@ impl Host {
             self.closing.store(true, Ordering::Release);
             self.files.stop();
             self.pinned_result.lock().unwrap().take();
+            self.pinned_structure.lock().unwrap().take();
             if let Some(workspace) = &self.workspace {
                 workspace.stop();
             }

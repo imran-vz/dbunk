@@ -365,6 +365,18 @@ impl Form {
                 "SQLCipher version (1 to 4)",
                 String::new(),
             ),
+            ("cipher-page", "Cipher page size (bytes)", String::new()),
+            ("cipher-iter", "KDF iterations", String::new()),
+            (
+                "cipher-kdf",
+                "KDF hash (SHA1, SHA256, SHA512)",
+                String::new(),
+            ),
+            (
+                "cipher-hmac",
+                "HMAC hash (SHA1, SHA256, SHA512)",
+                String::new(),
+            ),
             ("attachments", "Attachments (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
             ("mysql-socket", "Unix socket", String::new()),
@@ -737,10 +749,16 @@ impl Form {
             let label = match field.key {
                 "user" if managed => "Managed identity client ID (optional)",
                 "user" => "User",
+                "host" if self.engine == engine::Engine::Redis => "Host or Unix socket",
                 "host" if cassandra => "Contact points (comma separated)",
                 "host" => "Host",
                 "database" if cassandra => "Keyspace",
                 "database" => "Database",
+                "password"
+                    if self.engine == engine::Engine::Sqlite && self.toggles.cipher_raw_key =>
+                {
+                    "Key (64 hex digits, plus optional 32 for salt)"
+                }
                 "password" if self.engine == engine::Engine::Sqlite => "SQLCipher passphrase",
                 "password" if token => "Microsoft Entra access token",
                 "password" => "Database password",
@@ -991,6 +1009,7 @@ impl Form {
                         | engine::Toggle::ManagedIdentity
                         | engine::Toggle::Kerberos
                         | engine::Toggle::SqlCipher
+                        | engine::Toggle::CipherRawKey
                 ) {
                     self.replace_field("password", String::new(), window, cx);
                     self.update_engine_labels(cx);

@@ -36,6 +36,7 @@ pub(super) enum Toggle {
     CassandraTls,
     CassandraVerify,
     SqlCipher,
+    CipherRawKey,
     CreateFile,
     RedisCluster,
     ChNative,
@@ -62,6 +63,7 @@ pub(super) struct Toggles {
     pub(super) cassandra_tls: bool,
     pub(super) cassandra_verify: bool,
     pub(super) sqlcipher: bool,
+    pub(super) cipher_raw_key: bool,
     pub(super) create_file: bool,
     pub(super) redis_cluster: bool,
     pub(super) clickhouse_native: bool,
@@ -89,6 +91,7 @@ impl Default for Toggles {
             cassandra_tls: true,
             cassandra_verify: true,
             sqlcipher: false,
+            cipher_raw_key: false,
             create_file: false,
             redis_cluster: false,
             clickhouse_native: false,
@@ -134,6 +137,7 @@ impl Toggles {
             DevelopmentEngineConnection::SQLite(c) => {
                 toggles.foreign_keys = c.options.foreign_keys;
                 toggles.sqlcipher = c.options.sqlcipher;
+                toggles.cipher_raw_key = c.options.cipher_raw_key;
             }
             DevelopmentEngineConnection::PostgreSQL(_) => {}
         }
@@ -173,6 +177,7 @@ impl Toggles {
             Toggle::CassandraTls => self.cassandra_tls,
             Toggle::CassandraVerify => self.cassandra_verify,
             Toggle::SqlCipher => self.sqlcipher,
+            Toggle::CipherRawKey => self.cipher_raw_key,
             Toggle::CreateFile => self.create_file,
             Toggle::RedisCluster => self.redis_cluster,
             Toggle::ChNative => self.clickhouse_native,
@@ -214,7 +219,13 @@ impl Toggles {
             }
             Toggle::CassandraTls => self.cassandra_tls = value,
             Toggle::CassandraVerify => self.cassandra_verify = value,
-            Toggle::SqlCipher => self.sqlcipher = value,
+            Toggle::SqlCipher => {
+                self.sqlcipher = value;
+                if !value {
+                    self.cipher_raw_key = false;
+                }
+            }
+            Toggle::CipherRawKey => self.cipher_raw_key = value,
             Toggle::CreateFile => self.create_file = value,
             Toggle::RedisCluster => self.redis_cluster = value,
             Toggle::ChNative => self.clickhouse_native = value,
@@ -234,7 +245,12 @@ impl Toggles {
             return false;
         }
         match key {
-            "password" | "cipher-compatibility" if engine == Engine::Sqlite => self.sqlcipher,
+            "cipher-iter" => self.sqlcipher && !self.cipher_raw_key,
+            "password" | "cipher-compatibility" | "cipher-page" | "cipher-kdf" | "cipher-hmac"
+                if engine == Engine::Sqlite =>
+            {
+                self.sqlcipher
+            }
             "redis-sentinel" | "sentinel-user" | "sentinel-password" => !self.redis_cluster,
             "url-path" => !self.clickhouse_native,
             "password" if engine == Engine::SqlServer => !self.passwordless_sql(),
@@ -332,7 +348,12 @@ impl Engine {
         match key {
             "host" | "port" | "user" => self != Self::Sqlite,
             "password" => true,
-            "cipher-compatibility" | "attachments" => self == Self::Sqlite,
+            "cipher-compatibility"
+            | "cipher-page"
+            | "cipher-iter"
+            | "cipher-kdf"
+            | "cipher-hmac"
+            | "attachments" => self == Self::Sqlite,
             "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => self == Self::MySql,
             "transaction-isolation" => matches!(self, Self::MySql | Self::SqlServer),
             "sql-app" | "sql-language" | "sql-date-format" | "sql-lock-timeout" => {
@@ -420,6 +441,14 @@ pub(super) fn initial_values(
             if let Some(version) = c.options.cipher_compatibility {
                 values.push(("cipher-compatibility", version.to_string()));
             }
+            for (name, hash) in [
+                ("cipher-kdf", c.options.cipher_kdf_hash),
+                ("cipher-hmac", c.options.cipher_hmac_hash),
+            ] {
+                if let Some(hash) = hash {
+                    values.push((name, hash.name().into()));
+                }
+            }
             if !c.options.sqlite_attachments.is_empty() {
                 values.push((
                     "attachments",
@@ -428,6 +457,8 @@ pub(super) fn initial_values(
                 ));
             }
             for (key, number) in [
+                ("cipher-page", c.options.cipher_page_size),
+                ("cipher-iter", c.options.cipher_kdf_iter),
                 ("sqlite-cache", c.options.sqlite_cache_kib),
                 ("sqlite-mmap", c.options.sqlite_mmap_bytes),
             ] {
@@ -574,6 +605,9 @@ pub(super) fn input(
         return Err("Turn off SSH to use an Azure VM managed identity".into());
     }
     let port = || {
+        if engine == Engine::Redis && value("host").trim().starts_with('/') {
+            return Ok(6379);
+        }
         if engine == Engine::SqlServer && value("host").contains('\\') {
             if !value("port").trim().is_empty() {
                 return Err("Clear Port to look up a named SQL Server instance".into());
@@ -626,6 +660,15 @@ pub(super) fn input(
             && toggles.clickhouse_session,
         clickhouse_settings: optional("ch-settings"),
         sqlcipher: engine == Engine::Sqlite && toggles.sqlcipher,
+        cipher_raw_key: engine == Engine::Sqlite && toggles.sqlcipher && toggles.cipher_raw_key,
+        cipher_page_size: number("cipher-page")?,
+        cipher_kdf_iter: number("cipher-iter")?,
+        cipher_kdf_hash: optional("cipher-kdf")
+            .map(|v| v.parse::<dbunk_lib::backend::CipherHash>())
+            .transpose()?,
+        cipher_hmac_hash: optional("cipher-hmac")
+            .map(|v| v.parse::<dbunk_lib::backend::CipherHash>())
+            .transpose()?,
         cipher_compatibility: optional("cipher-compatibility")
             .map(|v| v.parse::<u8>().map_err(|_| "Use SQLCipher 1 through 4"))
             .transpose()?,
@@ -1072,6 +1115,38 @@ mod tests {
         assert!(!toggles.shows(Engine::MySql, "root-cert"));
         toggles.mysql_tls = Some(MySqlTlsMode::Disabled);
         assert!(!toggles.shows(Engine::MySql, "client-key"));
+    }
+
+    #[test]
+    fn raw_keys_hide_passphrase_iterations_and_disabling_encryption_clears_overrides() {
+        let mut toggles = Toggles::default();
+        let fields = [
+            ("path", "/tmp/demo.db"),
+            ("name", "demo"),
+            ("cipher-iter", "15000"),
+            ("cipher-kdf", "sha256"),
+            ("cipher-page", "4096"),
+        ];
+        let parsed = |toggles| {
+            let DevelopmentEngineConnection::SQLite(c) =
+                input(Engine::Sqlite, values(&fields), policy(), toggles, None).unwrap()
+            else {
+                unreachable!()
+            };
+            c.options
+        };
+        toggles.flip(Toggle::SqlCipher);
+        assert_eq!(parsed(toggles).cipher_kdf_iter, Some(15000));
+        toggles.flip(Toggle::CipherRawKey);
+        let raw = parsed(toggles);
+        assert!(raw.cipher_raw_key);
+        assert_eq!(raw.cipher_kdf_iter, None);
+        assert_eq!(raw.cipher_kdf_hash.unwrap().name(), "SHA256");
+        assert_eq!(raw.cipher_page_size, Some(4096));
+        toggles.flip(Toggle::SqlCipher);
+        let plain = parsed(toggles);
+        assert!(!plain.cipher_raw_key);
+        assert!(plain.cipher_kdf_hash.is_none() && plain.cipher_page_size.is_none());
     }
 
     #[test]

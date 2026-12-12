@@ -163,7 +163,10 @@ impl MySqlDocument {
                 this.load_page(Step::Sort(column), cx);
             }
         });
-        grid.update(cx, |grid, _| grid.set_export_host(host.clone()));
+        grid.update(cx, |grid, _| {
+            grid.view_only = !matches!(&kind,DocKind::Data(obj) if structure_editable(obj));
+            grid.set_export_host(host.clone());
+        });
         let changes = match &kind {
             DocKind::Data(obj) if structure_editable(obj) => Binding::new(
                 &host,
@@ -522,7 +525,10 @@ impl MySqlDocument {
                         this.status = page_label(offset, &page);
                         this.show(&page, cx);
                         this.order = order.clone();
-                        this.grid.update(cx, |grid, cx| grid.show_order(order, cx));
+                        this.grid.update(cx, |grid, cx| {
+                            grid.show_order(order, cx);
+                            grid.table_reader = Some(driver.clone());
+                        });
                         if page.truncated_cells == 0 && !page.truncated {
                             this.changes
                                 .bind(driver, &page.columns, page.rows.len(), cx);

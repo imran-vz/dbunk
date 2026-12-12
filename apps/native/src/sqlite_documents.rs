@@ -694,6 +694,8 @@ impl SqliteDataView {
                             this.grid.update(cx, |grid, cx| grid.show_order(order, cx));
                             let events = sqlite_model::page_events(&page, paging.limit);
                             this.retention.feed(&this.context, &this.grid, events, cx);
+                            this.grid
+                                .update(cx, |grid, _| grid.table_reader = Some(driver.clone()));
                             cx.emit(SqliteDocEvent::Latency(page.elapsed_ms));
                             if page.set.truncated_cells == 0 && page.set.omitted_rows == 0 {
                                 this.changes.bind(

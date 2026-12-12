@@ -85,6 +85,9 @@ impl Default for GridView {
 pub struct ResultGrid {
     navigation: Option<Entity<navigation::GoToRowView>>,
     navigation_events: Option<Subscription>,
+    pub(crate) pg_relation: Option<String>,
+    pub(crate) view_only: bool,
+    pub(crate) table_reader: Option<crate::grid_changes_view::Driver>,
     export_host: Option<std::sync::Arc<crate::controller::Host>>,
     exporter: Option<Entity<crate::export_view::ExportView>>,
     export_events: Option<Subscription>,
@@ -192,6 +195,9 @@ impl ResultGrid {
         Self {
             navigation: None,
             navigation_events: None,
+            pg_relation: None,
+            view_only: false,
+            table_reader: None,
             export_host: None,
             exporter: None,
             export_events: None,
@@ -658,6 +664,8 @@ impl ResultGrid {
     }
 
     pub fn begin(&mut self, cx: &mut Context<Self>) {
+        self.table_reader = None;
+        self.pg_relation = None;
         self.navigation = None;
         self.navigation_events = None;
         self.inspector = None;
@@ -672,6 +680,7 @@ impl ResultGrid {
     }
 
     pub fn table_page(&mut self, page: Rc<BrowseTableResult>, cx: &mut Context<Self>) {
+        self.table_reader = None;
         self.navigation = None;
         self.navigation_events = None;
         self.inspector = None;
@@ -1180,7 +1189,7 @@ impl ResultGrid {
         let Some(host) = self.export_host.clone() else {
             return;
         };
-        match self.with_export(true, |table| {
+        let snapshot = self.with_export(true, |table| {
             let types = match (&self.table, table.source_columns) {
                 (Some(page), Some(columns)) => columns
                     .iter()
@@ -1199,10 +1208,27 @@ impl ResultGrid {
                 self.sql_target.clone(),
                 self.inspection_budget.clone(),
             )
-        }) {
+        });
+        let driver = self.table_reader.clone();
+        let snapshot = match (snapshot, self.sql_target.clone()) {
+            (Err(_), Some(target)) if driver.is_some() => {
+                Ok(crate::export_view::Capture::whole_only(target))
+            }
+            (result, _) => result,
+        };
+        match snapshot {
             Ok(capture) => {
-                let view =
-                    cx.new(|cx| crate::export_view::ExportView::new(capture, host, window, cx));
+                let view = cx.new(|cx| {
+                    crate::export_view::ExportView::new(
+                        capture,
+                        driver,
+                        self.pg_relation.clone(),
+                        self.view_only,
+                        host,
+                        window,
+                        cx,
+                    )
+                });
                 self.export_events =
                     Some(cx.subscribe_in(&view, window, |this, _, _, window, cx| {
                         this.exporter = None;

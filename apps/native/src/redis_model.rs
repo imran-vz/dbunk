@@ -700,7 +700,7 @@ pub fn inspector_rows(inspection: &RedisKeyInspection) -> Vec<(String, String)> 
     match &inspection.value {
         RedisKeyValue::Missing | RedisKeyValue::Json(_) => Vec::new(),
         RedisKeyValue::String { value, .. } => vec![("value".into(), cell(value))],
-        RedisKeyValue::Hash(entries) => entries
+        RedisKeyValue::Hash(entries) | RedisKeyValue::Module(entries) => entries
             .iter()
             .map(|(field, value)| (cell(field), cell(value)))
             .collect(),

@@ -1,6 +1,10 @@
 //! Explicit retained-result export. The immutable selection and all derived
 //! buffers reserve shared retention until the joined job has finished.
 mod exchange;
+mod structure;
+mod whole;
+pub(crate) use structure::PinnedStructure;
+mod file_exchange;
 use crate::{
     accessible_editor::{AccessibleEditor, fresh_editor},
     controller::Host,
@@ -18,6 +22,7 @@ use gpui::{
 };
 use multi_buffer::MultiBufferOffset;
 use std::{cell::Cell, rc::Rc, sync::Arc};
+use whole::Whole;
 const RESERVATION: usize = 36 * 1024 * 1024;
 const WORKSPACE_BYTES: usize = 128 * 1024 * 1024;
 const FIELD_BYTES: usize = 8192;
@@ -93,9 +98,20 @@ impl Drop for Reservation {
 pub struct Capture {
     data: Arc<Dataset>,
     target: Option<(String, String)>,
-    lease: Rc<Reservation>,
+    lease: Option<Rc<Reservation>>,
 }
 impl Capture {
+    pub(crate) fn whole_only(target: (String, String)) -> Self {
+        Self {
+            target: Some(target),
+            lease: None,
+            data: Arc::new(Dataset {
+                truncated: true,
+                ..Default::default()
+            }),
+        }
+    }
+
     pub fn new(
         table: &ExportTable<'_>,
         types: Vec<String>,
@@ -157,7 +173,7 @@ impl Capture {
         });
         Ok(Self {
             data,
-            lease,
+            lease: Some(lease),
             target,
         })
     }
@@ -176,6 +192,11 @@ const EXTENSIONS: [&str; 8] = ["csv", "json", "sql", "html", "md", "txt", "tsv",
 #[derive(Clone, Copy)]
 enum Action {
     Panel(Mode),
+    CompareFiles(bool),
+    ScriptFile(bool),
+    PinStructure,
+    StructureDiff(bool),
+    ClearStructure,
     Pin,
     ClearPin,
     Engine,
@@ -191,6 +212,9 @@ enum Action {
 pub struct Close;
 pub struct ExportView {
     exchange: Exchange,
+    whole: Option<Whole>,
+    pg_connection: Option<String>,
+    view_only: bool,
     capture: Capture,
     host: Arc<Host>,
     format: usize,
@@ -213,6 +237,9 @@ impl EventEmitter<Close> for ExportView {}
 impl ExportView {
     pub fn new(
         capture: Capture,
+        driver: Option<crate::grid_changes_view::Driver>,
+        pg_connection: Option<String>,
+        view_only: bool,
         host: Arc<Host>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -233,7 +260,18 @@ impl ExportView {
                 ""
             }
         );
+        let whole = driver
+            .zip(capture.target.clone())
+            .map(|(session, (namespace, table))| Whole {
+                session,
+                namespace,
+                table,
+                format: 0,
+            });
         let mut view = Self {
+            whole,
+            pg_connection,
+            view_only,
             exchange: Exchange::new(&capture, window, cx),
             capture,
             host,
@@ -245,7 +283,7 @@ impl ExportView {
             target,
             target_accessible,
             root: cx.focus_handle(),
-            buttons: (0..14).map(|_| cx.focus_handle()).collect(),
+            buttons: (0..24).map(|_| cx.focus_handle()).collect(),
             busy: false,
             cancellation: None,
             status,
@@ -256,6 +294,10 @@ impl ExportView {
             field_events: vec![],
             field_notice: None,
         };
+        if view.capture.lease.is_none() {
+            view.exchange.mode = Mode::Whole;
+            view.status = "Grid capture exceeds the limit. Whole-table export is available.".into();
+        }
         for index in 0..2 {
             let subscription = view.subscribe_field(index, window, cx);
             view.field_events.push(subscription);
@@ -369,7 +411,7 @@ impl ExportView {
         cx.notify();
     }
     pub fn focus(&self) -> FocusHandle {
-        self.buttons[6].clone()
+        self.buttons[if self.capture.lease.is_none() { 14 } else { 6 }].clone()
     }
     pub fn contains_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.root.contains_focused(window, cx)
@@ -377,7 +419,16 @@ impl ExportView {
     fn enabled(&self, action: Action) -> bool {
         match action {
             Action::Close => true,
+            Action::StructureDiff(true) if self.view_only => false,
+            Action::StructureDiff(_) | Action::ClearStructure => {
+                !self.busy && self.host.pinned_structure.lock().unwrap().is_some()
+            }
+            Action::Panel(Mode::Structure) => !self.busy && self.can_read_structure(),
+            Action::Panel(Mode::Whole) => !self.busy && self.whole.is_some(),
+            Action::Panel(Mode::Compare) => !self.busy,
+            Action::Panel(_) => !self.busy && self.capture.lease.is_some(),
             Action::Cancel => self.busy,
+            Action::Pin if matches!(self.exchange.mode, Mode::Whole | Mode::Structure) => false,
             Action::Pin | Action::Preview => {
                 !self.busy && !self.capture.data.truncated && self.capture.data.rows.len() <= 10_000
             }
@@ -392,6 +443,16 @@ impl ExportView {
             return;
         }
         match action {
+            Action::Format if self.exchange.mode == Mode::Whole => self.next_stream_format(),
+            Action::PinStructure | Action::StructureDiff(_) => self.read_structure(action, cx),
+            Action::ClearStructure => {
+                self.host.pinned_structure.lock().unwrap().take();
+                self.status = "Structure pin cleared".into();
+            }
+            Action::CompareFiles(tab) | Action::ScriptFile(tab) => {
+                self.exchange_files(tab, window, cx)
+            }
+            Action::Save if self.exchange.mode == Mode::Whole => self.save_whole(window, cx),
             Action::Format => self.format = (self.format + 1) % FORMATS.len(),
             Action::Encoding => {
                 self.encoding = if self.encoding == Encoding::Utf8 {
@@ -426,6 +487,7 @@ impl ExportView {
             return;
         }
         let artifact = self.exchange.artifact.clone();
+        let generated = artifact.is_some();
         if self.exchange.mode != Mode::File && artifact.is_none() {
             return;
         }
@@ -522,6 +584,13 @@ impl ExportView {
                     };
                     match host.files.start(&host.runtime, token.clone(), operation) {
                         Ok(job) => job.finish().await.map(|published| {
+                            if generated {
+                                return format!(
+                                    "Saved {} bytes to {}",
+                                    published.bytes,
+                                    published.path.display()
+                                );
+                            }
                             format!(
                                 "Saved {} bytes to {}. Captured retained rows only{}.",
                                 published.bytes,
@@ -647,17 +716,47 @@ impl Render for ExportView {
                     Action::Engine,
                     Action::Preview,
                     Action::Reset,
+                    Action::Panel(Mode::Whole),
+                    Action::CompareFiles(false),
+                    Action::CompareFiles(true),
+                    Action::Panel(Mode::Structure),
+                    Action::PinStructure,
+                    Action::StructureDiff(false),
+                    Action::StructureDiff(true),
+                    Action::ClearStructure,
+                    Action::ScriptFile(false),
+                    Action::ScriptFile(true),
                 ]
                 .into_iter()
                 .enumerate()
                 {
                     let visible = match action {
-                        Action::Format | Action::Compression | Action::Encoding => {
-                            mode == Mode::File
+                        Action::Format | Action::Compression => {
+                            matches!(mode, Mode::File | Mode::Whole)
+                        }
+                        Action::Encoding => mode == Mode::File,
+                        Action::Panel(Mode::Whole) => this.whole.is_some(),
+                        Action::Panel(Mode::Structure) => this.can_read_structure(),
+                        Action::PinStructure
+                        | Action::StructureDiff(_)
+                        | Action::ClearStructure => {
+                            mode == Mode::Structure && this.exchange.artifact.is_none()
+                        }
+                        Action::ScriptFile(_) => {
+                            mode == Mode::Insert && this.exchange.artifact.is_none()
+                        }
+                        Action::CompareFiles(_) => {
+                            mode == Mode::Compare && this.exchange.artifact.is_none()
                         }
                         Action::Engine => mode == Mode::Insert,
-                        Action::Save => mode == Mode::File || this.exchange.artifact.is_some(),
-                        Action::Preview => mode != Mode::File && this.exchange.artifact.is_none(),
+                        Action::Save => {
+                            matches!(mode, Mode::File | Mode::Whole)
+                                || this.exchange.artifact.is_some()
+                        }
+                        Action::Preview => {
+                            matches!(mode, Mode::Compare | Mode::Insert)
+                                && this.exchange.artifact.is_none()
+                        }
                         Action::Reset => this.exchange.artifact.is_some(),
                         _ => true,
                     };
@@ -682,9 +781,16 @@ impl Render for ExportView {
                 cx.stop_propagation();
             }))
             .child(self.exchange_bar(cx))
-            .when(self.exchange.mode != Mode::File, |root| {
-                root.child(self.exchange_body(cx))
+            .when(self.exchange.mode == Mode::Whole, |root| {
+                root.child(self.whole_body(cx))
             })
+            .when(
+                matches!(
+                    self.exchange.mode,
+                    Mode::Compare | Mode::Insert | Mode::Structure
+                ),
+                |root| root.child(self.exchange_body(cx)),
+            )
             .when(self.exchange.mode == Mode::File, |root| {
                 root.child(
                     crate::ui::toolbar()

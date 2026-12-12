@@ -1459,8 +1459,10 @@ impl TableView {
                                 }
                                 let page = model.shared_result().unwrap();
                                 let bytes = model.retained_bytes();
-                                self.grid
-                                    .update(cx, |grid, cx| grid.table_page(page.clone(), cx));
+                                self.grid.update(cx, |grid, cx| {
+                                    grid.pg_relation = self.connection.clone();
+                                    grid.table_page(page.clone(), cx)
+                                });
                                 // Timing sits at the footer's right edge;
                                 // the status says what the page holds.
                                 self.status = format!(
