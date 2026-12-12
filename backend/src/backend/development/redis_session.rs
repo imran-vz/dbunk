@@ -11,6 +11,7 @@ use crate::redis::key_inspector::{
     self, FetchHashPayload, FetchListPayload, FetchSetPayload, FetchSortedSetPayload,
     FetchStreamPayload, FetchStringPayload, HashMode, KeyPayload, SetMode, ZsetMode,
 };
+use crate::redis::client::VerifiedTls;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
@@ -27,8 +28,8 @@ pub const REDIS_SCAN_COUNT: u32 = 200;
 pub const REDIS_SCAN_CALLS: usize = 8;
 /// Names returned by one page, whatever the server's batch sizes.
 pub const REDIS_PAGE_KEYS: usize = 1_000;
-/// Logical databases listed, matching the connection form's 0–15 range.
-pub const REDIS_MAX_DATABASES: u8 = 16;
+/// The saved database and the console's SELECT index are both u8.
+pub const REDIS_MAX_DATABASES: u16 = 256;
 /// Console input bounds.
 pub const REDIS_COMMAND_BYTES: usize = 64 * 1024;
 pub const REDIS_COMMAND_TOKENS: usize = 1_024;
@@ -160,6 +161,14 @@ struct Lane {
     db: u8,
     /// Inside `MULTI` (console lane only): commands are queued, not run.
     in_multi: bool,
+    _driver: Option<crate::redis::client::Driver>,
+}
+
+impl Lane {
+    async fn open(stored: &RedisStoredConnection, tls: Option<&VerifiedTls>) -> Result<Self, String> {
+        let (connection, driver) = redis_connection::open_oneshot(stored, tls).await?;
+        Ok(Self { connection, _driver: driver, db: stored.db_number, in_multi: false })
+    }
 }
 
 /// Policy resolved from the stored connection when the session opened.
@@ -254,9 +263,10 @@ impl RedisSession {
         let policy = crate::safety::policy::resolve_policy(
             StoredConnection::Redis(connection.clone()).policy(),
         );
+        let tls = VerifiedTls::prepare(&connection).await?;
         let (console, browse) = tokio::try_join!(
-            redis_connection::open_oneshot(&connection),
-            redis_connection::open_oneshot(&connection),
+            Lane::open(&connection, tls.as_ref()),
+            Lane::open(&connection, tls.as_ref()),
         )?;
         Ok(Self {
             connection_id: connection.id.clone(),
@@ -265,16 +275,8 @@ impl RedisSession {
                 confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
             },
             default_db: connection.db_number,
-            console: tokio::sync::Mutex::new(Lane {
-                connection: console,
-                db: connection.db_number,
-                in_multi: false,
-            }),
-            browse: tokio::sync::Mutex::new(Lane {
-                connection: browse,
-                db: connection.db_number,
-                in_multi: false,
-            }),
+            console: tokio::sync::Mutex::new(console),
+            browse: tokio::sync::Mutex::new(browse),
             lost: std::sync::Mutex::new(None),
             _route: route,
         })
@@ -341,18 +343,6 @@ impl RedisSession {
         }
     }
 
-    async fn select(&self, lane: &mut Lane, db: u8) -> Result<(), RedisSessionError> {
-        if db >= REDIS_MAX_DATABASES {
-            return Err(RedisSessionError::Failed(format!(
-                "Redis database must be 0–{} (got {db})",
-                REDIS_MAX_DATABASES - 1
-            )));
-        }
-        self.switch_db(lane, db).await
-    }
-
-    /// `SELECT` without the tree's range check: the console may sit on any
-    /// database the server has.
     async fn switch_db(&self, lane: &mut Lane, db: u8) -> Result<(), RedisSessionError> {
         if lane.db != db {
             self.query::<()>(&mut lane.connection, redis::cmd("SELECT").arg(db))
@@ -444,7 +434,7 @@ impl RedisSession {
             )));
         }
         let mut lane = self.browse.lock().await;
-        self.select(&mut lane, db).await?;
+        self.switch_db(&mut lane, db).await?;
         let mut cursor = cursor.unwrap_or_else(|| "0".into());
         let mut names: Vec<Vec<u8>> = Vec::new();
         for _ in 0..REDIS_SCAN_CALLS {
@@ -565,7 +555,7 @@ impl RedisSession {
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         self.check()?;
         let mut lane = self.browse.lock().await;
-        self.select(&mut lane, db).await?;
+        self.switch_db(&mut lane, db).await?;
         let result = tokio::time::timeout(
             REDIS_COMMAND_TIMEOUT,
             inspect_on(&mut lane.connection, &self.connection_id, key),
@@ -1289,13 +1279,12 @@ pub(crate) fn databases(
             .map_or(0, |(_, keys)| *keys)
     };
     let indexes: Vec<u8> = match configured {
-        Some(count) => (0..count.min(u32::from(REDIS_MAX_DATABASES)) as u8).collect(),
+        Some(count) => (0..count.min(u32::from(REDIS_MAX_DATABASES))).map(|db| db as u8).collect(),
         None => {
             let mut indexes: Vec<u8> = keyspace
                 .iter()
                 .map(|(db, _)| *db)
                 .chain([default_db])
-                .filter(|db| *db < REDIS_MAX_DATABASES)
                 .collect();
             indexes.sort_unstable();
             indexes.dedup();

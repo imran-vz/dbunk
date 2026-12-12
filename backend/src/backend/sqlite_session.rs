@@ -23,8 +23,8 @@
 //!   worker is aborted.
 //! - Confirmed overrides are audited once execution starts, so a script
 //!   that commits some statements and then fails is still recorded.
-//! - Connections match the sqlite3 shell: foreign key enforcement is off
-//!   unless the user's SQL turns it on (`PRAGMA foreign_keys = ON`).
+//! - Foreign keys default to the sqlite3 shell setting (off). A saved
+//!   override applies before the first statement in every session.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,7 +68,6 @@ const MAX_STRUCTURE_ROWS: usize = 2_000;
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 const QUEUE: usize = 8;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// VM instructions between progress callbacks (cancellation latency).
 const PROGRESS_OPS: i32 = 1_000;
 /// Tickets remembered when cancelled before they were submitted.
@@ -407,7 +406,7 @@ impl Backend {
     /// released, under their own deadline.
     pub async fn open_sqlite_session(&self, id: String) -> Result<SqliteSession, String> {
         let authority = self.development()?;
-        let config = self
+        let (config, options) = self
             .development_call(move |state| async move {
                 Ok(async {
                     let rows = crate::storage::read_native_connections(&state.pool).await?;
@@ -423,13 +422,13 @@ impl Backend {
                     let StoredConnection::SQLite(sqlite) = &connection else {
                         return Err("Connection is not a SQLite database".into());
                     };
-                    Ok(SqliteSessionConfig {
+                    Ok((SqliteSessionConfig {
                         connection_id: sqlite.id.clone(),
                         path: sqlite.database.clone(),
                         read_only: sqlite.read_only,
                         policy: crate::safety::gate::resolved_policy(&connection),
                         audit: Some(state.pool.clone()),
-                    })
+                    }, sqlite.options.clone()))
                 }
                 .await)
             })
@@ -441,21 +440,23 @@ impl Backend {
         )
         .await
         .map_err(|_| "SQLite database file check timed out".to_string())??;
-        SqliteSession::open(config).await
+        SqliteSession::open_with_options(config, &options).await
     }
 }
 
 impl SqliteSession {
+    #[cfg(test)]
     pub(crate) async fn open(config: SqliteSessionConfig) -> Result<Self, String> {
+        Self::open_with_options(config, &crate::AdapterOptions::default()).await
+    }
+
+    async fn open_with_options(config: SqliteSessionConfig, settings: &crate::AdapterOptions) -> Result<Self, String> {
         let options = SqliteConnectOptions::new()
             .filename(&config.path)
             .create_if_missing(false)
             .read_only(config.read_only)
-            .busy_timeout(BUSY_TIMEOUT)
-            // sqlx enables foreign keys by default; the sqlite3 shell (and
-            // SQLite itself) does not. Match the shell so scripts behave as
-            // they do there; users opt in with `PRAGMA foreign_keys = ON`.
-            .foreign_keys(false)
+            .busy_timeout(crate::dispatch::transport::busy_timeout(settings)?)
+            .foreign_keys(settings.foreign_keys.unwrap_or(false))
             .statement_cache_capacity(32);
         let mut connection =
             tokio::time::timeout(OPEN_TIMEOUT, SqliteConnection::connect_with(&options))

@@ -17,8 +17,8 @@
 //! identical to "TLS required on server" look identical to "auth
 //! rejected mid-handshake".
 //!
-//! Mitigation: every connect path here runs a **pre-flight TCP
-//! check** via `tokio::net::TcpStream::connect` with a short timeout
+//! The verified TLS path reports socket and handshake failures separately.
+//! Other paths run a **pre-flight TCP check** via `tokio::net::TcpStream::connect` with a short timeout
 //! before handing off to redis-rs. If the TCP connect fails we
 //! surface a tight, OS-error-aware message; if TCP succeeds but
 //! redis-rs still fails, we suggest TLS / auth / protocol as the
@@ -30,9 +30,9 @@ use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use redis::aio::ConnectionManager;
-use redis::{Client, RedisError};
+use redis::RedisError;
 
-use crate::redis::url::{self, RedisUrl};
+use crate::redis::client;
 use crate::RedisStoredConnection;
 
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -118,12 +118,15 @@ fn insert(connection_id: String, manager: ConnectionManager) {
 /// manager hanging around in the cache (the saved connection may differ).
 pub async fn open_oneshot(
     connection: &RedisStoredConnection,
-) -> Result<redis::aio::MultiplexedConnection, String> {
+    tls: Option<&client::VerifiedTls>,
+) -> Result<(redis::aio::MultiplexedConnection, Option<client::Driver>), String> {
     log_connect_attempt("open_oneshot", connection);
+    if let Some(tls) = tls {
+        let (conn, driver) = tls.connect().await?;
+        return Ok((conn, Some(driver)));
+    }
+    let client = client::open(connection).await?;
     preflight_tcp(connection).await?;
-
-    let info = client_info(connection)?;
-    let client = Client::open(info).map_err(redis_err)?;
     match client.get_multiplexed_async_connection().await {
         Ok(conn) => {
             log::info!(
@@ -131,7 +134,7 @@ pub async fn open_oneshot(
                 connection.host,
                 effective_port(connection)
             );
-            Ok(conn)
+            Ok((conn, None))
         }
         Err(err) => {
             let mapped = handshake_err(connection, err);
@@ -143,10 +146,8 @@ pub async fn open_oneshot(
 
 async fn open_manager(connection: &RedisStoredConnection) -> Result<ConnectionManager, String> {
     log_connect_attempt("open_manager", connection);
+    let client = client::open(connection).await?;
     preflight_tcp(connection).await?;
-
-    let info = client_info(connection)?;
-    let client = Client::open(info).map_err(redis_err)?;
     match ConnectionManager::new(client).await {
         Ok(manager) => {
             log::info!(
@@ -164,12 +165,7 @@ async fn open_manager(connection: &RedisStoredConnection) -> Result<ConnectionMa
     }
 }
 
-fn client_info(connection: &RedisStoredConnection) -> Result<redis::ConnectionInfo, String> {
-    let RedisUrl { url, .. } = url::build(connection)?;
-    redis::IntoConnectionInfo::into_connection_info(url.as_str()).map_err(redis_err)
-}
-
-fn effective_port(connection: &RedisStoredConnection) -> u16 {
+pub(super) fn effective_port(connection: &RedisStoredConnection) -> u16 {
     if connection.port == 0 {
         6379
     } else {
@@ -196,14 +192,14 @@ fn log_connect_attempt(site: &str, connection: &RedisStoredConnection) {
 /// opaque "multiplexed driver terminated" message redis-rs returns
 /// for everything below the protocol layer.
 async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String> {
-    let host = connection.host.clone();
+    let host = client::host(connection);
     let port = effective_port(connection);
     let target = format!("{host}:{port}");
 
     log::debug!("preflight_tcp: connecting to {}", target);
     let started = std::time::Instant::now();
 
-    match tokio::time::timeout(TCP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(&target)).await {
+    match tokio::time::timeout(TCP_PROBE_TIMEOUT, tokio::net::TcpStream::connect((host, port))).await {
         Ok(Ok(_stream)) => {
             log::debug!(
                 "preflight_tcp: TCP reachable in {}ms",
@@ -212,7 +208,7 @@ async fn preflight_tcp(connection: &RedisStoredConnection) -> Result<(), String>
             Ok(())
         }
         Ok(Err(err)) => {
-            let mapped = tcp_io_error(&host, port, &err);
+            let mapped = tcp_io_error(host, port, &err);
             log::warn!("preflight_tcp: TCP failed → {} (raw: {})", mapped, err);
             Err(mapped)
         }
@@ -366,7 +362,7 @@ fn io_handshake_err(
     // Fall-through: keep the generic three-cause hint with the
     // TLS-direction toggle suggestion.
     let tls_hint = if connection.use_tls {
-        "If you're using a self-signed TLS cert, disable \"Verify TLS certificate\" under Advanced Options."
+        "Check the server name and the configured root certificate."
     } else {
         "If the server requires TLS, enable \"Use TLS\" under Advanced Options."
     };

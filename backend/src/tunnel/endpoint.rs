@@ -33,7 +33,11 @@ pub(super) fn rewrite_connection_endpoint(
     endpoint: &LocalEndpoint,
 ) -> Result<StoredConnection, String> {
     let mut routed = connection.clone();
+    if let StoredConnection::Redis(redis) = &mut routed {
+        redis.options.tunnel_server_name = Some(redis.host.clone());
+    }
     if let StoredConnection::ClickHouse(ch) = &mut routed {
+        ch.options.tunnel_server_name = Some(remote_endpoint(connection)?.0);
         if ch.host.starts_with("http://") || ch.host.starts_with("https://") {
             let scheme = if ch.host.starts_with("https://") {
                 "https"
@@ -178,6 +182,7 @@ mod tests {
     #[test]
     fn rewrite_connection_endpoint_keeps_redis_tunnel_metadata() {
         let connection = StoredConnection::Redis(RedisStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "redis-1".into(),
             name: "redis".into(),
@@ -211,6 +216,7 @@ mod tests {
         };
         assert_eq!(redis.host, "127.0.0.1");
         assert_eq!(redis.port, 49152);
+        assert_eq!(redis.options.tunnel_server_name.as_deref(), Some("redis.internal"));
         assert_eq!(redis.db_number, 2);
         assert!(redis.ssh_tunnel.enabled);
     }
@@ -218,6 +224,7 @@ mod tests {
     #[test]
     fn sqlite_endpoint_rewrite_is_rejected() {
         let connection = StoredConnection::SQLite(crate::SqliteStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "sqlite".into(),
             name: "sqlite".into(),

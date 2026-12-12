@@ -62,8 +62,7 @@ async fn session_connection_for(
     if let Some(existing) = cached_session(session_id) {
         return Ok(existing);
     }
-    let client = redis::Client::open(crate::redis::url::build(connection)?.url.as_str())
-        .map_err(connection::redis_err)?;
+    let client = crate::redis::client::open(connection).await?;
     let conn = client
         .get_multiplexed_async_connection()
         .await

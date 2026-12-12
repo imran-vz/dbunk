@@ -14,6 +14,7 @@ use crate::{Environment, MySqlStoredConnection, SafeMode, SshTunnelConfig};
 
 fn stored(environment: Environment, safe_mode: SafeMode, read_only: bool) -> StoredConnection {
     StoredConnection::MySQL(MySqlStoredConnection {
+        options: Default::default(),
         id: "mysql".into(),
         name: "Orders".into(),
         database: "orders".into(),
@@ -372,14 +373,14 @@ fn catalog_rows_split_into_tree_kinds_and_report_truncation() {
     assert!(objects.truncated);
 }
 
-#[test]
-fn connect_options_apply_defaults_and_leave_server_session_settings_alone() {
+#[tokio::test]
+async fn connect_options_apply_defaults_and_leave_server_session_settings_alone() {
     let StoredConnection::MySQL(mut mysql) =
         stored(Environment::Development, SafeMode::Inherit, false)
     else {
         unreachable!()
     };
-    let options = connect_options(&mysql).unwrap();
+    let options = connect_options(&mysql).await.unwrap();
     assert_eq!(options.get_port(), 3306);
     assert_eq!(options.get_host(), "db.example");
     assert_eq!(options.get_database(), Some("orders"));
@@ -388,13 +389,36 @@ fn connect_options_apply_defaults_and_leave_server_session_settings_alone() {
     mysql.database = " ".into();
     mysql.ssl = false;
     mysql.port = 3307;
-    let options = connect_options(&mysql).unwrap();
+    let options = connect_options(&mysql).await.unwrap();
     assert_eq!(options.get_database(), None);
     assert_eq!(options.get_port(), 3307);
     assert!(matches!(options.get_ssl_mode(), MySqlSslMode::Disabled));
 
     mysql.host = String::new();
-    assert!(connect_options(&mysql).is_err());
+    assert!(connect_options(&mysql).await.is_err());
+}
+
+#[tokio::test]
+async fn strict_modes_override_legacy_flag_and_refuse_unusable_material() {
+    use crate::MySqlTlsMode;
+    let StoredConnection::MySQL(mut mysql) =
+        stored(Environment::Development, SafeMode::Inherit, false)
+    else {
+        unreachable!()
+    };
+    mysql.ssl = false;
+    mysql.options.mysql_tls = Some(MySqlTlsMode::Required);
+    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::Required));
+    let path = |name| crate::postgres::tls::testdata(name).to_string_lossy().into_owned();
+    mysql.options.ca_path = Some(path("ca.pem"));
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.mysql_tls = Some(MySqlTlsMode::VerifyCa);
+    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::VerifyCa));
+    mysql.options.client_cert = Some(path("client.pem"));
+    assert!(connect_options(&mysql).await.is_err());
+    mysql.options.client_key = Some(path("client-key.pem"));
+    mysql.options.mysql_tls = Some(MySqlTlsMode::VerifyIdentity);
+    assert!(matches!(connect_options(&mysql).await.unwrap().get_ssl_mode(), MySqlSslMode::VerifyIdentity));
 }
 
 #[test]
@@ -469,6 +493,7 @@ const ANY: MySqlRequestId = MySqlRequestId(0);
 
 fn mysql_form(host: &str, port: u16) -> DevelopmentMySqlConnection {
     DevelopmentMySqlConnection {
+        options: Default::default(),
         name: "Local MySQL".into(),
         host: host.into(),
         port,
@@ -537,6 +562,7 @@ async fn open_refuses_unknown_and_non_mysql_records_and_reports_refused_sockets(
         .save_development_engine_connection(
             None,
             DevelopmentEngineConnection::SQLite(crate::backend::DevelopmentSqliteConnection {
+                options: Default::default(),
                 name: "File".into(),
                 path: file.to_str().unwrap().into(),
                 environment: DevelopmentEnvironment::Development,

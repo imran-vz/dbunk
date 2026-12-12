@@ -25,7 +25,8 @@ use crate::{RedisCapabilities, RedisModuleInfo, RedisStoredConnection};
 pub async fn probe(connection: &RedisStoredConnection) -> Result<(u64, RedisCapabilities), String> {
     log::info!("probe: starting for connection_id={}", connection.id);
     let start = Instant::now();
-    let mut conn = connection::open_oneshot(connection).await?;
+    let tls = super::client::VerifiedTls::prepare(connection).await?;
+    let (mut conn, _driver) = connection::open_oneshot(connection, tls.as_ref()).await?;
 
     // PING first — the latency we report is the round-trip to PING,
     // not the whole capabilities pipeline.

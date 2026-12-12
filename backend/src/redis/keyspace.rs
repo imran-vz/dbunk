@@ -83,13 +83,9 @@ pub async fn open_session(
     close_session_internal(&payload.session_id);
     let mut stored = connection.clone();
     if let Some(db) = payload.db_number {
-        if db > 15 {
-            return Err(format!("Redis DB number must be 0–15 (got {db})"));
-        }
         stored.db_number = db;
     }
-    let client = redis::Client::open(crate::redis::url::build(&stored)?.url.as_str())
-        .map_err(connection::redis_err)?;
+    let client = crate::redis::client::open(&stored).await?;
     let mut conn = client
         .get_multiplexed_async_connection()
         .await

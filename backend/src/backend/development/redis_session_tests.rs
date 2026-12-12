@@ -29,16 +29,17 @@ fn keyspace_info_parses_totals_and_ignores_noise() {
 #[test]
 fn database_list_is_bounded_and_falls_back_without_config() {
     let keyspace = [(0, 12), (3, 4)];
-    let listed = databases(Some(64), &keyspace, 0);
+    let listed = databases(Some(1024), &keyspace, 0);
     assert_eq!(listed.len(), usize::from(REDIS_MAX_DATABASES));
     assert_eq!(listed[3], RedisDatabase { index: 3, keys: 4 });
     assert_eq!(listed[1].keys, 0);
+    assert_eq!(listed.last().unwrap().index, 255);
     // CONFIG GET refused: databases with keys plus the default one.
-    let indexes: Vec<u8> = databases(None, &keyspace, 5)
+    let indexes: Vec<u8> = databases(None, &keyspace, 200)
         .into_iter()
         .map(|db| db.index)
         .collect();
-    assert_eq!(indexes, vec![0, 3, 5]);
+    assert_eq!(indexes, vec![0, 3, 200]);
 }
 
 #[test]
@@ -369,6 +370,7 @@ async fn live_session_browses_runs_inspects_and_latches_loss() {
         .parse()
         .unwrap();
     let stored = RedisStoredConnection {
+        options: Default::default(),
         organization: Default::default(),
         id: "live".into(),
         name: "live".into(),
@@ -504,6 +506,7 @@ async fn saved_records_open_with_their_policy_and_fail_once() {
     };
     let form = |port: u16, read_only: bool| {
         DevelopmentEngineConnection::Redis(DevelopmentRedisConnection {
+            options: Default::default(),
             name: "Cache".into(),
             host: "127.0.0.1".into(),
             port,
@@ -538,6 +541,7 @@ async fn saved_records_open_with_their_policy_and_fail_once() {
     std::fs::write(&sqlite, []).unwrap();
     let other = save(DevelopmentEngineConnection::SQLite(
         DevelopmentSqliteConnection {
+            options: Default::default(),
             name: "File".into(),
             path: sqlite.to_str().unwrap().into(),
             environment: DevelopmentEnvironment::Development,

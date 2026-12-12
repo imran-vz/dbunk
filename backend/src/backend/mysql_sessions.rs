@@ -655,7 +655,7 @@ impl Registry {
 
 /// Connect options from a resolved record (secret set, route applied).
 /// Server session defaults (time zone, `sql_mode`) are left untouched.
-pub(super) fn connect_options(
+pub(super) async fn connect_options(
     connection: &crate::MySqlStoredConnection,
 ) -> Result<MySqlConnectOptions, String> {
     if connection.host.trim().is_empty() || connection.user.is_empty() {
@@ -670,18 +670,30 @@ pub(super) fn connect_options(
         })
         .username(&connection.user)
         .password(&connection.password)
-        // Same mapping as the dispatch DSN: negotiate when enabled.
-        .ssl_mode(if connection.ssl {
-            MySqlSslMode::Preferred
-        } else {
-            MySqlSslMode::Disabled
-        })
+        .ssl_mode(crate::dispatch::transport::mysql_mode(connection)?
+            .parse::<MySqlSslMode>().map_err(|error| error.to_string())?)
         .timezone(None)
         .pipes_as_concat(false)
         .no_engine_substitution(false)
         .statement_cache_capacity(32);
     if !connection.database.trim().is_empty() {
         options = options.database(&connection.database);
+    }
+    if crate::dispatch::transport::has_material(&connection.options) {
+        let files = connection.options.clone();
+        // Load once so cancellation and schema operations use exactly the
+        // identity selected when the session opened, even after file rotation.
+        return tokio::task::spawn_blocking(move || {
+            use crate::dispatch::transport::{read_certificates, read_pem};
+            if let Some(ca) = files.ca_path {
+                options = options.ssl_ca_from_pem(read_certificates(&ca)?);
+            }
+            if let (Some(cert), Some(key)) = (files.client_cert, files.client_key) {
+                options = options.ssl_client_cert_from_pem(read_certificates(&cert)?)
+                    .ssl_client_key_from_pem(read_pem(&key)?);
+            }
+            Ok(options)
+        }).await.map_err(|_| "Loading MySQL TLS material failed".to_string())?;
     }
     Ok(options)
 }
@@ -734,7 +746,9 @@ impl Backend {
                 let StoredConnection::MySQL(mysql) = &resolved else {
                     unreachable!("route keeps the engine");
                 };
-                let options = connect_options(mysql).map_err(MySqlSessionError::Unavailable)?;
+                let options = tokio::time::timeout_at(deadline, connect_options(mysql))
+                    .await.map_err(|_| unavailable("Loading MySQL options timed out"))?
+                    .map_err(MySqlSessionError::Unavailable)?;
                 let opened =
                     tokio::time::timeout_at(deadline, worker::connect(&options, mysql.read_only))
                         .await

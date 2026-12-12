@@ -7,7 +7,6 @@
 //! stored record and rendered per backend here, so a mode means the same
 //! thing everywhere and a new mode is a change to this file only.
 
-#[cfg(feature = "isolated-profile")]
 pub(crate) mod native;
 
 use std::path::{Path, PathBuf};
@@ -273,7 +272,7 @@ fn client_auth_error(tls: &ResolvedTls, error: RustlsError) -> TlsMaterialError 
     }
 }
 
-type ClientAuth = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+pub(crate) type ClientAuth = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
 fn load_client_auth(tls: &ResolvedTls) -> Result<Option<ClientAuth>, TlsMaterialError> {
     match (&tls.client_cert_path, &tls.client_key_path) {

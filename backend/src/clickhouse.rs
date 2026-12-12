@@ -31,13 +31,12 @@
 //!   than parameter binding).
 //! - [`parse_response`] decodes the `JSONCompact` envelope into the shared
 //!   `QueryResult` shape.
-//! - [`shared_client`] caches a `reqwest::Client` per process so TLS
-//!   handshakes amortize across the schema-explorer fan-out.
+//! - [`http`] configures TLS, SSH routing, authentication and pooling.
 
 pub(crate) mod bounded;
 pub(crate) mod catalog;
+mod http;
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::{
@@ -47,19 +46,6 @@ use crate::{
     SchemaForeignKey, SchemaRelationships, SchemaTableColumn, SchemaTableNode, StoredConnection,
     StructureCapabilities, TableStructure,
 };
-
-// ---------------------------------------------------------------------------
-// Shared HTTP client
-// ---------------------------------------------------------------------------
-
-/// Single `reqwest::Client` cached for the lifetime of the process. The
-/// client owns a connection pool and reusable TLS session cache, so the
-/// schema-explorer fan-out (which fires several queries back-to-back)
-/// avoids re-handshaking for every call.
-fn shared_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
-}
 
 // ---------------------------------------------------------------------------
 // URL + escaping helpers
@@ -114,9 +100,19 @@ fn url(connection: &StoredConnection) -> Result<reqwest::Url, String> {
         } else {
             ch.port
         };
-        format!("{}://{}:{}", scheme, ch.host, port)
+        if let Ok(ip) = ch.host.parse::<std::net::Ipv6Addr>() {
+            format!("{scheme}://[{ip}]:{port}")
+        } else {
+            format!("{scheme}://{}:{port}", ch.host)
+        }
     };
     let mut url = reqwest::Url::parse(&base).map_err(|error| error.to_string())?;
+    if ch.use_https && url.scheme() != "https" {
+        return Err("ClickHouse HTTPS cannot use an HTTP URL".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("Use a ClickHouse host without credentials, query parameters or a fragment".into());
+    }
     let path = if ch.url_path.trim().is_empty() {
         "/".to_string()
     } else if ch.url_path.starts_with('/') {
@@ -202,12 +198,8 @@ fn parse_response(payload: serde_json::Value, runtime_ms: u64) -> Result<QueryRe
 pub async fn run_query(connection: &StoredConnection, query: &str) -> Result<QueryResult, String> {
     let ch = as_ch(connection)?;
     let url = url(connection)?;
-    let client = shared_client();
     let start = Instant::now();
-    let mut request = client.post(url).body(query.to_string());
-    if !ch.user.is_empty() {
-        request = request.basic_auth(ch.user.clone(), Some(ch.password.clone()));
-    }
+    let request = http::request(ch, url).await?.body(query.to_owned());
     let response = request.send().await.map_err(|error| error.to_string())?;
     let status = response.status();
     let text = response.text().await.map_err(|error| error.to_string())?;
@@ -1275,6 +1267,7 @@ mod tests {
 
     fn ch_conn(host: &str, database: &str, port: u16) -> StoredConnection {
         StoredConnection::ClickHouse(ClickHouseStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "ch".into(),
             name: "ch".into(),
@@ -1351,6 +1344,38 @@ mod tests {
         let built = url(&connection).expect("url");
         assert_eq!(built.scheme(), "https");
         assert_eq!(built.port(), Some(8443));
+    }
+
+    #[test]
+    fn host_cannot_override_https_or_supply_an_extra_statement() {
+        let mut connection = ch_conn("http://ch.internal:8123", "", 0);
+        ch_mut(&mut connection).use_https = true;
+        assert!(url(&connection).is_err());
+        ch_mut(&mut connection).host = "https://ch.internal/?query=SELECT%201".into();
+        assert!(url(&connection).is_err());
+    }
+
+    #[tokio::test]
+    async fn client_auth_uses_the_remote_tls_name_and_never_falls_back_to_http() {
+        let mut connection = ch_conn("127.0.0.1", "", 38443);
+        let path = |name| crate::postgres::tls::testdata(name).to_string_lossy().into_owned();
+        let ch = ch_mut(&mut connection);
+        ch.options.tunnel_server_name = Some("ch.internal".into());
+        ch.options.ca_path = Some(path("ca.pem"));
+        ch.options.client_cert = Some(path("client.pem"));
+        ch.options.client_key = Some(path("client-key.pem"));
+        ch.user = "analyst".into();
+        assert!(http::request(as_ch(&connection).unwrap(), url(&connection).unwrap()).await.is_err());
+        ch_mut(&mut connection).use_https = true;
+        let request = http::request(as_ch(&connection).unwrap(), url(&connection).unwrap())
+            .await.unwrap().build().unwrap();
+        assert_eq!(request.url().host_str(), Some("ch.internal"));
+        assert_eq!(request.url().port(), Some(38443));
+        assert_eq!(request.headers()["X-ClickHouse-User"], "analyst");
+        assert_eq!(request.headers()["X-ClickHouse-SSL-Certificate-Auth"], "on");
+        assert!(!request.headers().contains_key("Authorization"));
+        ch_mut(&mut connection).options.tunnel_server_name = Some("192.0.2.1".into());
+        assert!(http::request(as_ch(&connection).unwrap(), url(&connection).unwrap()).await.is_err());
     }
 
     #[test]
@@ -1637,6 +1662,7 @@ mod seed_tests {
 
     fn ch_test_connection() -> StoredConnection {
         StoredConnection::ClickHouse(ClickHouseStoredConnection {
+            options: Default::default(),
             organization: Default::default(),
             id: "seed-ch-test".into(),
             name: "seed ch test".into(),

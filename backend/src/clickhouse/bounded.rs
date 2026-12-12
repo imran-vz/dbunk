@@ -133,14 +133,13 @@ pub(crate) async fn run(
             query_pairs.append_pair("query_id", id);
         }
     }
-    let mut request = super::shared_client()
-        .post(url)
-        .timeout(limits.timeout)
-        .body(query.to_owned());
-    if !ch.user.is_empty() {
-        request = request.basic_auth(ch.user.clone(), Some(ch.password.clone()));
-    }
     let started = Instant::now();
+    let request = tokio::time::timeout(limits.timeout, super::http::request(ch, url))
+        .await
+        .map_err(|_| ClickHouseError::new(ClickHouseErrorKind::Timeout, "Loading ClickHouse TLS files timed out"))?
+        .map_err(ClickHouseError::refused)?
+        .timeout(limits.timeout.saturating_sub(started.elapsed()))
+        .body(query.to_owned());
     let mut response = request.send().await.map_err(transport)?;
     let status = response.status();
     let written_rows = response

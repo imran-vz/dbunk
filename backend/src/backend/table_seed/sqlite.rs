@@ -5,8 +5,8 @@
 //!
 //! The transaction is `BEGIN IMMEDIATE`: it takes the database's write lock
 //! for the whole run, so no other connection can change the schema, the
-//! target or its parents until COMMIT. Unlike the interactive SQLite
-//! session (which matches the sqlite3 shell), foreign keys are enforced.
+//! target or its parents until COMMIT. Seeding always enforces foreign
+//! keys, even if an interactive session has them disabled.
 //! Only the `main` database is seeded; ATTACHed databases belong to a
 //! session, not to the stored connection.
 use super::engine::{
@@ -26,7 +26,6 @@ const MAX_KEYS: usize = 512;
 const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 const MAX_PARENT_ROWS: usize = 1000;
 const MAX_POOL_BYTES: usize = 4 * 1024 * 1024;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// VM instructions between cancellation checks.
 const PROGRESS_OPS: i32 = 1_000;
 
@@ -365,7 +364,7 @@ async fn connect(
         .filename(&stored.database)
         .create_if_missing(false)
         .read_only(stored.read_only)
-        .busy_timeout(BUSY_TIMEOUT)
+        .busy_timeout(crate::dispatch::transport::busy_timeout(&stored.options).map_err(|_| TableSeedError::UnsupportedTarget)?)
         .foreign_keys(true)
         .statement_cache_capacity(16);
     let mut connection = SqliteConnection::connect_with(&options)

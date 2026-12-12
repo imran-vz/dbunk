@@ -551,6 +551,27 @@ async fn dropping_a_session_interrupts_its_running_statement() {
 }
 
 #[tokio::test]
+async fn saved_pragmas_apply_before_the_first_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(&dir).await;
+    let settings = crate::AdapterOptions {
+        busy_timeout_ms: Some(37),
+        foreign_keys: Some(true),
+        ..Default::default()
+    };
+    let session = SqliteSession::open_with_options(
+        config(&path, policy(Environment::Development, SafeMode::Inherit, false)),
+        &settings,
+    ).await.unwrap();
+    let error = session.execute(session.ticket(), "INSERT INTO books (author_id) VALUES (99)".into(), false)
+        .await.unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+    let (sets, _) = completed(run(&session, "PRAGMA busy_timeout").await);
+    assert_eq!(sets[0].rows[0][0].as_deref(), Some("37"));
+    session.close(DEADLINE).await.unwrap();
+}
+
+#[tokio::test]
 async fn foreign_keys_are_off_like_the_sqlite_shell() {
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(&dir).await;

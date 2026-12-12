@@ -4,7 +4,7 @@
 use super::*;
 use std::io::Read;
 const MAX_PEM_BYTES: usize = 1024 * 1024;
-fn read_regular(path: &Path) -> Result<Vec<u8>, TlsMaterialError> {
+pub(crate) fn read_regular(path: &Path) -> Result<Vec<u8>, TlsMaterialError> {
     let error = || TlsMaterialError::Unreadable {
         path: display_path(path),
         detail: "Native TLS material must be a readable regular file of at most 1 MiB".into(),
@@ -36,6 +36,15 @@ pub(crate) fn client_config(
     if tls.mode == PgTlsMode::Disable {
         return Ok(None);
     }
+    let (auth, roots) = material(tls)?;
+    config_from_parts(tls, auth, roots)
+}
+
+type Material = (Option<ClientAuth>, Option<Arc<RootCertStore>>);
+
+/// Shared trust roots and client identity for drivers with their own
+/// server-name verification policy.
+pub(crate) fn material(tls: &ResolvedTls) -> Result<Material, TlsMaterialError> {
     let auth = match (&tls.client_cert_path, &tls.client_key_path) {
         (None, None) => None,
         (Some(cert), Some(key)) => Some((
@@ -69,7 +78,7 @@ pub(crate) fn client_config(
     } else {
         None
     };
-    config_from_parts(tls, auth, roots)
+    Ok((auth, roots))
 }
 #[cfg(test)]
 mod tests {

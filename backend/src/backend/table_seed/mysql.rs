@@ -384,7 +384,8 @@ async fn route(
     let crate::StoredConnection::MySQL(resolved) = &resolved else {
         return Err(TableSeedError::UnsupportedTarget.into());
     };
-    let options = crate::backend::mysql_sessions::connect_options(resolved)
+    let options = tokio::time::timeout_at(deadline, crate::backend::mysql_sessions::connect_options(resolved))
+        .await.map_err(|_| TableSeedError::Timeout)?
         .map_err(|_| TableSeedError::UnsupportedTarget)?;
     Ok((route, options))
 }
