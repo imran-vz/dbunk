@@ -192,17 +192,22 @@ impl Form {
             });
         let focused = self.focused_field == Some(field.key);
         let has_action = action.is_some();
-        Some(ui::labelled(
-            field.label,
-            ui::input_well(error.is_some(), focused)
-                .when(tall, |frame| {
-                    frame.h(px(96.)).items_start().py(px(style::S3))
-                })
-                .when(has_action, |frame| frame.pr(px(style::S1)))
-                .child(div().flex_1().min_w_0().child(field.accessible.clone()))
-                .children(action),
-            note,
-        ))
+        let editor = field.editor.clone();
+        Some(
+            ui::labelled(
+                field.label,
+                ui::input_well(error.is_some(), focused)
+                    .when(tall, |frame| {
+                        frame.h(px(96.)).items_start().py(px(style::S3))
+                    })
+                    .when(has_action, |frame| frame.pr(px(style::S1)))
+                    .child(div().flex_1().min_w_0().child(field.accessible.clone()))
+                    .children(action),
+                note,
+            )
+            .relative()
+            .child(self.navigation.target(move |cx| editor.focus_handle(cx))),
+        )
     }
 
     fn heading(&self) -> (SharedString, Option<SharedString>) {
@@ -439,7 +444,6 @@ impl Form {
             .entry(format!("mode-{mode:?}"))
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        self.visible_controls.push(focus.clone());
         let enabled = !self.busy;
         let weak = cx.weak_entity();
         ui::press(ui::choice_card(
@@ -453,6 +457,10 @@ impl Form {
         .track_focus(&focus)
         .tab_index(0)
         .tab_stop(enabled)
+        .when(enabled, |card| {
+            card.relative()
+                .child(self.navigation.target(move |_| focus.clone()))
+        })
         .a11y_synthetic_children(move |builder| {
             builder.parent_node().set_toggled(Toggled::from(selected));
         })
@@ -724,7 +732,7 @@ impl Form {
         }
 
         let driver_fields: &[&str] = match engine {
-            Engine::Postgres => &engine::POSTGRES_ONLY,
+            Engine::Postgres => engine::POSTGRES_ONLY,
             Engine::Sqlite => &[
                 "busy-timeout",
                 "sqlite-cache",
@@ -1115,6 +1123,8 @@ impl Form {
                     .role(Role::Button)
                     .aria_label("Close")
                     .track_focus(&focus)
+                    .relative()
+                    .child(self.navigation.target(move |_| focus.clone()))
                     .tab_index(0)
                     .flex_none()
                     .size(px(style::CONTROL))
@@ -1174,7 +1184,6 @@ impl Form {
 
 impl Render for Form {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.visible_controls.clear();
         self.focused_field = self
             .fields
             .iter()
@@ -1287,6 +1296,7 @@ impl Render for Form {
                 // Titlebar strip: keeps the window movable clear of the
                 // traffic lights.
                 div()
+                    .on_children_prepainted(self.navigation.begin())
                     .id("form-titlebar")
                     .flex_none()
                     .h(px(style::BAR))
@@ -1300,7 +1310,9 @@ impl Render for Form {
             )
             .child(
                 div()
+                    .on_children_prepainted(self.navigation.end_scroll_region())
                     .id("form-scroll")
+                    .track_scroll(&self.navigation.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()

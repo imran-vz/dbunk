@@ -237,6 +237,12 @@ async fn diagnose_startup(
     probe: &mut Probe<'_>,
     report: &mut Report,
 ) -> Result<Option<Started>, String> {
+    let prepare = |socket: &connect_spec::Socket| {
+        socket
+            .prepare(spec)
+            .map_err(|_| "Could not configure the PostgreSQL socket".to_string())
+    };
+    prepare(&stream)?;
     let mut transport = spec.tls.clone();
     if transport.mode == PgTlsMode::Allow {
         let started = Instant::now();
@@ -251,6 +257,7 @@ async fn diagnose_startup(
             }
             Ok(allow::Attempt::Require(retry)) => {
                 transport.mode = PgTlsMode::Require;
+                prepare(&retry)?;
                 stream = retry;
             }
             Ok(allow::Attempt::Failed) => return Ok(None),

@@ -94,6 +94,12 @@ pub struct DevelopmentDriverOptions {
     pub idle_in_transaction_timeout_ms: Option<u32>,
     pub connect_timeout_ms: Option<u32>,
     pub keepalive_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalives: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_interval_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_count: Option<u32>,
     pub default_search_path: Option<Vec<String>>,
     pub default_role: Option<String>,
 }
@@ -888,7 +894,9 @@ async fn prepare_engine_probe(
 fn probe_limit(connection: &StoredConnection, health: bool) -> std::time::Duration {
     use std::time::Duration;
     let ms = match connection {
-        StoredConnection::PostgreSQL(c) => c.driver_options.as_ref().and_then(|o| o.connect_timeout_ms),
+        StoredConnection::PostgreSQL(c) => {
+            c.driver_options.as_ref().and_then(|o| o.connect_timeout_ms)
+        }
         StoredConnection::MySQL(c) => c.options.mysql_connect_timeout_ms,
         StoredConnection::SqlServer(c) => c.options.sql_connect_timeout_ms,
         StoredConnection::ClickHouse(c) => c.options.clickhouse_connect_timeout_ms,
@@ -1212,6 +1220,9 @@ impl DevelopmentPostgresConnection {
                 idle_in_transaction_timeout_ms: options.idle_in_transaction_timeout_ms,
                 connect_timeout_ms: options.connect_timeout_ms,
                 keepalive_seconds: options.keepalive_seconds,
+                keepalives: options.keepalives,
+                keepalive_interval_seconds: options.keepalive_interval_seconds,
+                keepalive_count: options.keepalive_count,
                 default_search_path: options.default_search_path,
                 default_role: options.default_role,
             },
@@ -1302,6 +1313,9 @@ impl DevelopmentPostgresConnection {
                 idle_in_transaction_timeout_ms: self.driver_options.idle_in_transaction_timeout_ms,
                 connect_timeout_ms: self.driver_options.connect_timeout_ms,
                 keepalive_seconds: self.driver_options.keepalive_seconds,
+                keepalives: self.driver_options.keepalives,
+                keepalive_interval_seconds: self.driver_options.keepalive_interval_seconds,
+                keepalive_count: self.driver_options.keepalive_count,
                 default_search_path: self.driver_options.default_search_path,
                 default_role: self.driver_options.default_role,
             }),

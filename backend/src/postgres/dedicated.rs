@@ -453,7 +453,7 @@ async fn authenticate_once(
     let client_cert = selected.tls.client_auth_configured();
     let reported = ReportedParameters::new();
     let peer = socket
-        .prepare(selected.keepalive)
+        .prepare(selected)
         .map_err(|_| DedicatedError::ConnectionLost)?;
     let mut config = selected.tokio_config();
     let mode = match selected.tls.mode {

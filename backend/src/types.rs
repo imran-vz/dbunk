@@ -1000,6 +1000,12 @@ pub(crate) struct PgDriverOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalives: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_interval_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_search_path: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_role: Option<String>,

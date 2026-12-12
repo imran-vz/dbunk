@@ -30,7 +30,7 @@ const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Build `PgConnectOptions` from the shared connect spec (ADR-0006).
 ///
 /// Two knobs the dedicated driver honours are *not* applied here because
-/// SQLx 0.8 has no setter for them: TCP keepalive (`keepalive_seconds`)
+/// SQLx 0.8 has no setter for them: TCP keepalive settings
 /// and a distinct TLS name. Unsupported identity settings are refused
 /// before consulting the pool cache.
 fn build_connect_options(spec: &ResolvedPostgresConnectSpec) -> PgConnectOptions {

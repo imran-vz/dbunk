@@ -35,6 +35,9 @@ pub struct ParsedPostgresUri {
     pub application_name: Option<String>,
     pub connect_timeout_ms: Option<u32>,
     pub keepalive_seconds: Option<u32>,
+    pub keepalives: Option<bool>,
+    pub keepalive_interval_seconds: Option<u32>,
+    pub keepalive_count: Option<u32>,
     /// Logical TLS identity when hostaddr selects a numeric transport peer.
     pub server_name: Option<String>,
     /// Ordered unique decoded names only. Ignored values are never returned.
@@ -184,6 +187,9 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
     let mut hostaddr = None;
     let mut query_port = None;
     let mut keepalive_seconds = None;
+    let mut keepalives = None;
+    let mut keepalive_interval_seconds = None;
+    let mut keepalive_count = None;
     let mut first_sslmode = None;
     let mut system_roots = false;
     let mut fallback_name = None;
@@ -256,13 +262,27 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
                 set_unique(&mut query_port, value.into_owned())?;
                 continue;
             }
-            "keepalives_idle" => {
+            "keepalives" => {
+                let active = match value.as_ref() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(UriError::InvalidDriverOption),
+                };
+                set_unique(&mut keepalives, active)?;
+                continue;
+            }
+            "keepalives_idle" | "keepalives_interval" | "keepalives_count" => {
                 let seconds = value
                     .parse::<u32>()
                     .ok()
                     .filter(|s| *s > 0)
                     .ok_or(UriError::InvalidDriverOption)?;
-                set_unique(&mut keepalive_seconds, seconds)?;
+                let slot = match name.as_ref() {
+                    "keepalives_interval" => &mut keepalive_interval_seconds,
+                    "keepalives_count" => &mut keepalive_count,
+                    _ => &mut keepalive_seconds,
+                };
+                set_unique(slot, seconds)?;
                 continue;
             }
             "target_session_attrs" => {
@@ -404,6 +424,13 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         load_balance_hosts.as_deref(),
     )
     .map_err(|_| UriError::InvalidDriverOption)?;
+    crate::postgres::connect_spec::validate_keepalives(
+        keepalives,
+        keepalive_seconds,
+        keepalive_interval_seconds,
+        keepalive_count,
+    )
+    .map_err(|_| UriError::InvalidDriverOption)?;
     Ok(ParsedPostgresUri {
         target_session_attrs,
         load_balance_hosts,
@@ -417,6 +444,9 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         host,
         server_name,
         keepalive_seconds,
+        keepalives,
+        keepalive_interval_seconds,
+        keepalive_count,
         port,
         user,
         database,
@@ -602,6 +632,22 @@ pub fn build_postgres_uri(
         .map(|ms| ms / 1000);
     if let Some(seconds) = seconds {
         option("connect_timeout", &seconds.to_string());
+    }
+    crate::postgres::connect_spec::validate_keepalives(
+        options.keepalives,
+        options.keepalive_seconds,
+        options.keepalive_interval_seconds,
+        options.keepalive_count,
+    )
+    .map_err(|_| UriError::InvalidDriverOption)?;
+    if let Some(active) = options.keepalives {
+        option("keepalives", if active { "1" } else { "0" });
+    }
+    if let Some(interval) = options.keepalive_interval_seconds {
+        option("keepalives_interval", &interval.to_string());
+    }
+    if let Some(count) = options.keepalive_count {
+        option("keepalives_count", &count.to_string());
     }
     if let Some(seconds) = options.keepalive_seconds.filter(|s| *s > 0) {
         option("keepalives_idle", &seconds.to_string());

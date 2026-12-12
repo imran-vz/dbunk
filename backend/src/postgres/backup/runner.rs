@@ -715,6 +715,19 @@ async fn connection_command(
         conninfo.push_str(" target_session_attrs=");
         conninfo.push_str(target);
     }
+    if let Some(enabled) = spec.driver_options.keepalives {
+        conninfo.push_str(if enabled {
+            " keepalives=1"
+        } else {
+            " keepalives=0"
+        });
+    }
+    if let Some(interval) = spec.driver_options.keepalive_interval_seconds {
+        conninfo.push_str(&format!(" keepalives_interval={interval}"));
+    }
+    if let Some(count) = spec.driver_options.keepalive_count {
+        conninfo.push_str(&format!(" keepalives_count={count}"));
+    }
     if let Some(idle) = spec.keepalive {
         conninfo.push_str(&format!(" keepalives_idle={}", idle.as_secs()));
     }

@@ -404,7 +404,7 @@ impl Toggles {
     }
 }
 
-pub(super) const POSTGRES_ONLY: [&str; 18] = [
+pub(super) const POSTGRES_ONLY: &[&str] = &[
     "pg-kerberos",
     "pg-passfile",
     "pg-hosts",
@@ -421,6 +421,9 @@ pub(super) const POSTGRES_ONLY: [&str; 18] = [
     "idle-timeout",
     "connect-timeout",
     "keepalive",
+    "pg-keepalives",
+    "pg-keepalive-interval",
+    "pg-keepalive-count",
     "search-path",
     "role",
 ];

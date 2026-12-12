@@ -412,6 +412,12 @@ fn jdbc_option(options: &mut Parameters, key: &str, value: String) -> Result<(),
         "ApplicationName" => "application_name",
         "channelBinding" => "channel_binding",
         "connectTimeout" => "connect_timeout",
+        "tcpKeepAlive" => {
+            return options.put(
+                "keepalives",
+                if boolean(&value)? { "1" } else { "0" }.into(),
+            )
+        }
         "sslNegotiation" => "sslnegotiation",
         // dbunk import aliases. JDBC protocolVersion selects the PostgreSQL
         // wire protocol and must never be interpreted as a TLS constraint.

@@ -67,6 +67,9 @@ pub(super) fn connection(engine: Engine, value: impl Fn(&str) -> String) -> Erro
             "idle-timeout",
             "connect-timeout",
             "keepalive",
+            "pg-keepalives",
+            "pg-keepalive-interval",
+            "pg-keepalive-count",
         ] {
             let text = trimmed(key);
             if !text.is_empty() && text.parse::<u32>().is_err() {

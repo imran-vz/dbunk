@@ -951,6 +951,35 @@ fn jdbc_quoted_schema_names_and_explicit_sslmode_keep_their_meaning() {
 }
 
 #[test]
+fn keepalives_round_trip_without_implicitly_disabling_timers() {
+    let mut profile = input();
+    profile.driver_options =
+        imported("host=h keepalives=1 keepalives_idle=13 keepalives_interval=7 keepalives_count=4")
+            .driver_options;
+    let uri = build_postgres_uri(&profile).unwrap();
+    assert!(!uri.omissions.driver_options);
+    let parsed = parse_postgres_uri(&uri.uri).unwrap();
+    assert_eq!(parsed.keepalives, Some(true));
+    assert_eq!(parsed.keepalive_seconds, Some(13));
+    assert_eq!(parsed.keepalive_interval_seconds, Some(7));
+    assert_eq!(parsed.keepalive_count, Some(4));
+    for text in [
+        "postgresql://h/db?keepalives=0",
+        "jdbc:postgresql://h/db?tcpKeepAlive=false",
+    ] {
+        assert_eq!(imported(text).driver_options.keepalives, Some(false));
+    }
+    for text in [
+        "host=h keepalives=0 keepalives_interval=3",
+        "postgresql://h/db?keepalives_count=0",
+        "host=h keepalives_count=4294967295",
+        "postgresql://h/db?keepalives_interval=1&keepalives_interval=2",
+    ] {
+        assert!(parse_postgres_connection(text).is_err());
+    }
+}
+
+#[test]
 fn unsafe_or_lossy_startup_options_are_rejected_without_echoing_secrets() {
     for text in [
         "host=h options='-c role=SECRET'",

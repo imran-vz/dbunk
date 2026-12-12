@@ -136,6 +136,8 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
             | "fallback_application_name"
             | "connect_timeout"
             | "keepalives_idle"
+            | "keepalives_count"
+            | "keepalives_interval"
             | "keepalives"
             | "options",
             _,
@@ -467,11 +469,24 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
                 .ok_or_else(|| "PostgreSQL timeout is too large".to_string())
         })
         .transpose()?;
-    if let Some(active) = get("keepalives") {
-        if active != "1" || get("keepalives_idle").is_none() {
-            return Err("Specify keepalives=1 with a positive keepalives_idle interval".into());
-        }
-    }
+    let keepalives = match get("keepalives") {
+        None => None,
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => return Err("Use 0 or 1 for keepalives".into()),
+    };
+    let keepalive_seconds = get("keepalives_idle").map(seconds).transpose()?;
+    let keepalive_interval_seconds = get("keepalives_interval").map(seconds).transpose()?;
+    let keepalive_count = get("keepalives_count")
+        .map(str::parse::<u32>)
+        .transpose()
+        .map_err(|_| "Use a whole number for keepalives_count")?;
+    crate::postgres::connect_spec::validate_keepalives(
+        keepalives,
+        keepalive_seconds,
+        keepalive_interval_seconds,
+        keepalive_count,
+    )?;
     let mut parsed = ParsedPostgresService {
         tls_defaulted: get("sslmode").is_none()
             && get("requiressl").is_none()
@@ -495,7 +510,10 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             ssl_max_protocol_version: ssl_max_protocol_version.map(str::to_owned),
             application_name: get("application_name").map(str::to_owned),
             connect_timeout_ms,
-            keepalive_seconds: get("keepalives_idle").map(seconds).transpose()?,
+            keepalives,
+            keepalive_seconds,
+            keepalive_interval_seconds,
+            keepalive_count,
             ..Default::default()
         },
     };

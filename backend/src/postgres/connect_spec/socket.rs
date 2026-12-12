@@ -70,13 +70,31 @@ impl Socket {
         }
     }
 
-    pub(crate) fn prepare(&self, keepalive: Option<Duration>) -> io::Result<Peer> {
+    pub(crate) fn prepare(&self, spec: &super::ResolvedPostgresConnectSpec) -> io::Result<Peer> {
         match self {
             Self::Tcp(socket) => {
                 socket.set_nodelay(true)?;
-                if let Some(idle) = keepalive {
-                    socket2::SockRef::from(socket)
-                        .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
+                // connect_raw receives an already connected stream and does
+                // not apply tokio-postgres's socket configuration itself.
+                let options = &spec.driver_options;
+                let tcp = socket2::SockRef::from(socket);
+                if spec.keepalive.is_some()
+                    || options.keepalive_interval_seconds.is_some()
+                    || options.keepalive_count.is_some()
+                {
+                    let mut settings = socket2::TcpKeepalive::new();
+                    if let Some(idle) = spec.keepalive {
+                        settings = settings.with_time(idle);
+                    }
+                    if let Some(seconds) = options.keepalive_interval_seconds {
+                        settings = settings.with_interval(Duration::from_secs(seconds.into()));
+                    }
+                    if let Some(count) = options.keepalive_count {
+                        settings = settings.with_retries(count);
+                    }
+                    tcp.set_tcp_keepalive(&settings)?;
+                } else if let Some(enabled) = options.keepalives {
+                    tcp.set_keepalive(enabled)?;
                 }
                 Ok(Peer::Tcp(socket.peer_addr()?))
             }

@@ -20,6 +20,7 @@ mod bastions;
 mod diagnosis;
 mod engine;
 mod engine_view;
+mod navigation;
 mod render;
 mod tunnel;
 mod uri;
@@ -92,7 +93,7 @@ pub struct Form {
     kind: Kind,
     fields: Vec<Field>,
     controls: HashMap<String, FocusHandle>,
-    visible_controls: Vec<FocusHandle>,
+    navigation: navigation::Navigation,
     mode: DevelopmentStorageMode,
     environment: DevelopmentEnvironment,
     safe: DevelopmentSafeMode,
@@ -133,7 +134,7 @@ impl Form {
                 ("Submit".into(), cx.focus_handle()),
                 ("Recover credentials".into(), cx.focus_handle()),
             ]),
-            visible_controls: Vec::new(),
+            navigation: navigation::Navigation::default(),
             mode: DevelopmentStorageMode::PlainSqlite,
             environment: DevelopmentEnvironment::Development,
             safe: DevelopmentSafeMode::Protected,
@@ -612,8 +613,23 @@ impl Form {
                 number(data.driver_options.connect_timeout_ms),
             ),
             (
+                "pg-keepalives",
+                "TCP keepalives (1 or 0)",
+                number(data.driver_options.keepalives.map(u32::from)),
+            ),
+            (
+                "pg-keepalive-interval",
+                "Keepalive interval (seconds)",
+                number(data.driver_options.keepalive_interval_seconds),
+            ),
+            (
+                "pg-keepalive-count",
+                "Keepalive probes",
+                number(data.driver_options.keepalive_count),
+            ),
+            (
                 "keepalive",
-                "Keepalive (seconds)",
+                "Keepalive idle (seconds)",
                 number(data.driver_options.keepalive_seconds),
             ),
             (
@@ -825,6 +841,14 @@ impl Form {
                 idle_in_transaction_timeout_ms: numeric("idle-timeout")?,
                 connect_timeout_ms: numeric("connect-timeout")?,
                 keepalive_seconds: numeric("keepalive")?,
+                keepalives: match numeric("pg-keepalives")? {
+                    Some(0) => Some(false),
+                    Some(1) => Some(true),
+                    None => None,
+                    _ => return Err("Use 1 or 0 for TCP keepalives".into()),
+                },
+                keepalive_interval_seconds: numeric("pg-keepalive-interval")?,
+                keepalive_count: numeric("pg-keepalive-count")?,
                 default_search_path: optional("search-path").map(|value| {
                     value
                         .split(',')
@@ -1533,7 +1557,6 @@ impl Form {
             .entry(key.clone())
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        self.visible_controls.push(focus.clone());
         let enabled = !self.busy
             || (matches!(action, FormAction::Cancel)
                 && self
@@ -1584,6 +1607,11 @@ impl Form {
             .track_focus(&focus)
             .tab_index(0)
             .tab_stop(enabled)
+            .when(enabled, |button| {
+                button
+                    .relative()
+                    .child(self.navigation.target(move |_| focus.clone()))
+            })
             .a11y_synthetic_children(move |builder| {
                 if choice || toggle {
                     builder.parent_node().set_toggled(Toggled::from(selected));
@@ -1617,25 +1645,23 @@ impl Form {
             self.activate(FormAction::Cancel, window, cx);
             cx.stop_propagation();
         }
-        if event.keystroke.key == "tab" {
-            let handles: Vec<_> = self
+        if event.keystroke.key == "enter"
+            && !event.keystroke.modifiers.modified()
+            && !self.confirm_reset
+            && (matches!(&self.kind, Kind::OpenTable | Kind::Rename)
+                || matches!(&self.kind, Kind::Credentials(s) if s.state == DevelopmentCredentialState::NeedsUnlock))
+            && self
                 .fields
                 .iter()
-                .filter(|field| self.field_visible(field.key))
-                .map(|field| field.editor.focus_handle(cx))
-                .chain(self.visible_controls.iter().cloned())
-                .collect();
-            if !handles.is_empty() {
-                let current = handles.iter().position(|handle| handle.is_focused(window));
-                let next = if event.keystroke.modifiers.shift {
-                    current.map_or(handles.len() - 1, |i| {
-                        (i + handles.len() - 1) % handles.len()
-                    })
-                } else {
-                    current.map_or(0, |i| (i + 1) % handles.len())
-                };
-                window.focus(&handles[next], cx);
-            }
+                .any(|field| field.editor.focus_handle(cx).is_focused(window))
+        {
+            self.activate(FormAction::Submit, window, cx);
+            cx.stop_propagation();
+        }
+        if event.keystroke.key == "tab" {
+            self.navigation
+                .advance(event.keystroke.modifiers.shift, window, cx);
+            cx.notify();
             cx.stop_propagation();
         }
     }

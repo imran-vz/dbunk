@@ -549,6 +549,10 @@ async fn main() -> Result<(), String> {
         if kind == "postgres-direct" {
             extra["driverOptions"]["sslNegotiation"] = json!("direct");
         }
+        extra["driverOptions"]["keepalives"] = json!(true);
+        extra["driverOptions"]["keepaliveSeconds"] = json!(17);
+        extra["driverOptions"]["keepaliveIntervalSeconds"] = json!(7);
+        extra["driverOptions"]["keepaliveCount"] = json!(4);
         extra["driverOptions"]["sslMinProtocolVersion"] = json!("TLSv1.3");
         extra["driverOptions"]["sslMaxProtocolVersion"] = json!("TLSv1.3");
         extra["driverOptions"]["channelBinding"] = json!("require");
@@ -793,6 +797,32 @@ async fn main() -> Result<(), String> {
                 .open_mysql_session(id_conn.clone())
                 .await
                 .map_err(|e| format!("{e:?}"))?;
+            if matches!(kind.as_str(), "mysql" | "mariadb" | "mysql-verified") {
+                use mysql_sessions::{MySqlCancel, MySqlSessionError};
+                use std::time::Duration;
+                for sql in [
+                    "SELECT SLEEP(8)",
+                    "SELECT 1 FROM (SELECT 1) AS t WHERE SLEEP(8) = 0",
+                ] {
+                    let request = session.request_id();
+                    let attempt = async {
+                        let query = session.query(sql.into(), None, true, request);
+                        let cancel = async {
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            backend.cancel_mysql_query(&session, request).await
+                        };
+                        tokio::join!(query, cancel)
+                    };
+                    let (result, stopped) = tokio::time::timeout(Duration::from_secs(4), attempt)
+                        .await
+                        .map_err(|_| "MySQL command did not stop")?;
+                    assert_eq!(stopped?, MySqlCancel::Interrupted);
+                    assert!(
+                        matches!(result, Err(MySqlSessionError::Cancelled)),
+                        "SLEEP outcome {result:?}"
+                    );
+                }
+            }
             let rows = session
                 .query(
                     "SELECT 42, NULL, @@session.innodb_lock_wait_timeout".into(),
@@ -1261,7 +1291,34 @@ async fn main() -> Result<(), String> {
                 }
                 assert_eq!(state[6].as_deref(), Some("3"));
                 assert_eq!(state[7].as_deref(), Some("77"));
+                let dense = "SELECT uniqHLL12State(number), uniqCombinedState(12)(number), uniqCombined64State(12)(number), uniqCombinedState(12)(toString(number)), argMinState(toString(number),number), argMaxState(number,toString(number)), toUInt8(91) FROM numbers(1024)";
+                let medium = "SELECT uniqCombinedState(number),uniqCombined64State(number),toUInt8(91) FROM numbers(25)";
+                for (sql, key, length, fields) in
+                    [(dense, "ranks", 4096, 4), (medium, "hashes", 25, 2)]
+                {
+                    let ClickHouseQueryOutcome::Rows(states) = session
+                        .query(sql, true, &id())
+                        .await
+                        .map_err(|e| format!("Distinct aggregate decoding: {}", e.message))?
+                    else {
+                        return Err("Missing distinct aggregate states".into());
+                    };
+                    let row = &states.rows[0];
+                    let decode = |i: usize| {
+                        serde_json::from_str::<serde_json::Value>(row[i].as_deref().unwrap())
+                            .unwrap()
+                    };
+                    for column in 0..fields {
+                        assert_eq!(decode(column)[key].as_array().unwrap().len(), length);
+                    }
+                    if sql == dense {
+                        assert_eq!(decode(4), json!({"argMin":"0","min":0}));
+                        assert_eq!(decode(5), json!({"argMax":999,"max":"999"}));
+                    }
+                    assert_eq!(row.last().unwrap().as_deref(), Some("91"));
+                }
                 for (sql,keys) in [
+                    ("SELECT uniqHLL12State(number), uniqHLL12State(toString(number)), uniqCombinedState(number), uniqCombined64State(number), toUInt8(91) FROM numbers(3)", &["keys","hashes","hashes","hashes"][..]),
                     ("SELECT quantileState(0.5)(number), groupArraySampleState(2)(number), toUInt8(91) FROM numbers(3)",&["samples","groupArraySample"][..]),
                     ("SELECT uniqExactState(number), uniqExactState(toString(number)), uniqState(number), groupUniqArrayState(number), quantileExactState(0.5)(number), quantileTDigestState(0.5)(number), groupArrayLastState(2)(number), toUInt8(91) FROM numbers(3)",
                      &["uniqExact","uniqExactHashes","hashes","groupUniqArray","samples","centroids","groupArrayLast"][..]),
@@ -2289,6 +2346,44 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
     )
     .await
     .is_err());
+    let pipeline = "FT.AGGREGATE products @title:$term TIMEOUT 2000 GROUPBY 0 REDUCE COUNT 0 AS n REDUCE SUM 1 @score AS points LIMIT 0 1 PARAMS 2 term red DIALECT 2";
+    let summary = command(session, &pipeline.split_whitespace().collect::<Vec<_>>()).await?;
+    let RedisValue::Array(rows) = summary else {
+        return Err("Expected grouped Redis results".into());
+    };
+    let [RedisValue::Array(row)] = rows.as_slice() else {
+        return Err(format!("Unexpected Redis groups {rows:?}"));
+    };
+    for (name, expected) in [("n", "2"), ("points", "3")] {
+        assert!(
+            row.as_chunks::<2>().0.iter().any(|pair| *pair
+                == [
+                    RedisValue::Text(name.into()),
+                    RedisValue::Text(expected.into())
+                ]),
+            "Unexpected summary {row:?}"
+        );
+    }
+    command(session, &["FT.SUGADD", "products-autocomplete", "red", "1"]).await?;
+    assert_eq!(
+        command(session, &["FT.SUGLEN", "products-autocomplete"]).await?,
+        RedisValue::Int(1)
+    );
+    let suggestions = command(
+        session,
+        &[
+            "FT.SUGGET",
+            "products-autocomplete",
+            "re",
+            "WITHSCORES",
+            "MAX",
+            "3",
+        ],
+    )
+    .await?;
+    assert!(
+        matches!(suggestions, RedisValue::Array(ref words) if words.first() == Some(&RedisValue::Text("red".into())))
+    );
     async fn document(session: &RedisSession) -> Result<RedisJsonDocument, String> {
         let inspection = session
             .inspect(0, "profile".into())
@@ -2300,6 +2395,9 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         }
     }
     command(session, &["JSON.SET", "profile", "$", r#"{"name":"one"}"#]).await?;
+    assert!(
+        matches!(command(session,&["JSON.DEBUG", "MEMORY", "profile"]).await?, RedisValue::Int(bytes) if bytes > 0)
+    );
     command(session, &["PEXPIRE", "profile", "120000"]).await?;
     let expires = command(session, &["PEXPIRETIME", "profile"]).await?;
     assert!(matches!(expires,RedisValue::Int(t) if t>0));

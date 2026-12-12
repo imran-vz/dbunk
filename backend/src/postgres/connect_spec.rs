@@ -87,7 +87,39 @@ pub(crate) fn validate_protocol_versions(
     Ok(())
 }
 
+pub(crate) fn validate_keepalives(
+    enabled: Option<bool>,
+    idle: Option<u32>,
+    interval: Option<u32>,
+    count: Option<u32>,
+) -> Result<(), String> {
+    if enabled == Some(false)
+        && (idle.is_some_and(|s| s > 0) || interval.is_some() || count.is_some())
+    {
+        return Err("Remove TCP keepalive settings when keepalives are disabled".into());
+    }
+    if interval == Some(0)
+        || count == Some(0)
+        || [idle, interval, count]
+            .into_iter()
+            .flatten()
+            .any(|n| n > i32::MAX as u32)
+    {
+        return Err(
+            "Use positive TCP keepalive intervals and probe counts within the socket integer range"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), String> {
+    validate_keepalives(
+        options.keepalives,
+        options.keepalive_seconds,
+        options.keepalive_interval_seconds,
+        options.keepalive_count,
+    )?;
     if let Some(path) = options.passfile.as_deref() {
         validate_passfile_path(path)?;
         if options.kerberos_service.is_some() {
@@ -460,8 +492,17 @@ impl ResolvedPostgresConnectSpec {
         if !self.password.is_empty() {
             config.password(&self.password);
         }
+        if let Some(enabled) = self.driver_options.keepalives {
+            config.keepalives(enabled);
+        }
         if let Some(idle) = self.keepalive {
-            config.keepalives(true).keepalives_idle(idle);
+            config.keepalives_idle(idle);
+        }
+        if let Some(seconds) = self.driver_options.keepalive_interval_seconds {
+            config.keepalives_interval(Duration::from_secs(seconds.into()));
+        }
+        if let Some(count) = self.driver_options.keepalive_count {
+            config.keepalives_retries(count);
         }
         config
     }
@@ -587,6 +628,42 @@ mod tests {
         let config = spec.tokio_config();
         assert!(config.get_keepalives());
         assert_eq!(config.get_keepalives_idle(), Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn tcp_keepalives_apply_to_the_connected_socket_and_can_be_disabled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let socket = Socket::Tcp(stream);
+        let mut spec =
+            ResolvedPostgresConnectSpec::from_postgres(&connection(Some(PgDriverOptions {
+                keepalives: Some(true),
+                keepalive_seconds: Some(17),
+                keepalive_interval_seconds: Some(7),
+                keepalive_count: Some(4),
+                ..Default::default()
+            })));
+        socket.prepare(&spec).unwrap();
+        let Socket::Tcp(ref stream) = socket else {
+            unreachable!()
+        };
+        let tcp = socket2::SockRef::from(stream);
+        assert!(tcp.keepalive().unwrap());
+        assert_eq!(tcp.tcp_keepalive_time().unwrap(), Duration::from_secs(17));
+        assert_eq!(
+            tcp.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(7)
+        );
+        assert_eq!(tcp.tcp_keepalive_retries().unwrap(), 4);
+        spec.driver_options = PgDriverOptions {
+            keepalives: Some(false),
+            ..Default::default()
+        };
+        spec.keepalive = None;
+        socket.prepare(&spec).unwrap();
+        assert!(!tcp.keepalive().unwrap());
     }
 
     #[test]

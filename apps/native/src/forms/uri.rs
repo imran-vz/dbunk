@@ -201,6 +201,12 @@ impl Form {
             ),
             ("connect-timeout", number(options.connect_timeout_ms)),
             ("keepalive", number(options.keepalive_seconds)),
+            ("pg-keepalive-count", number(options.keepalive_count)),
+            (
+                "pg-keepalive-interval",
+                number(options.keepalive_interval_seconds),
+            ),
+            ("pg-keepalives", number(options.keepalives.map(u32::from))),
             (
                 "search-path",
                 options.default_search_path.unwrap_or_default().join(", "),
@@ -356,6 +362,15 @@ impl Form {
         }
         for (key, value) in [
             ("keepalive", Some(number(parsed.keepalive_seconds))),
+            ("pg-keepalive-count", Some(number(parsed.keepalive_count))),
+            (
+                "pg-keepalive-interval",
+                Some(number(parsed.keepalive_interval_seconds)),
+            ),
+            (
+                "pg-keepalives",
+                Some(number(parsed.keepalives.map(u32::from))),
+            ),
             ("channel-binding", parsed.channel_binding),
             ("application-name", parsed.application_name),
             (
