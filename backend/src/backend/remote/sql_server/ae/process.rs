@@ -1,0 +1,186 @@
+use super::Endpoint;
+use crate::dispatch::transport::read_pem;
+use sha2::{Digest, Sha256};
+use std::{fs::OpenOptions, io::Write, path::Path, process::Stdio};
+use tempfile::TempDir;
+use tokio::process::Command;
+
+pub(super) const JDK: &str = "Always Encrypted requires a local JDK 17 or newer";
+const PREPARE: &str = "Could not prepare the private Always Encrypted workspace";
+const DRIVER: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/vendor/mssql-jdbc/mssql-jdbc.jar"
+));
+const DRIVER_SHA256: &str = "68d62bf746aebd53379d85d98dcf52f71c1ea959341f3e649bd15eedd43964a6";
+const SOURCE: &str = include_str!("../AlwaysEncrypted.java");
+
+pub(super) struct Workspace {
+    pub(super) directory: TempDir,
+    pub(super) keystore: &'static str,
+    pub(super) ca: &'static str,
+}
+
+impl Workspace {
+    pub(super) async fn prepare(endpoint: &Endpoint) -> Result<Self, String> {
+        let path = endpoint
+            .sql_keystore
+            .clone()
+            .ok_or("Choose an Always Encrypted keystore")?;
+        let pin = endpoint
+            .sql_keystore_sha256
+            .clone()
+            .ok_or("Save the keystore before connecting")?;
+        let ca = endpoint.ca_path.clone();
+        tokio::task::spawn_blocking(move || Self::snapshot(&path, &pin, ca.as_deref()))
+            .await
+            .map_err(|_| PREPARE)?
+    }
+
+    pub(super) fn snapshot(path: &str, pin: &str, ca: Option<&str>) -> Result<Self, String> {
+        if !Path::new(path).is_absolute() {
+            return Err("Choose an absolute keystore path".into());
+        }
+        let keystore = match Path::new(path).extension().and_then(|s| s.to_str()) {
+            Some(s) if s.eq_ignore_ascii_case("jks") => "keys.jks",
+            Some(s) if s.eq_ignore_ascii_case("p12") || s.eq_ignore_ascii_case("pfx") => "keys.p12",
+            _ => return Err("Choose a JKS or PKCS#12 keystore".into()),
+        };
+        let bytes = read_pem(path).map_err(|_| "Could not read the Always Encrypted keystore")?;
+        if bytes.is_empty() || !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(pin) {
+            return Err("The Always Encrypted keystore changed. Review and save it again".into());
+        }
+        if format!("{:x}", Sha256::digest(DRIVER)) != DRIVER_SHA256 {
+            return Err("The bundled SQL Server JDBC driver failed its integrity check".into());
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("dbunk-jdbc-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir().map_err(|_| PREPARE)?;
+        let write = |name: &str, bytes: &[u8]| -> Result<(), String> {
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(directory.path().join(name))
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|_| PREPARE.to_owned())
+        };
+        write("AlwaysEncrypted.java", SOURCE.as_bytes())?;
+        write("mssql-jdbc.jar", DRIVER)?;
+        // Use only the bytes that matched the saved digest. Never give the
+        // JVM a path to the original file or copy a password to disk.
+        write(keystore, &bytes)?;
+        let ca = if let Some(path) = ca {
+            let certs = read_pem(path).map_err(|_| "Could not read the SQL Server CA")?;
+            if certs.is_empty() {
+                return Err("The SQL Server CA file is empty".into());
+            }
+            write("ca.pem", &certs)?;
+            "ca.pem"
+        } else {
+            ""
+        };
+        Ok(Self {
+            directory,
+            keystore,
+            ca,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn java_home() -> Result<std::path::PathBuf, String> {
+    use tokio::io::AsyncReadExt;
+    // Calling the java stub without a JDK can prompt a system installation.
+    // Ask the system selector for a matching installation first, fail fast,
+    // and pin that selection without inheriting JAVA_HOME or Java options.
+    let resolve = async {
+        let mut child = Command::new("/usr/libexec/java_home")
+            .env_clear()
+            .current_dir("/")
+            .args(["-F", "-v", "17+"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| JDK)?;
+        let mut home = String::new();
+        child
+            .stdout
+            .take()
+            .ok_or(JDK)?
+            .take(4097)
+            .read_to_string(&mut home)
+            .await
+            .map_err(|_| JDK)?;
+        if home.len() > 4096 || !child.wait().await.map_err(|_| JDK)?.success() {
+            return Err(JDK);
+        }
+        let home = home.trim_end_matches(['\r', '\n']);
+        let path = Path::new(home);
+        if !path.is_absolute()
+            || home.chars().any(char::is_control)
+            || !path.join("bin/java").is_file()
+            || !path.join("bin/javac").is_file()
+        {
+            return Err(JDK);
+        }
+        Ok(path.to_owned())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), resolve)
+        .await
+        .map_err(|_| JDK)?
+        .map_err(str::to_owned)
+}
+
+pub(super) async fn launcher() -> Result<Command, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = runtime();
+        command.env("JAVA_HOME", java_home().await?);
+        Ok(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(runtime())
+    }
+}
+
+pub(super) fn runtime() -> Command {
+    let mut command = Command::new("/usr/bin/java");
+    command.env_clear();
+    // Restrict class loading and prevent diagnostic files containing query
+    // or key material. No shell, profile-derived arguments or inherited JVM options.
+    command
+        .args([
+            "-Xmx256m",
+            "-XX:+DisableAttachMechanism",
+            "-XX:-UsePerfData",
+            "-XX:-CreateCoredumpOnCrash",
+            "-XX:-HeapDumpOnOutOfMemoryError",
+            "-XX:ErrorFile=/dev/null",
+            "-Dfile.encoding=UTF-8",
+            "-Djava.io.tmpdir=.",
+            "-Duser.home=.",
+            "-Djava.util.logging.config.file=/dev/null",
+            "-cp",
+            "mssql-jdbc.jar",
+            "--source",
+            "17",
+            "AlwaysEncrypted.java",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
