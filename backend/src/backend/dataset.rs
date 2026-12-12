@@ -1,9 +1,11 @@
-//! Offline operations on exact, completed query results. This module has no
+//! Offline operations on complete query results and exported files. This module has no
 //! connection handle and never executes the generated statements.
 mod compare;
+mod files;
 mod insert;
 
 pub use compare::{compare, Comparison};
+pub use files::{compare_files, FileComparison};
 pub use insert::insert_script;
 
 use std::collections::HashSet;

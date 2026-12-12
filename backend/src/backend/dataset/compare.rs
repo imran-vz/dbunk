@@ -34,7 +34,7 @@ struct Difference<'a> {
     after: Option<Vec<&'a Cell>>,
 }
 
-fn positions(columns: &[String], names: &[String]) -> Result<Vec<usize>, String> {
+pub(super) fn positions(columns: &[String], names: &[String]) -> Result<Vec<usize>, String> {
     let index: HashMap<_, _> = columns
         .iter()
         .enumerate()
