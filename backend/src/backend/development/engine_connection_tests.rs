@@ -297,7 +297,7 @@ fn bounds_are_enforced_on_save_and_on_loaded_records() {
     let mut r = redis();
     r.user = "a\0b".into();
     cases.push(DevelopmentEngineConnection::Redis(r));
-    for path in ["", "relative.db", "/a?mode=rwc", "/a#b", "/a%3Fb", "/a\0b"] {
+    for path in ["", "relative.db", "/a\0b"] {
         cases.push(DevelopmentEngineConnection::SQLite(sqlite(path)));
     }
     cases.push(DevelopmentEngineConnection::SQLite(sqlite(&format!(

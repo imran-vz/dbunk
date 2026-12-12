@@ -699,9 +699,6 @@ pub(in crate::backend) fn validate_sqlite_path(path: &str) -> Result<(), String>
     if !std::path::Path::new(path).is_absolute() {
         return Err("SQLite database file path must be absolute".into());
     }
-    if path.contains(['?', '#', '%']) {
-        return Err("SQLite database file paths containing ?, # or % are not supported".into());
-    }
     Ok(())
 }
 

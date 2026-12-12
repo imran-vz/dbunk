@@ -8,6 +8,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection, SqliteConnection};
 use std::path::Path;
 mod copy;
+pub use copy::SqliteCopySource;
 
 pub(super) fn validate(options: &AdapterOptions) -> Result<(), String> {
     if options
@@ -142,6 +143,45 @@ fn key_text(raw: bool, secret: &str) -> Result<String, String> {
     }
 }
 
+// Call only after validation. Every value below is numeric, enumerated or hex.
+// The preset must precede overrides, and page size must precede the header.
+fn cipher_settings(settings: &AdapterOptions, secret: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(version) = settings.cipher_compatibility {
+        out.push(format!("cipher_compatibility = {version}"));
+    }
+    if let Some(page) = settings.cipher_page_size {
+        out.push(format!("cipher_page_size = {page}"));
+    }
+    if let Some(enabled) = settings.cipher_use_hmac {
+        out.push(format!("cipher_use_hmac = {}", u8::from(enabled)));
+    }
+    if let Some(header) = settings.cipher_plaintext_header_size.filter(|n| *n > 0) {
+        if settings.cipher_raw_key && (secret.len() == 96) == settings.cipher_salt.is_some() {
+            return Err(
+                "Supply the salt once, either after the raw key or in the header salt field".into(),
+            );
+        }
+        out.push(format!("cipher_plaintext_header_size = {header}"));
+        if let Some(salt) = &settings.cipher_salt {
+            out.push(format!("cipher_salt = \"x'{salt}'\""));
+        }
+    }
+    if let Some(n) = settings.cipher_kdf_iter {
+        out.push(format!("kdf_iter = {n}"));
+    }
+    if let Some(hash) = settings.cipher_kdf_hash {
+        out.push(format!(
+            "cipher_kdf_algorithm = PBKDF2_HMAC_{}",
+            hash.name()
+        ));
+    }
+    if let Some(hash) = settings.cipher_hmac_hash {
+        out.push(format!("cipher_hmac_algorithm = HMAC_{}", hash.name()));
+    }
+    Ok(out)
+}
+
 fn configured(
     config: SqliteConnectOptions,
     settings: &AdapterOptions,
@@ -151,48 +191,14 @@ fn configured(
     let mut config = crate::dispatch::transport::sqlite_options(config, settings)?;
     if settings.sqlcipher {
         let key = key_text(settings.cipher_raw_key, secret)?;
-        // SQLx normally emits kdf_iter before cipher_compatibility. Apply the
-        // preset immediately after the key so it cannot erase explicit overrides.
+        // SQLx orders its own cipher pragmas independently. Supply the
+        // complete ordered list with the key, before the first page read.
         let mut first = format!("'{}'", key.replace('\'', "''"));
-        if let Some(version) = settings.cipher_compatibility {
-            first.push_str(&format!("; PRAGMA cipher_compatibility = {version}"));
-        }
-        if let Some(page) = settings.cipher_page_size {
-            // SQLCipher checks the header size against the current page size.
-            first.push_str(&format!("; PRAGMA cipher_page_size = {page}"));
-        }
-        if let Some(enabled) = settings.cipher_use_hmac {
-            first.push_str(if enabled {
-                "; PRAGMA cipher_use_hmac = ON"
-            } else {
-                "; PRAGMA cipher_use_hmac = OFF"
-            });
-        }
-        if let Some(header) = settings.cipher_plaintext_header_size.filter(|n| *n > 0) {
-            if settings.cipher_raw_key && (secret.len() == 96) == settings.cipher_salt.is_some() {
-                return Err(
-                    "Supply the salt once, either after the raw key or in the header salt field"
-                        .into(),
-                );
-            }
-            config = config.pragma("cipher_plaintext_header_size", header.to_string());
-            if let Some(salt) = &settings.cipher_salt {
-                config = config.pragma("cipher_salt", format!("\"x'{salt}'\""));
-            }
+        for setting in cipher_settings(settings, secret)? {
+            first.push_str("; PRAGMA ");
+            first.push_str(&setting);
         }
         config = config.disable_statement_logging().pragma("key", first);
-        if let Some(n) = settings.cipher_kdf_iter {
-            config = config.pragma("kdf_iter", n.to_string());
-        }
-        if let Some(hash) = settings.cipher_kdf_hash {
-            config = config.pragma(
-                "cipher_kdf_algorithm",
-                format!("PBKDF2_HMAC_{}", hash.name()),
-            );
-        }
-        if let Some(hash) = settings.cipher_hmac_hash {
-            config = config.pragma("cipher_hmac_algorithm", format!("HMAC_{}", hash.name()));
-        }
     }
     Ok(config)
 }
@@ -294,7 +300,7 @@ async fn create_from(
     path: &Path,
     settings: &AdapterOptions,
     password: &str,
-    source: Option<(String, String)>,
+    source: Option<SqliteCopySource>,
 ) -> Result<(), String> {
     if path
         .try_exists()
@@ -310,8 +316,8 @@ async fn create_from(
     let config = SqliteConnectOptions::new()
         .filename(temp.path())
         .create_if_missing(false);
-    if let Some((source, key)) = source {
-        copy::snapshot(config, settings, password, &source, &key).await?;
+    if let Some(source) = source {
+        copy::snapshot(config, settings, password, source).await?;
     } else {
         let mut conn = open(config, settings, password, false).await?;
         sqlx::query("VACUUM main")
@@ -357,7 +363,7 @@ impl super::Backend {
         mut form: super::DevelopmentSqliteConnection,
         password: String,
         keys: String,
-        source: Option<(String, String)>,
+        source: Option<SqliteCopySource>,
     ) -> Result<(), String> {
         set_attachment_keys(&mut form.options, &keys)?;
         if self.development()?.kind() != super::NativeProfileKind::GeneralPostgres || form.read_only

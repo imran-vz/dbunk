@@ -156,7 +156,14 @@ fn sqlite_dsn(database: &str) -> Result<String, String> {
     if database == ":memory:" {
         return Ok("sqlite::memory:".to_string());
     }
-    Ok(format!("sqlite://{}", database))
+    // SQLx parses a URL and decodes its path once. A literal question
+    // mark in a selected filename must never become a connection option.
+    let path = database
+        .split('/')
+        .map(percent_encode_url_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(format!("sqlite://{path}"))
 }
 
 fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> {
@@ -1455,6 +1462,30 @@ mod tests {
 
     fn io_error(kind: io::ErrorKind, msg: &str) -> sqlx::Error {
         sqlx::Error::Io(io::Error::new(kind, msg))
+    }
+
+    #[tokio::test]
+    async fn sqlite_filename_is_literal_even_if_it_looks_like_a_mode_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space # %3F 库?mode=memory");
+        let direct = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut file = sqlx::ConnectOptions::connect(&direct).await.unwrap();
+        sqlx::query("CREATE TABLE selected(id INTEGER)")
+            .execute(&mut file)
+            .await
+            .unwrap();
+        drop(file);
+        let mut connection = sqlite_memory_connection();
+        let StoredConnection::SQLite(c) = &mut connection else {
+            unreachable!()
+        };
+        c.database = path.to_string_lossy().into_owned();
+        let result = run_sqlx_any(&connection, "SELECT id FROM selected")
+            .await
+            .unwrap();
+        assert_eq!(result.columns, vec!["id"]);
     }
 
     #[tokio::test]

@@ -230,10 +230,7 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
         } else {
             format!("/{path}")
         };
-        if (!path.starts_with('/') && path != ":memory:")
-            || path.contains(['?', '#', '%'])
-            || path == "/"
-        {
+        if (!path.starts_with('/') && path != ":memory:") || path == "/" {
             return Err(INVALID.into());
         }
         options.busy_timeout_ms = params.number("busytimeout")?;
@@ -651,6 +648,14 @@ mod tests {
             assert!(settings.read_only);
         }
         assert!(parse("file:relative.sqlite").is_err());
+        let Form::SQLite(c) = parse("sqlite:///tmp/a%3Fb%23c%253F?mode=ro")
+            .unwrap()
+            .settings
+        else {
+            unreachable!()
+        };
+        assert_eq!(c.path, "/tmp/a?b#c%3F");
+        assert!(c.read_only);
         assert!(parse("file:/tmp/a?mode=rwc").is_err());
         assert!(parse("jdbc:sqlite::memory:?mode=ro").is_err());
         assert_eq!(

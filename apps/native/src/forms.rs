@@ -429,6 +429,7 @@ impl Form {
             ),
             ("copy-source", "Copy from file (optional)", String::new()),
             ("copy-key", "Source key (if encrypted)", String::new()),
+            ("copy-cipher", "Source cipher options (JSON)", String::new()),
             ("attachments", "Attachments (JSON)", String::new()),
             ("attachment-keys", "Attachment keys (JSON)", String::new()),
             ("db-number", "Database number", "0".into()),
@@ -829,6 +830,7 @@ impl Form {
             "sql-key-password",
             "attachment-keys",
             "copy-source",
+            "copy-cipher",
             "copy-key",
             "sentinel-password",
             "root-cert",
@@ -1133,6 +1135,7 @@ impl Form {
                 if toggle == engine::Toggle::CreateFile && !self.toggles.create_file {
                     self.replace_field("copy-source", String::new(), window, cx);
                     self.replace_field("copy-key", String::new(), window, cx);
+                    self.replace_field("copy-cipher", String::new(), window, cx);
                 }
                 if toggle == engine::Toggle::RedisCluster {
                     self.replace_field("sentinel-password", String::new(), window, cx);
@@ -1255,12 +1258,19 @@ impl Form {
                 let source = if create {
                     let source = self.value("copy-source", cx);
                     let key = self.value("copy-key", cx);
-                    if source.trim().is_empty() && !key.is_empty() {
-                        self.fail("Choose a source file or clear its key");
+                    let cipher_options = self.value("copy-cipher", cx);
+                    if source.trim().is_empty()
+                        && (!key.is_empty() || !cipher_options.trim().is_empty())
+                    {
+                        self.fail("Choose a source file or clear its key and options");
                         cx.notify();
                         return;
                     }
-                    (!source.trim().is_empty()).then_some((source, key))
+                    (!source.trim().is_empty()).then_some(SqliteCopySource {
+                        path: source,
+                        key,
+                        cipher_options,
+                    })
                 } else {
                     None
                 };

@@ -646,8 +646,10 @@ impl Form {
                 {
                     section = section.child(input);
                 }
-                if let Some(input) = field(self, "copy-key") {
-                    section = section.child(input);
+                for name in ["copy-key", "copy-cipher"] {
+                    if let Some(input) = field(self, name) {
+                        section = section.child(input);
+                    }
                 }
                 if !self.toggles.sqlcipher && !self.value("copy-source", cx).is_empty() {
                     section = section.child(hint("The new copy will be unencrypted."));

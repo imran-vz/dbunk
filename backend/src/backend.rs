@@ -55,6 +55,7 @@ mod selection;
 pub mod sequences;
 pub mod server_details;
 mod sqlite_files;
+pub use sqlite_files::SqliteCopySource;
 pub mod sqlite_session;
 pub mod structure_diff;
 pub mod table_copy;

@@ -338,7 +338,7 @@ impl Toggles {
             {
                 false
             }
-            "copy-source" | "copy-key" => self.create_file,
+            "copy-source" | "copy-key" | "copy-cipher" => self.create_file,
             "cipher-iter" => self.sqlcipher && !self.cipher_raw_key,
             "password"
             | "cipher-compatibility"
@@ -463,7 +463,8 @@ impl Engine {
             | "attachments"
             | "attachment-keys"
             | "copy-source"
-            | "copy-key" => self == Self::Sqlite,
+            | "copy-key"
+            | "copy-cipher" => self == Self::Sqlite,
             "mysql-target" | "mysql-hosts" | "mysql-mode" | "mysql-lock-wait" => {
                 self == Self::MySql
             }
