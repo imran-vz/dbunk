@@ -520,9 +520,8 @@ impl Engine {
             | "sql-vault-tenant" | "sql-vault-identity" | "sql-enclave-hgs" | "sql-app"
             | "sql-language" | "sql-date-format" | "sql-connect" | "sql-query" | "sql-packet"
             | "sql-workstation" | "sql-lock-timeout" => self == Self::SqlServer,
-            "ch-connect" | "ch-query" | "ch-browse" | "ch-compression" | "ch-settings" => {
-                self == Self::ClickHouse
-            }
+            "ch-connect" | "ch-query" | "ch-browse" | "ch-compression" | "ch-aggregates"
+            | "ch-settings" => self == Self::ClickHouse,
             "sentinel-password" | "sentinel-user" => self == Self::Redis,
             "database" => !matches!(self, Self::Sqlite | Self::Redis),
             "path" | "busy-timeout" | "sqlite-cache" | "sqlite-mmap" | "sqlite-pragmas" => {
@@ -754,6 +753,7 @@ pub(super) fn initial_values(
         ("sentinel-user", &options.redis_sentinel_user),
         ("redis-client", &options.redis_client_name),
         ("ch-compression", &options.clickhouse_compression),
+        ("ch-aggregates", &options.clickhouse_aggregate_output),
         ("sql-workstation", &options.sql_workstation_id),
         ("ch-settings", &options.clickhouse_settings),
         ("mysql-socket", &options.mysql_socket),
@@ -911,6 +911,7 @@ pub(super) fn input(
         clickhouse_query_timeout_ms: number("ch-query")?,
         clickhouse_browse_timeout_ms: number("ch-browse")?,
         clickhouse_compression: optional("ch-compression"),
+        clickhouse_aggregate_output: optional("ch-aggregates").map(|v| v.to_ascii_lowercase()),
         sql_connect_timeout_ms: number("sql-connect")?,
         sql_query_timeout_ms: number("sql-query")?,
         sql_packet_size: number("sql-packet")?,
@@ -1351,6 +1352,7 @@ mod tests {
             ("ch-query", "34567"),
             ("ch-browse", "45678"),
             ("ch-compression", "gzip"),
+            ("ch-aggregates", "final"),
         ];
         for engine in Engine::ALL.into_iter().filter(|e| *e != Engine::Postgres) {
             let mut fields = pairs.to_vec();
@@ -1446,6 +1448,10 @@ mod tests {
             assert_eq!(
                 options.sql_packet_size,
                 (engine == Engine::SqlServer).then_some(8192)
+            );
+            assert_eq!(
+                options.clickhouse_aggregate_output.as_deref(),
+                (engine == Engine::ClickHouse).then_some("final")
             );
             assert_eq!(
                 options.clickhouse_compression.as_deref(),

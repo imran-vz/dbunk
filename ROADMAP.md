@@ -13,7 +13,7 @@ All six network engines support TLS version bounds. Connection options include P
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
 - PostgreSQL SQLx-only helpers still lack direct TLS, GSS and required channel binding. Native sessions and advanced queries use the dedicated driver. Debugging requires a session-bound connection and access to the installed pldbgapi extension. MySQL uses UTF-8 on the wire even for legacy expression settings. Some authentication plugins require a different driver.
 - Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. SQL Server rolls back an entire reviewed batch on conflict. Larger imports still commit by batch. Cassandra commits by row.
-- SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse needs explicit casts or finalization for opaque and unsupported aggregate states. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
+- SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse can finalize or hex-encode opaque aggregate columns for browsing and export. Editor queries still need explicit conversion of unsupported states. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
 
 ## Historical PostgreSQL baseline
 

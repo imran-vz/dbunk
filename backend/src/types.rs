@@ -642,6 +642,8 @@ pub struct AdapterOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clickhouse_compression: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub clickhouse_aggregate_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sql_connect_timeout_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql_query_timeout_ms: Option<u32>,

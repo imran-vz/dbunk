@@ -76,6 +76,15 @@ pub(super) fn millis(value: u32) -> Duration {
 }
 
 impl Driver {
+    #[cfg(feature = "isolated-profile")]
+    pub(crate) fn aggregate_output(&self) -> Option<&str> {
+        as_ch(&self.connection)
+            .ok()?
+            .options
+            .clickhouse_aggregate_output
+            .as_deref()
+    }
+
     pub(crate) fn query_timeout(&self, default: Duration) -> Duration {
         self.query_timeout.unwrap_or(default)
     }

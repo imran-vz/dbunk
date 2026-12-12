@@ -254,6 +254,12 @@ pub(super) fn compression(ch: &ClickHouseStoredConnection) -> &'static str {
 }
 
 pub(super) fn validate(ch: &ClickHouseStoredConnection) -> Result<(), String> {
+    if !matches!(
+        ch.options.clickhouse_aggregate_output.as_deref(),
+        None | Some("state" | "final" | "hex")
+    ) {
+        return Err("Choose state, final or hex for ClickHouse aggregate output".into());
+    }
     if compression(ch) == "unsupported" {
         return Err("Use gzip for ClickHouse HTTP, lz4 or zstd for native TCP, or none".into());
     }

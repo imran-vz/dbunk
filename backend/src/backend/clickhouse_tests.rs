@@ -109,15 +109,15 @@ fn reads_through_external_table_functions_are_not_reads() {
 #[test]
 fn browse_orders_by_choice_then_sorting_key() {
     assert_eq!(
-        browse_sql("db", "t", None, "", 0, 50),
+        browse_sql("db", "t", None, "", 0, 50, "*"),
         "SELECT * FROM `db`.`t` LIMIT 50 OFFSET 0"
     );
     assert_eq!(
-        browse_sql("db", "t", None, "day, toStartOfHour(ts)", 200, 101),
+        browse_sql("db", "t", None, "day, toStartOfHour(ts)", 200, 101, "*"),
         "SELECT * FROM `db`.`t` ORDER BY day, toStartOfHour(ts) LIMIT 101 OFFSET 200"
     );
     assert_eq!(
-        browse_sql("db", "t", Some(("n", false)), "day", 0, 10_000),
+        browse_sql("db", "t", Some(("n", false)), "day", 0, 10_000, "*"),
         format!("SELECT * FROM `db`.`t` ORDER BY `n`, day LIMIT {BROWSE_PAGE_ROWS} OFFSET 0")
     );
 }
@@ -125,7 +125,7 @@ fn browse_orders_by_choice_then_sorting_key() {
 #[test]
 fn server_config_dictionaries_open_without_a_database() {
     assert_eq!(
-        browse_sql("", "geo's", Some(("id", true)), "", 0, 50),
+        browse_sql("", "geo's", Some(("id", true)), "", 0, 50, "*"),
         "SELECT * FROM dictionary('geo\\'s') ORDER BY `id` DESC LIMIT 50 OFFSET 0"
     );
     let described = ClickHouseRows {

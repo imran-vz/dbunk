@@ -782,6 +782,7 @@ impl Form {
                 "ch-query",
                 "ch-browse",
                 "ch-compression",
+                "ch-aggregates",
                 "ch-threads",
                 "ch-time",
                 "ch-memory",

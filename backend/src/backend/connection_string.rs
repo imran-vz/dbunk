@@ -183,6 +183,8 @@ fn clickhouse_option(key: &str) -> bool {
             | "compression"
             | "clientcompression"
             | "client_compression"
+            | "aggregateoutput"
+            | "aggregate_output"
             | "maxthreads"
             | "max_threads"
             | "maxmemoryusage"
@@ -648,6 +650,9 @@ pub fn parse(raw: &str) -> Result<Imported, String> {
             options.clickhouse_compression = params
                 .take(&["compression", "clientcompression"])?
                 .map(|v| v.to_ascii_lowercase());
+            options.clickhouse_aggregate_output = params
+                .take(&["aggregateoutput"])?
+                .map(|v| v.to_ascii_lowercase());
             options.max_threads = params.number("maxthreads")?;
             options.max_memory_usage = params.number("maxmemoryusage")?;
             options.max_execution_time = params.number("maxexecutiontime")?;
@@ -855,11 +860,15 @@ mod tests {
         assert_eq!(redis.options.redis_connect_timeout_ms, Some(2000));
         assert_eq!(redis.options.redis_command_timeout_ms, Some(5500));
         assert_eq!(redis.options.redis_client_name.as_deref(), Some("studio"));
-        let Form::ClickHouse(ch)=parse("clickhouse+https://server/db?connectTimeoutMs=19000&query_timeout_ms=71000&browse-timeout-ms=20000&compression=GZIP&connect_timeout=4").unwrap().settings else{panic!()};
+        let Form::ClickHouse(ch)=parse("clickhouse+https://server/db?connectTimeoutMs=19000&query_timeout_ms=71000&browse-timeout-ms=20000&compression=GZIP&aggregateOutput=HEX&connect_timeout=4").unwrap().settings else{panic!()};
         assert_eq!(ch.options.clickhouse_connect_timeout_ms, Some(19000));
         assert_eq!(ch.options.clickhouse_query_timeout_ms, Some(71000));
         assert_eq!(ch.options.clickhouse_browse_timeout_ms, Some(20000));
         assert_eq!(ch.options.clickhouse_compression.as_deref(), Some("gzip"));
+        assert_eq!(
+            ch.options.clickhouse_aggregate_output.as_deref(),
+            Some("hex")
+        );
         assert_eq!(
             ch.options.clickhouse_settings.as_deref(),
             Some("connect_timeout=4")
@@ -874,6 +883,7 @@ mod tests {
             "redis://cache/0?socket_connect_timeout=5&connectTimeoutMs=6000",
             "clickhouse://db?compression=gzip",
             "clickhouse+https://db?compression=lz4",
+            "clickhouse://db?aggregateOutput=auto",
             "clickhouses://db?browseTimeoutMs=99",
             "clickhouse+http://db?connectTimeoutMs=120001",
         ] {

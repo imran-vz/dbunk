@@ -551,6 +551,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
                 || o.clickhouse_query_timeout_ms.is_some()
                 || o.clickhouse_browse_timeout_ms.is_some()
                 || o.clickhouse_compression.is_some()
+                || o.clickhouse_aggregate_output.is_some()
                 || o.clickhouse_session
                 || o.clickhouse_settings.is_some()
                 || o.max_threads.is_some()

@@ -408,6 +408,11 @@ impl Form {
                 "Compression (none, gzip, lz4, zstd)",
                 String::new(),
             ),
+            (
+                "ch-aggregates",
+                "Aggregate output (state, final, hex)",
+                String::new(),
+            ),
             ("sql-connect", "Login timeout (ms)", String::new()),
             ("sql-query", "Query timeout (ms)", String::new()),
             ("sql-packet", "Packet size (bytes)", String::new()),

@@ -688,6 +688,11 @@ async fn main() -> Result<(), String> {
         extra["options"]["clickhouseConnectTimeoutMs"] = json!(20000);
         extra["options"]["clickhouseQueryTimeoutMs"] = json!(100000);
         extra["options"]["clickhouseBrowseTimeoutMs"] = json!(30000);
+        extra["options"]["clickhouseAggregateOutput"] = json!(if kind.contains("-tcp") {
+            "hex"
+        } else {
+            "final"
+        });
         extra["options"]["clickhouseCompression"] = json!(match kind.as_str() {
             "clickhouse-tcp" => "lz4",
             "clickhouse-tcp-tls" => "zstd",
@@ -1572,6 +1577,42 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| e.message)?;
             exercise_grid(Grid::ClickHouse(&session), "default", &table).await?;
+            let states_table = format!("states_{table}");
+            let create=format!("CREATE TABLE default.{states_table} ENGINE = MergeTree ORDER BY id AS SELECT toUInt8(42) AS id, sumState(number) AS `net total`, topKState(1)(toUInt32(7)) AS popular FROM numbers(4)");
+            session
+                .query(&create, true, &id())
+                .await
+                .map_err(|e| e.message)?;
+            let page = session
+                .browse("default", &states_table, None, 0, 5, &id())
+                .await
+                .map_err(|e| format!("Aggregate output: {}", e.message))?;
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0][0].as_deref(), Some("42"));
+            assert_eq!(page.columns[1].name, "net total");
+            if kind.contains("-tcp") {
+                assert_eq!(page.rows[0][1].as_deref(), Some("0600000000000000"));
+                assert!(page.rows[0][2]
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())));
+            } else {
+                assert_eq!(page.rows[0][1].as_deref(), Some("6"));
+                assert_eq!(page.rows[0][2].as_deref(), Some("[7]"));
+            }
+            let path = root.path().join("states.csv");
+            tokio::task::block_in_place(|| {
+                table_stream::export(
+                    &tokio::runtime::Handle::current(),
+                    &path,
+                    table_stream::Format::Csv,
+                    false,
+                    &result_files::Cancellation::default(),
+                    |sink| session.export_table("default", &states_table, sink),
+                )
+            })?;
+            let data = delimited::parse(&std::fs::read(path).map_err(|e| e.to_string())?, false)?;
+            assert_eq!(data.columns, ["id", "net total", "popular"]);
+            assert_eq!(data.rows, page.rows);
             if matches!(kind.as_str(), "clickhouse" | "clickhouse-tcp") {
                 import_generated(
                     grid_changes::Driver::ClickHouse(session.clone(), session.data_epoch()),

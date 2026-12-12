@@ -671,8 +671,8 @@ impl ClickHouseSession {
         }
     }
 
-    /// One SELECT, consumed through the server's final response. No offset
-    /// scans or extra sessions, even when the table has no ordering key.
+    /// One data SELECT, consumed through the server's final response. An
+    /// explicit aggregate conversion also reads column names on this session.
     pub async fn export_table(
         &self,
         database: &str,
@@ -688,7 +688,6 @@ impl ClickHouseSession {
         }
         let connection = self.admit().map_err(|e| e.message)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let sql = format!("SELECT * FROM {}", object_source(database, table));
         let deadline =
             tokio::time::Instant::now() + connection.query_timeout(Duration::from_secs(3600));
         let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
@@ -703,6 +702,11 @@ impl ClickHouseSession {
                             .min(remaining(deadline)?),
                     )
                     .await?;
+                let projection = projection(connection, database, table, &id, deadline).await?;
+                let sql = format!(
+                    "SELECT {projection} FROM {}",
+                    object_source(database, table)
+                );
                 connection
                     .export(
                         &sql,
@@ -749,7 +753,17 @@ impl ClickHouseSession {
                     self.sorting_key(connection, database, table, query_id, deadline)
                         .await?
                 };
-                let sql = browse_sql(database, table, order, &sorting_key, offset, limit);
+                let projection =
+                    projection(connection, database, table, query_id, deadline).await?;
+                let sql = browse_sql(
+                    database,
+                    table,
+                    order,
+                    &sorting_key,
+                    offset,
+                    limit,
+                    &projection,
+                );
                 let limits = Limits {
                     max_rows: limit.clamp(1, BROWSE_PAGE_ROWS),
                     max_bytes: BROWSE_MAX_BYTES,
@@ -757,7 +771,9 @@ impl ClickHouseSession {
                 };
                 let mut rows = bounded::run(connection, &sql, Some(query_id), limits).await?;
                 rows.approximate_order = order.is_none() && sorting_key.is_empty();
-                self.0.grid.remember(database, table, &rows);
+                if projection == "*" {
+                    self.0.grid.remember(database, table, &rows);
+                }
                 Ok::<_, ClickHouseError>(rows)
             })
             .await
@@ -890,6 +906,77 @@ impl ClickHouseSession {
     }
 }
 
+/// Only generated table reads opt into conversion. Never replay a failed
+/// read or transform a user query. Avoid caching across ALTER TABLE.
+async fn projection(
+    connection: &Driver,
+    database: &str,
+    table: &str,
+    query_id: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, ClickHouseError> {
+    let hex = match connection.aggregate_output() {
+        Some("hex") => true,
+        Some("final") => false,
+        _ => return Ok("*".into()),
+    };
+    if database.is_empty() {
+        return Ok("*".into());
+    }
+    let query = format!(
+        "SELECT name FROM system.columns WHERE database = {} AND table = {} AND startsWith(type, 'AggregateFunction(') AND default_kind NOT IN ('ALIAS','MATERIALIZED','EPHEMERAL') ORDER BY position",
+        literal(database),literal(table));
+    let columns = bounded::run(
+        connection,
+        &query,
+        Some(query_id),
+        Limits {
+            max_rows: 4096,
+            max_bytes: 1024 * 1024,
+            timeout: remaining(deadline)?,
+        },
+    )
+    .await?;
+    if columns.truncated.is_some() {
+        return Err(ClickHouseError::refused(
+            "Too many ClickHouse aggregate columns. Select specific columns in SQL",
+        ));
+    }
+    if columns.rows.is_empty() {
+        return Ok("*".into());
+    }
+    let mut result = String::from("* REPLACE (");
+    for (i, row) in columns.rows.iter().enumerate() {
+        let [Some(name)] = row.as_slice() else {
+            return Err(ClickHouseError::refused(
+                "Incomplete ClickHouse aggregate metadata",
+            ));
+        };
+        if name.is_empty() || name.len() > 4096 || name.contains('\0') {
+            return Err(ClickHouseError::refused(
+                "Invalid ClickHouse aggregate name",
+            ));
+        }
+        let column = quote_identifier(name);
+        if i > 0 {
+            result.push_str(", ")
+        }
+        let expression = if hex {
+            format!("hex(toString({column}))")
+        } else {
+            format!("finalizeAggregation({column})")
+        };
+        result.push_str(&format!("{expression} AS {column}"));
+        if result.len() > 192 * 1024 {
+            return Err(ClickHouseError::refused(
+                "Select fewer aggregate columns in SQL",
+            ));
+        }
+    }
+    result.push(')');
+    Ok(result)
+}
+
 /// The browse statement. A chosen column sorts first; the sorting key (the
 /// table's own expression list from `system.tables`) breaks its ties and
 /// orders unsorted pages.
@@ -900,6 +987,7 @@ fn browse_sql(
     sorting_key: &str,
     offset: u64,
     limit: usize,
+    projection: &str,
 ) -> String {
     let limit = limit.clamp(1, BROWSE_PAGE_ROWS);
     let mut terms = Vec::new();
@@ -919,7 +1007,7 @@ fn browse_sql(
         format!(" ORDER BY {}", terms.join(", "))
     };
     format!(
-        "SELECT * FROM {}{order} LIMIT {limit} OFFSET {offset}",
+        "SELECT {projection} FROM {}{order} LIMIT {limit} OFFSET {offset}",
         object_source(database, table)
     )
 }

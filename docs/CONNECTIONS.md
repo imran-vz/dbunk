@@ -158,6 +158,10 @@ For **Compression**, choose `gzip` for HTTP or HTTPS, `lz4` or `zstd` for native
 
 For example, `clickhouses://db.example/events?compression=lz4&connectTimeoutMs=12000&queryTimeoutMs=45000&browseTimeoutMs=9000`. These client limits are separate from server settings such as `connect_timeout` and `max_execution_time`.
 
+**Aggregate output** controls how table browsing, pins and whole-table exports read stored `AggregateFunction` columns. Leave it blank or use `state` for the usual driver representation. For opaque states, use `final` to compute the [result of each individual state](https://clickhouse.com/docs/sql-reference/functions/other-functions#finalizeAggregation) or `hex` to keep its serialized bytes as hexadecimal text. For example, add `aggregateOutput=hex` to the import URL. Finalizing each row does not merge states from different rows.
+
+Both conversions need access to `system.columns` and apply to ordinary stored aggregate columns in named tables. The app preserves column names and order. Converted rows are for reading and export. To edit data, use SQL. The setting leaves handwritten queries, `SimpleAggregateFunction` values and dictionaries defined in server configuration alone.
+
 Choose HTTP, HTTPS, native TCP or native TCP with TLS. Use a proxy path only for HTTP or HTTPS. Turn on **Keep HTTP session** for temporary tables and session state. TCP already keeps state.
 
 You can include supported settings in a URI or JDBC URL, such as `clickhouse://db.example/default?prefer_column_name_to_alias=true&max_block_size=8192`. HTTP and TCP check the same settings. Set `wait_for_async_insert=1` when enabling `async_insert` so the app can report server failures.
