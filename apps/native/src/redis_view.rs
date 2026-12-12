@@ -39,7 +39,8 @@ pub enum RedisEvent {
 struct KeyTab {
     id: u64,
     db: u8,
-    key: String,
+    key: Vec<u8>,
+    label: String,
     state: KeyState,
     generation: u64,
     edit: Option<json_edit::Draft>,
@@ -632,33 +633,9 @@ impl RedisWorkspace {
         cx.stop_propagation();
     }
 
-    /// Opens (or selects) the inspector tab for a UTF-8 key. Other keys are
-    /// handed to the console, whose arguments are raw bytes: the input is
-    /// prefilled with an escaped `TYPE` command for that exact key (not run).
+    /// Keep tab identity independent of the escaped, one-line display name.
     fn inspect(&mut self, db: u8, name: &[u8], window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(key) = String::from_utf8(name.to_vec()) else {
-            let quoted = redis_model::quote_key(name);
-            let select = if db == self.console.db {
-                String::new()
-            } else {
-                format!("SELECT {db}, then ")
-            };
-            self.note(
-                Tone::Note,
-                format!(
-                    "{} is not UTF-8 and has no inspector tab; {select}name it in the console as {quoted}",
-                    redis_model::display_key(name)
-                ),
-            );
-            if db == self.console.db {
-                self.input.update(cx, |editor, cx| {
-                    editor.set_text(format!("TYPE {quoted}"), window, cx)
-                });
-            }
-            self.select_tab(None, window, cx);
-            return;
-        };
-        if let Some(tab) = self.keys.iter().find(|tab| tab.db == db && tab.key == key) {
+        if let Some(tab) = self.keys.iter().find(|tab| tab.db == db && tab.key == name) {
             let id = tab.id;
             self.select_tab(Some(id), window, cx);
             return;
@@ -682,7 +659,8 @@ impl RedisWorkspace {
         self.keys.push(KeyTab {
             id,
             db,
-            key,
+            key: name.to_vec(),
+            label: redis_model::display_key(name),
             state: KeyState::Loading,
             generation: self.generation,
             edit: None,
@@ -714,7 +692,7 @@ impl RedisWorkspace {
         let (db, key) = (tab.db, tab.key.clone());
         let started = self.spawn(
             cx,
-            move |session| async move { session.inspect(db, key).await },
+            move |session| async move { session.inspect_bytes(db, &key).await },
             move |this, result, _| {
                 if let Some(tab) = this.keys.iter_mut().find(|tab| tab.id == id) {
                     tab.state = match result {
@@ -749,7 +727,7 @@ impl RedisWorkspace {
         })
         .chain(self.keys.iter().map(|tab| TabInfo {
             id: self.tab_id(Some(tab.id)),
-            title: format!("{} · db{}", tab.key, tab.db),
+            title: format!("{} · db{}", tab.label, tab.db),
             icon: "icons/hash.svg",
             status: String::new(),
             active: self.active == Some(tab.id),
@@ -1254,15 +1232,16 @@ impl RedisWorkspace {
             return div().into_any_element();
         };
         let connected = self.session.is_some();
-        let title = format!(
-            "{} · db{}",
-            redis_model::display_key(tab.key.as_bytes()),
-            tab.db
-        );
+        let title = format!("{} · db{}", tab.label, tab.db);
         let mut toolbar = ui::toolbar()
             .child(
                 div()
                     .font_family(style::MONO)
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_color(style::text())
                     .child(title),
             )

@@ -1246,6 +1246,7 @@ async fn main() -> Result<(), String> {
         DevelopmentEngineConnection::Redis(_) => {
             let session = backend.open_redis_session(id_conn).await?;
             verify_redis_name(&session).await?;
+            binary_keys(&session, &kind).await?;
             if kind == "redis-json" {
                 exercise_redis_json(&session).await?;
             }
@@ -2674,6 +2675,120 @@ async fn verify_redis_name(session: &RedisSession) -> Result<(), String> {
         matches!(&response,RedisConsoleOutcome::Reply{value:RedisValue::Text(name),truncated:false,..} if name=="dbunk-redis-probe"),
         "{response:?}"
     );
+    Ok(())
+}
+
+async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
+    async fn run(session: &RedisSession, args: &[&[u8]]) -> Result<(), String> {
+        let result = session
+            .run(args.iter().map(|s| s.to_vec()).collect(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        match result {
+            RedisConsoleOutcome::Reply {
+                value: RedisValue::Error(message),
+                ..
+            } => Err(message),
+            RedisConsoleOutcome::Reply {
+                truncated: false, ..
+            } => Ok(()),
+            _ => Err("Binary Redis fixture command failed".into()),
+        }
+    }
+    let binary = &b"item:\xff\x00"[..];
+    let literal = &br"item:\xff\x00"[..];
+    let fixtures = [(binary, "raw"), (literal, "literal"), (b"", "empty")];
+    for (key, text) in fixtures {
+        run(session, &[b"SET", key, text.as_bytes()]).await?;
+    }
+    let mut cursor = None;
+    let mut found = Vec::new();
+    loop {
+        let page = session
+            .scan(0, cursor, "*")
+            .await
+            .map_err(|e| e.to_string())?;
+        found.extend(page.keys.into_iter().map(|entry| entry.name));
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if kind == "redis" {
+        run(session, &[b"SELECT", b"2"]).await?;
+        run(session, &[b"SET", binary, b"second"]).await?;
+        let page = session
+            .inspect_bytes(2, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(
+            matches!(page.value,RedisKeyValue::String{value:RedisValue::Text(v),..} if v=="second")
+        );
+        run(session, &[b"DEL", binary]).await?;
+        run(session, &[b"SELECT", b"0"]).await?;
+    }
+    for (key, expected) in fixtures {
+        assert!(found.iter().any(|name| name == key));
+        let page = session
+            .inspect_bytes(0, key)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(
+            matches!(page.value,RedisKeyValue::String{value:RedisValue::Text(v),..} if v==expected)
+        );
+        run(session, &[b"DEL", key]).await?;
+    }
+    if kind == "redis-json" {
+        run(session, &[b"JSON.SET", binary, b"$", br#"{"n":1}"#]).await?;
+        run(session, &[b"SET", literal, b"keep"]).await?;
+        let doc = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        let RedisKeyValue::Json(doc) = doc.value else {
+            return Err("Missing binary document".into());
+        };
+        let edit = session
+            .review_json(&doc, r#"{"n":2}"#.into())
+            .map_err(|e| e.to_string())?;
+        session.apply_json(edit).await.map_err(|e| e.to_string())?;
+        let doc = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(doc.value,RedisKeyValue::Json(ref d) if d.text()==r#"{"n":2}"#));
+        run(session, &[b"DEL", binary]).await?;
+        run(session, &[b"XADD", binary, b"*", b"k", b"a"]).await?;
+        let stream = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        let review = session
+            .review_module(&stream, r#"[["k","b"]]"#.into(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(review.command(), r#"XADD "item:\xff\x00" NOMKSTREAM * k b"#);
+        session
+            .apply_module(review)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?
+                .length,
+            Some(2)
+        );
+        let unmodified = session
+            .inspect_bytes(0, literal)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(
+            matches!(unmodified.value,RedisKeyValue::String{value:RedisValue::Text(v),..} if v=="keep")
+        );
+        run(session, &[b"DEL", binary, literal]).await?;
+    }
     Ok(())
 }
 

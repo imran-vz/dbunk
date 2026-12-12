@@ -21,9 +21,9 @@ pub(crate) mod modules;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct KeyPayload {
+pub struct KeyPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
 }
 
 #[derive(Debug, Serialize)]
@@ -59,53 +59,53 @@ pub async fn fetch_key_metadata(
 /// [`fetch_key_metadata`] on a caller-owned connection (the native session).
 pub async fn fetch_key_metadata_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &KeyPayload,
+    payload: &KeyPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<KeyMetadata, String> {
     let key_type: String = conn
-        .key_type(&payload.key)
+        .key_type(payload.key.as_ref())
         .await
         .map_err(connection::redis_err)?;
     let ttl: i64 = redis::cmd("TTL")
-        .arg(&payload.key)
+        .arg(payload.key.as_ref())
         .query_async(&mut *conn)
         .await
         .map_err(connection::redis_err)?;
     let encoding: Option<String> = redis::cmd("OBJECT")
         .arg("ENCODING")
-        .arg(&payload.key)
+        .arg(payload.key.as_ref())
         .query_async(&mut *conn)
         .await
         .ok();
 
     let element_count = match key_type.as_str() {
         "string" => redis::cmd("STRLEN")
-            .arg(&payload.key)
+            .arg(payload.key.as_ref())
             .query_async::<i64>(&mut *conn)
             .await
             .ok()
             .map(|n| n.max(0) as u64),
         "hash" => conn
-            .hlen::<_, i64>(&payload.key)
+            .hlen::<_, i64>(payload.key.as_ref())
             .await
             .ok()
             .map(|n| n as u64),
         "list" => conn
-            .llen::<_, i64>(&payload.key)
+            .llen::<_, i64>(payload.key.as_ref())
             .await
             .ok()
             .map(|n| n as u64),
         "set" => conn
-            .scard::<_, i64>(&payload.key)
+            .scard::<_, i64>(payload.key.as_ref())
             .await
             .ok()
             .map(|n| n as u64),
         "zset" => conn
-            .zcard::<_, i64>(&payload.key)
+            .zcard::<_, i64>(payload.key.as_ref())
             .await
             .ok()
             .map(|n| n as u64),
         "stream" => redis::cmd("XLEN")
-            .arg(&payload.key)
+            .arg(payload.key.as_ref())
             .query_async::<i64>(&mut *conn)
             .await
             .ok()
@@ -128,9 +128,9 @@ pub async fn fetch_key_metadata_on<C: redis::aio::ConnectionLike + Send>(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchStringPayload {
+pub struct FetchStringPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u32,
 }
@@ -158,10 +158,10 @@ pub async fn fetch_string(
 /// [`fetch_string`] on a caller-owned connection (the native session).
 pub async fn fetch_string_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchStringPayload,
+    payload: &FetchStringPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<StringValuePayload, String> {
     let total: i64 = conn
-        .strlen(&payload.key)
+        .strlen(payload.key.as_ref())
         .await
         .map_err(connection::redis_err)?;
     let total_bytes = total.max(0) as u64;
@@ -176,7 +176,7 @@ pub async fn fetch_string_on<C: redis::aio::ConnectionLike + Send>(
     // Always a bounded prefix: the value can grow between STRLEN and the
     // read, so a plain GET could still return an unbounded reply.
     let bytes: Vec<u8> = redis::cmd("GETRANGE")
-        .arg(&payload.key)
+        .arg(payload.key.as_ref())
         .arg(0)
         .arg(i64::from(payload.max_bytes) - 1)
         .query_async(&mut *conn)
@@ -208,9 +208,9 @@ fn prefix_extent(measured: u64, read: usize, max_bytes: u32) -> (u64, bool) {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchHashPayload {
+pub struct FetchHashPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     /// `full` or `scan`. The inspector picks `full` when HLEN is
     /// below the threshold (default 500), else `scan`.
     #[serde(default)]
@@ -253,12 +253,12 @@ pub async fn fetch_hash(
 /// [`fetch_hash`] on a caller-owned connection (the native session).
 pub async fn fetch_hash_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchHashPayload,
+    payload: &FetchHashPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<HashValuePayload, String> {
     match payload.mode {
         HashMode::Full => {
             let raw: redis::Value = redis::cmd("HGETALL")
-                .arg(&payload.key)
+                .arg(payload.key.as_ref())
                 .query_async(&mut *conn)
                 .await
                 .map_err(connection::redis_err)?;
@@ -270,7 +270,7 @@ pub async fn fetch_hash_on<C: redis::aio::ConnectionLike + Send>(
         HashMode::Scan => {
             let cursor = payload.cursor.clone().unwrap_or_else(|| "0".to_string());
             let mut cmd = redis::cmd("HSCAN");
-            cmd.arg(&payload.key)
+            cmd.arg(payload.key.as_ref())
                 .arg(&cursor)
                 .arg("COUNT")
                 .arg(payload.count);
@@ -305,9 +305,9 @@ fn pair_up(values: redis::Value) -> Result<Vec<(SerializedValue, SerializedValue
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchListPayload {
+pub struct FetchListPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     #[serde(default)]
     pub start: i64,
     #[serde(default = "default_list_stop")]
@@ -337,7 +337,7 @@ pub async fn fetch_list(
 /// [`fetch_list`] on a caller-owned connection (the native session).
 pub async fn fetch_list_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchListPayload,
+    payload: &FetchListPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<ListValuePayload, String> {
     let (lrange_start, lrange_stop) = if payload.reverse {
         // Tail-first paging needs head-indexed LRANGE bounds derived
@@ -345,7 +345,7 @@ pub async fn fetch_list_on<C: redis::aio::ConnectionLike + Send>(
         // negative index the UI sends back on Save target different
         // elements (see review 2026-05-14 P0-2).
         let len: i64 = redis::cmd("LLEN")
-            .arg(&payload.key)
+            .arg(payload.key.as_ref())
             .query_async(&mut *conn)
             .await
             .map_err(connection::redis_err)?;
@@ -357,7 +357,7 @@ pub async fn fetch_list_on<C: redis::aio::ConnectionLike + Send>(
         (payload.start, payload.stop)
     };
     let raw: Vec<redis::Value> = redis::cmd("LRANGE")
-        .arg(&payload.key)
+        .arg(payload.key.as_ref())
         .arg(lrange_start)
         .arg(lrange_stop)
         .query_async(&mut *conn)
@@ -388,9 +388,9 @@ fn tail_lrange_args(len: i64, page_start: i64, page_stop: i64) -> Option<(i64, i
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchSetPayload {
+pub struct FetchSetPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     #[serde(default)]
     pub mode: SetMode,
     #[serde(default = "default_scan_count")]
@@ -427,12 +427,12 @@ pub async fn fetch_set(
 /// [`fetch_set`] on a caller-owned connection (the native session).
 pub async fn fetch_set_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchSetPayload,
+    payload: &FetchSetPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<SetValuePayload, String> {
     match payload.mode {
         SetMode::Full => {
             let raw: Vec<redis::Value> = redis::cmd("SMEMBERS")
-                .arg(&payload.key)
+                .arg(payload.key.as_ref())
                 .query_async(&mut *conn)
                 .await
                 .map_err(connection::redis_err)?;
@@ -444,7 +444,7 @@ pub async fn fetch_set_on<C: redis::aio::ConnectionLike + Send>(
         SetMode::Scan => {
             let cursor = payload.cursor.clone().unwrap_or_else(|| "0".to_string());
             let mut cmd = redis::cmd("SSCAN");
-            cmd.arg(&payload.key)
+            cmd.arg(payload.key.as_ref())
                 .arg(&cursor)
                 .arg("COUNT")
                 .arg(payload.count);
@@ -469,9 +469,9 @@ pub async fn fetch_set_on<C: redis::aio::ConnectionLike + Send>(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchSortedSetPayload {
+pub struct FetchSortedSetPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     #[serde(default)]
     pub mode: ZsetMode,
     #[serde(default)]
@@ -512,7 +512,7 @@ pub async fn fetch_sorted_set(
 /// [`fetch_sorted_set`] on a caller-owned connection (the native session).
 pub async fn fetch_sorted_set_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchSortedSetPayload,
+    payload: &FetchSortedSetPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<SortedSetValuePayload, String> {
     match payload.mode {
         ZsetMode::Rank => {
@@ -522,7 +522,7 @@ pub async fn fetch_sorted_set_on<C: redis::aio::ConnectionLike + Send>(
                 "ZRANGE"
             };
             let raw: Vec<redis::Value> = redis::cmd(cmd_name)
-                .arg(&payload.key)
+                .arg(payload.key.as_ref())
                 .arg(payload.start)
                 .arg(payload.stop)
                 .arg("WITHSCORES")
@@ -548,7 +548,7 @@ pub async fn fetch_sorted_set_on<C: redis::aio::ConnectionLike + Send>(
                 "ZRANGEBYSCORE"
             };
             let raw: Vec<redis::Value> = redis::cmd(cmd_name)
-                .arg(&payload.key)
+                .arg(payload.key.as_ref())
                 .arg(if payload.reverse { &max } else { &min })
                 .arg(if payload.reverse { &min } else { &max })
                 .arg("WITHSCORES")
@@ -588,9 +588,9 @@ fn parse_zset_entries(values: Vec<redis::Value>) -> Result<Vec<(SerializedValue,
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FetchStreamPayload {
+pub struct FetchStreamPayload<K = String> {
     pub connection_id: String,
-    pub key: String,
+    pub key: K,
     #[serde(default = "default_stream_start")]
     pub start: String,
     #[serde(default = "default_stream_end")]
@@ -632,7 +632,7 @@ pub async fn fetch_stream(
 /// [`fetch_stream`] on a caller-owned connection (the native session).
 pub async fn fetch_stream_on<C: redis::aio::ConnectionLike + Send>(
     conn: &mut C,
-    payload: &FetchStreamPayload,
+    payload: &FetchStreamPayload<impl AsRef<[u8]> + Sync>,
 ) -> Result<StreamValuePayload, String> {
     let cmd_name = if payload.reverse {
         "XREVRANGE"
@@ -640,7 +640,7 @@ pub async fn fetch_stream_on<C: redis::aio::ConnectionLike + Send>(
         "XRANGE"
     };
     let raw: Vec<redis::Value> = redis::cmd(cmd_name)
-        .arg(&payload.key)
+        .arg(payload.key.as_ref())
         .arg(if payload.reverse {
             &payload.end
         } else {

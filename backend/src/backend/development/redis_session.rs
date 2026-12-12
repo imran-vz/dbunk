@@ -765,12 +765,12 @@ impl Connections {
     pub async fn inspect(
         &self,
         db: u8,
-        key: &str,
+        key: &[u8],
         attempt: &mut Attempt,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         self.check()?;
         let node = self.routes.as_ref().map_or(0, |routes| {
-            let slot = routing::slot(key.as_bytes());
+            let slot = routing::slot(key);
             attempt.slot = Some(slot);
             attempt.asking.unwrap_or_else(|| routes.owner(slot))
         });
@@ -783,7 +783,7 @@ impl Connections {
                 &self.connection_id,
                 self.epoch,
                 db,
-                key.into(),
+                key,
             ),
         )
         .await;
@@ -1172,14 +1172,14 @@ async fn inspect_on(
     connection_id: &str,
     epoch: uuid::Uuid,
     db: u8,
-    key: String,
+    key: &[u8],
 ) -> Result<RedisKeyInspection, String> {
     let id = || connection_id.to_owned();
     let metadata = key_inspector::fetch_key_metadata_on(
         connection,
         &KeyPayload {
             connection_id: id(),
-            key: key.clone(),
+            key,
         },
     )
     .await?;
@@ -1281,7 +1281,7 @@ async fn inspect_on(
                 connection,
                 &FetchStreamPayload {
                     connection_id: id(),
-                    key: key.clone(),
+                    key,
                     start: "-".into(),
                     end: "+".into(),
                     count: REDIS_INSPECT_ITEMS,
@@ -1292,7 +1292,7 @@ async fn inspect_on(
             module = module_edit::Snapshot::stream(
                 epoch,
                 db,
-                &key,
+                key,
                 metadata.element_count,
                 &reply.entries,
             )
@@ -1306,17 +1306,17 @@ async fn inspect_on(
                     .collect(),
             )
         }
-        other if json::is_json(other) => json::read(connection, epoch, db, key).await?,
+        other if json::is_json(other) => json::read(connection, epoch, db, key.to_vec()).await?,
         other => {
             use key_inspector::modules::{inspect, Preview};
-            match inspect(connection, other, &key, REDIS_INSPECT_ITEMS).await? {
+            match inspect(connection, other, key, REDIS_INSPECT_ITEMS).await? {
                 Preview::Rows { rows, truncated } => {
                     longer = truncated;
                     let fields = bound_pairs(rows, &mut budget);
-                    module = module_edit::Snapshot::capture(epoch, db, &key, other, &fields)
+                    module = module_edit::Snapshot::capture(epoch, db, key, other, &fields)
                         .map(std::sync::Arc::new);
                     if other == "TSDB-TYPE" {
-                        series = sample::Snapshot::capture(epoch, db, key, &fields)
+                        series = sample::Snapshot::capture(epoch, db, key.to_vec(), &fields)
                             .map(std::sync::Arc::new);
                     }
                     RedisKeyValue::Module(fields)

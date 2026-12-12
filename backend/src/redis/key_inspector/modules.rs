@@ -21,7 +21,7 @@ pub(crate) enum Preview {
 pub(crate) async fn inspect(
     connection: &mut (impl ConnectionLike + Send),
     kind: &str,
-    key: &str,
+    key: &[u8],
     limit: u32,
 ) -> Result<Preview, String> {
     let name = match kind {
@@ -160,7 +160,7 @@ mod tests {
             ]))),
         };
         let Preview::Rows { rows, truncated } =
-            inspect(&mut conn, "TSDB-TYPE", "cpu a", 2).await.unwrap()
+            inspect(&mut conn, "TSDB-TYPE", b"cpu a", 2).await.unwrap()
         else {
             panic!("missing samples");
         };
@@ -189,13 +189,13 @@ mod tests {
             )),
         };
         assert!(matches!(
-            inspect(&mut conn, "Unknown", "visitors", 200)
+            inspect(&mut conn, "Unknown", b"visitors", 200)
                 .await
                 .unwrap(),
             Preview::Unknown
         ));
         assert!(matches!(
-            inspect(&mut conn, "MBbloom--", "visitors", 200)
+            inspect(&mut conn, "MBbloom--", b"visitors", 200)
                 .await
                 .unwrap(),
             Preview::Unavailable("BF.INFO")

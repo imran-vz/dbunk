@@ -121,24 +121,15 @@ pub fn quote_key(name: &[u8]) -> String {
     out
 }
 
-/// Key bytes as one line: UTF-8 as is, other bytes and controls escaped.
+/// Keep escape sequences distinct from keys containing literal backslashes.
+/// The empty key is rendered as two quotes, an actual quote is escaped.
 pub fn display_key(name: &[u8]) -> String {
-    let mut out = String::new();
-    for chunk in name.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            match c {
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        for byte in chunk.invalid() {
-            out.push_str(&format!("\\x{byte:02x}"));
-        }
+    let mut quoted = quote_key(name);
+    if !name.is_empty() {
+        quoted.pop();
+        quoted.remove(0);
     }
-    out
+    quoted
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -856,6 +847,9 @@ mod tests {
 
     #[test]
     fn binary_and_control_key_bytes_are_escaped_on_one_line() {
+        assert_ne!(display_key(b"\xff"), display_key(br"\xff"));
+        assert_ne!(display_key(b""), display_key(b"\"\""));
+        assert_ne!(display_key("\u{80}".as_bytes()), display_key(b"\x80"));
         assert_eq!(display_key(b"user:1"), "user:1");
         assert_eq!(display_key(b"a\nb\x00"), "a\\nb\\x00");
         assert_eq!(display_key(&[0xff, b'k']), "\\xffk");

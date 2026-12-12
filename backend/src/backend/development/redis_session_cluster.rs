@@ -788,12 +788,22 @@ impl RedisSession {
         db: u8,
         key: String,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
+        self.inspect_bytes(db, key.as_bytes()).await
+    }
+
+    /// Redis key identity is the selected database and the exact bytes, even
+    /// across a slot redirect. Only the UI escapes them for display.
+    pub async fn inspect_bytes(
+        &self,
+        db: u8,
+        key: &[u8],
+    ) -> Result<RedisKeyInspection, RedisSessionError> {
         let mut attempt = Attempt::default();
         if self.sentinel {
             return self
                 .checked_sentinel(true)
                 .await?
-                .inspect(db, &key, &mut attempt)
+                .inspect(db, key, &mut attempt)
                 .await;
         }
         let Some(seed) = &self.cluster_seed else {
@@ -801,11 +811,11 @@ impl RedisSession {
                 .active
                 .read()
                 .await
-                .inspect(db, &key, &mut attempt)
+                .inspect(db, key, &mut attempt)
                 .await;
         };
         let mut active = self.active.write().await;
-        let result = active.inspect(db, &key, &mut attempt).await;
+        let result = active.inspect(db, key, &mut attempt).await;
         let Some(redirect) = attempt.redirect else {
             return result;
         };
@@ -813,7 +823,7 @@ impl RedisSession {
         // Dropping an inspection after ASKING must not leave that flag armed
         // for an unrelated request on the browse lane.
         let mut guard = InFlight(Some(&active));
-        let result = active.inspect(db, &key, &mut retry).await;
+        let result = active.inspect(db, key, &mut retry).await;
         guard.0 = None;
         if retry.redirect.is_some() {
             return Err(active.lose(cluster::CHANGED.into()));

@@ -17,7 +17,7 @@ const EXPIRY: &str =
 pub struct RedisJsonDocument {
     epoch: Uuid,
     db: u8,
-    key: String,
+    key: Vec<u8>,
     raw: String,
 }
 
@@ -76,7 +76,7 @@ pub(super) async fn read(
     connection: &mut (impl redis::aio::ConnectionLike + Send),
     epoch: Uuid,
     db: u8,
-    key: String,
+    key: Vec<u8>,
 ) -> Result<RedisKeyValue, String> {
     // The module's memory estimate and the serialized size differ. Check
     // both, and never offer a truncated document to the editor.
@@ -121,7 +121,7 @@ pub(super) async fn read(
     }))
 }
 
-fn authorized(policy: RedisPolicy, key: &str, replacement: &str) -> Result<(), RedisSessionError> {
+fn authorized(policy: RedisPolicy, key: &[u8], replacement: &str) -> Result<(), RedisSessionError> {
     if policy.read_only {
         return Err(failed("This connection is read-only"));
     }
@@ -130,7 +130,7 @@ fn authorized(policy: RedisPolicy, key: &str, replacement: &str) -> Result<(), R
     }
     let command = [
         b"JSON.SET".to_vec(),
-        key.as_bytes().to_vec(),
+        key.to_vec(),
         b".".to_vec(),
         replacement.as_bytes().to_vec(),
         b"XX".to_vec(),
@@ -173,9 +173,10 @@ impl RedisSession {
         let document = &review.original;
         authorized(self.policy, &document.key, &review.replacement)?;
         let active = self.edit_guard(document.epoch, STALE).await?;
-        let node = active.routes.as_ref().map_or(0, |routes| {
-            routes.owner(routing::slot(document.key.as_bytes()))
-        });
+        let node = active
+            .routes
+            .as_ref()
+            .map_or(0, |routes| routes.owner(routing::slot(&document.key)));
         let mut lane = active.browse[node].lock().await;
         let mut guard = cluster_session::InFlight(Some(&active));
         let result = tokio::time::timeout(self.timeouts.command, async {

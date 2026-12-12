@@ -15,7 +15,7 @@ const NUMBER_LIMIT: usize = 128;
 pub(super) struct Snapshot {
     epoch: Uuid,
     db: u8,
-    key: String,
+    key: Vec<u8>,
     points: Vec<Option<(i64, String)>>,
 }
 
@@ -31,13 +31,13 @@ impl Snapshot {
     pub(super) fn capture(
         epoch: Uuid,
         db: u8,
-        key: String,
+        key: Vec<u8>,
         rows: &[(RedisValue, RedisValue)],
     ) -> Option<Self> {
         // Older module versions may treat the key itself as a DEBUG option
         // of TS.INFO, which would enumerate every chunk.
         if key.len() + EDIT.len() + 2 * NUMBER_LIMIT + 32 > REDIS_COMMAND_BYTES
-            || key.eq_ignore_ascii_case("DEBUG")
+            || key.eq_ignore_ascii_case(b"DEBUG")
         {
             return None;
         }
@@ -77,7 +77,7 @@ impl RedisKeyInspection {
 pub struct RedisSampleReview {
     epoch: Uuid,
     db: u8,
-    key: String,
+    key: Vec<u8>,
     timestamp: i64,
     original: String,
     replacement: String,
@@ -98,7 +98,7 @@ impl RedisSampleReview {
     pub fn command(&self) -> String {
         format!(
             "TS.ADD {} {} {} ON_DUPLICATE LAST",
-            quote_arg(self.key.as_bytes()),
+            quote_arg(&self.key),
             self.timestamp,
             self.replacement
         )
@@ -112,7 +112,7 @@ impl RedisSampleReview {
             b"EVAL".to_vec(),
             EDIT.as_bytes().to_vec(),
             b"1".to_vec(),
-            self.key.as_bytes().to_vec(),
+            self.key.clone(),
             self.timestamp.to_string().into_bytes(),
             self.original.as_bytes().to_vec(),
             self.replacement.as_bytes().to_vec(),
@@ -183,9 +183,10 @@ impl RedisSession {
     pub async fn apply_sample(&self, review: RedisSampleReview) -> Result<(), RedisSessionError> {
         review.authorize(self.policy)?;
         let active = self.edit_guard(review.epoch, STALE).await?;
-        let node = active.routes.as_ref().map_or(0, |routes| {
-            routes.owner(routing::slot(review.key.as_bytes()))
-        });
+        let node = active
+            .routes
+            .as_ref()
+            .map_or(0, |routes| routes.owner(routing::slot(&review.key)));
         let mut lane = active.browse[node].lock().await;
         let mut guard = cluster_session::InFlight(Some(&active));
         if let Err(error) = active.switch_db(&mut lane, review.db).await {

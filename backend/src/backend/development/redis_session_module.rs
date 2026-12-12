@@ -53,7 +53,7 @@ impl RedisModuleEdit {
 pub(super) struct Snapshot {
     epoch: Uuid,
     db: u8,
-    key: String,
+    key: Vec<u8>,
     kind: RedisModuleEdit,
     metric: i64,
     latest_value: Option<String>,
@@ -69,7 +69,7 @@ impl Snapshot {
     pub(super) fn stream(
         epoch: Uuid,
         db: u8,
-        key: &str,
+        key: &[u8],
         length: Option<u64>,
         entries: &[key_inspector::StreamEntry],
     ) -> Option<Self> {
@@ -100,7 +100,7 @@ impl Snapshot {
     pub(super) fn capture(
         epoch: Uuid,
         db: u8,
-        key: &str,
+        key: &[u8],
         name: &str,
         fields: &[(RedisValue, RedisValue)],
     ) -> Option<Self> {
@@ -113,7 +113,7 @@ impl Snapshot {
             "CMSk-TYPE" => RedisModuleEdit::CountMin,
             "TopK-TYPE" => RedisModuleEdit::TopK,
             "TDIS-TYPE" => RedisModuleEdit::TDigest,
-            "TSDB-TYPE" if !key.eq_ignore_ascii_case("DEBUG") => RedisModuleEdit::TimeSeries,
+            "TSDB-TYPE" if !key.eq_ignore_ascii_case(b"DEBUG") => RedisModuleEdit::TimeSeries,
             _ => return None,
         };
         let mut latest_value = None;
@@ -160,7 +160,7 @@ impl RedisKeyInspection {
 /// Only a successful, read-only preflight can produce a consumable review.
 pub struct RedisModuleReview {
     snapshot: Arc<Snapshot>,
-    write: Vec<String>,
+    write: Vec<Vec<u8>>,
     fingerprint: String,
     count: Option<i64>,
     may_displace: bool,
@@ -170,7 +170,7 @@ impl RedisModuleReview {
     pub fn command(&self) -> String {
         self.write
             .iter()
-            .map(|s| quote_arg(s.as_bytes()))
+            .map(|s| quote_arg(s))
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -231,7 +231,7 @@ impl RedisModuleReview {
                     return Err(failed(STREAM_INPUT));
                 }
                 let mut words = vec!["XADD".into(), key, "NOMKSTREAM".into(), "*".into()];
-                words.extend(pairs.into_iter().flatten());
+                words.extend(pairs.into_iter().flatten().map(String::into_bytes));
                 words
             }
             Bloom => vec![
@@ -239,28 +239,38 @@ impl RedisModuleReview {
                 key,
                 "NOCREATE".into(),
                 "ITEMS".into(),
-                value,
+                value.into_bytes(),
             ],
             Cuckoo => vec![
                 "CF.INSERTNX".into(),
                 key,
                 "NOCREATE".into(),
                 "ITEMS".into(),
-                value,
+                value.into_bytes(),
             ],
             CountMin => {
                 let n = amount.unwrap_or(1);
                 if !(1..=1_000_000).contains(&n) {
                     return Err(failed("Enter an increment from 1 to 1000000"));
                 }
-                vec!["CMS.INCRBY".into(), key, value, n.to_string()]
+                vec![
+                    "CMS.INCRBY".into(),
+                    key,
+                    value.into_bytes(),
+                    n.to_string().into_bytes(),
+                ]
             }
             TopK => match amount {
-                None => vec!["TOPK.ADD".into(), key, value],
-                Some(n @ 1..=100_000) => vec!["TOPK.INCRBY".into(), key, value, n.to_string()],
+                None => vec!["TOPK.ADD".into(), key, value.into_bytes()],
+                Some(n @ 1..=100_000) => vec![
+                    "TOPK.INCRBY".into(),
+                    key,
+                    value.into_bytes(),
+                    n.to_string().into_bytes(),
+                ],
                 _ => return Err(failed("Enter a Top-K increment from 1 to 100000")),
             },
-            TDigest => vec!["TDIGEST.ADD".into(), key, numeric()?],
+            TDigest => vec!["TDIGEST.ADD".into(), key, numeric()?.into_bytes()],
             TimeSeries => {
                 let ts = timestamp
                     .filter(|ts| (0..=MAX_EXACT).contains(ts))
@@ -273,8 +283,8 @@ impl RedisModuleReview {
                 vec![
                     "TS.ADD".into(),
                     key,
-                    ts.to_string(),
-                    numeric()?,
+                    ts.to_string().into_bytes(),
+                    numeric()?.into_bytes(),
                     "ON_DUPLICATE".into(),
                     "BLOCK".into(),
                 ]
@@ -301,7 +311,7 @@ impl RedisModuleReview {
             "EVAL"
         };
         let mut args = vec![
-            eval.to_string(),
+            eval.as_bytes().to_vec(),
             if self.snapshot.kind == RedisModuleEdit::Stream {
                 STREAM_GUARD.into()
             } else {
@@ -309,8 +319,8 @@ impl RedisModuleReview {
             },
             "1".into(),
             self.snapshot.key.clone(),
-            self.fingerprint.clone(),
-            self.snapshot.metric.to_string(),
+            self.fingerprint.as_bytes().to_vec(),
+            self.snapshot.metric.to_string().into_bytes(),
             self.write[0].clone(),
         ];
         args.extend_from_slice(&self.write[2..]);
@@ -320,11 +330,17 @@ impl RedisModuleReview {
         ) {
             // Guard input only. The script removes this before ACL checks
             // and executes exactly the command displayed in the review.
-            args.push(self.snapshot.latest_value.clone().unwrap_or_default());
+            args.push(
+                self.snapshot
+                    .latest_value
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec(),
+            );
         }
         for command in [&self.write, &args] {
-            let words: Vec<_> = command.iter().map(|s| s.as_bytes().to_vec()).collect();
-            match admit(&words, true, policy, false) {
+            match admit(command, true, policy, false) {
                 None => (),
                 Some(RedisConsoleOutcome::Refused { reason }) => {
                     return Err(RedisSessionError::Failed(reason))
@@ -447,7 +463,7 @@ impl RedisSession {
         let node = active
             .routes
             .as_ref()
-            .map_or(0, |routes| routes.owner(routing::slot(m.key.as_bytes())));
+            .map_or(0, |routes| routes.owner(routing::slot(&m.key)));
         let mut lane = active.browse[node].lock().await;
         let mut guard = cluster_session::InFlight(Some(&active));
         if let Err(error) = active.switch_db(&mut lane, m.db).await {
