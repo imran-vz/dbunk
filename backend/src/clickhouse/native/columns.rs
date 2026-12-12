@@ -1,6 +1,7 @@
 //! Use the server's declared native column layout. Decode the wire values under an
 //! explicit budget: readers which allocate directly from nested offsets or
 //! expand an entire low-cardinality dictionary can exceed the response cap.
+pub(super) mod aggregate;
 mod object;
 mod prefix;
 mod shared;
@@ -254,6 +255,11 @@ fn column<'a>(
         }
         let mut values = Vec::with_capacity(count);
         match ty {
+            Layout::Aggregate(state) => {
+                for _ in 0..count {
+                    values.push(Some(state.read(input, remaining).await?));
+                }
+            }
             Layout::Nothing => {
                 bytes(input, count as u64).await?;
                 values.resize(count, None);

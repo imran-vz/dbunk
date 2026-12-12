@@ -151,3 +151,15 @@ async fn malformed_row_binary_cannot_escape_its_frame_or_trigger_unbounded_work(
         );
     }
 }
+
+#[tokio::test]
+async fn shared_simple_aggregate_reads_the_declared_result_type() {
+    let mut value = vec![0x2e];
+    put_text(&mut value, "sum");
+    value.extend([0, 1, 0x04]);
+    value.extend(123u64.to_le_bytes());
+    let data = response(packet(&[value.clone()])).await.unwrap();
+    assert_eq!(data.rows[0], [Some("123".into()), Some("99".into())]);
+    value[5] = 1;
+    assert!(response(packet(&[value])).await.is_err());
+}

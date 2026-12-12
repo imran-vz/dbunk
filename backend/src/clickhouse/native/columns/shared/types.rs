@@ -248,6 +248,15 @@ impl Decoder<'_> {
                     return Ok(Layout::Dynamic);
                 }
                 0x2d => return Ok(Layout::Bool),
+                // SimpleAggregateFunction stores its ordinary result type.
+                // Parameterized functions use a separate binary Field grammar.
+                0x2e => {
+                    let name = self.name(input).await?;
+                    if name.is_empty() || var(input).await? != 0 || var(input).await? != 1 {
+                        return Err(protocol(UNSUPPORTED));
+                    }
+                    return self.layout(input, depth + 1).await;
+                }
                 0x30 => return self.json(input, depth).await,
                 0x31 => Type::BFloat16,
                 0x32 => return Ok(Layout::Time(None)),

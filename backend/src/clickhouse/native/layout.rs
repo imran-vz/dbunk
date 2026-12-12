@@ -1,7 +1,7 @@
 //! ClickHouse emits composite type names with optional field names and
 //! quoted literals. Retain names for rendering while normalizing aliases
 //! to their actual native column streams. Keep the original metadata intact.
-use super::{protocol, Error};
+use super::{columns::aggregate, protocol, Error};
 use klickhouse::{Type, Tz};
 use std::collections::HashSet;
 
@@ -18,6 +18,7 @@ pub(super) enum Encoding {
 
 pub(super) enum Layout {
     Scalar(Type),
+    Aggregate(Box<aggregate::State>),
     UInt512,
     Int512,
     Decimal512(usize),
@@ -235,6 +236,18 @@ impl Layout {
             ("Array", Some([arg])) => Self::Array(boxed(arg)?),
             ("Map", Some([key, value])) => Self::Map(boxed(key)?, boxed(value)?),
             ("SimpleAggregateFunction", Some([_, value])) => child(value)?,
+            ("AggregateFunction", Some(args)) => {
+                let args = args.strip_prefix(&["0"]).unwrap_or(args);
+                let (name, value) = match args {
+                    [name] => (*name, None),
+                    [name, value] => (
+                        *name,
+                        Some(child(value).map_err(|_| aggregate::unsupported())?),
+                    ),
+                    _ => return Err(aggregate::unsupported()),
+                };
+                Self::Aggregate(Box::new(aggregate::State::parse(name, value)?))
+            }
             ("Tuple" | "Nested", Some(fields)) => {
                 let mut names = HashSet::new();
                 let mut members = Vec::with_capacity(fields.len());

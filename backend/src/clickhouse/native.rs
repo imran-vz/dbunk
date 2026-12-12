@@ -328,6 +328,7 @@ pub(super) async fn query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod aggregate;
     mod dynamic;
     mod overflow;
 
