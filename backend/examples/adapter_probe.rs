@@ -35,7 +35,7 @@ async fn main() -> Result<(), String> {
         .await?;
     if kind == "sqlite" || kind == "sqlcipher" {
         let path = root.path().join("scratch.sqlite");
-        let settings = DevelopmentSqliteConnection {
+        let mut settings = DevelopmentSqliteConnection {
             name: kind.clone(),
             path: path.to_string_lossy().into_owned(),
             options: AdapterOptions {
@@ -54,15 +54,58 @@ async fn main() -> Result<(), String> {
         backend
             .create_sqlite_database(settings.clone(), key.clone())
             .await?;
-        let saved = backend
-            .save_development_engine_connection(
-                None,
-                DevelopmentEngineConnection::SQLite(settings),
-                key,
-                Default::default(),
-            )
+        let mut archive = settings.clone();
+        archive.path = root
+            .path()
+            .join("archive.sqlite")
+            .to_string_lossy()
+            .into_owned();
+        archive.options.sqlcipher = true;
+        let archive_key = id();
+        backend
+            .create_sqlite_database(archive.clone(), archive_key.clone())
             .await?;
+        settings.options.sqlite_attachments = serde_json::from_value(json!([{
+            "schema": "archive", "path": archive.path, "key":"passphrase"
+        }]))
+        .unwrap();
+        let keys = json!({"archive": archive_key}).to_string();
+        let form = DevelopmentEngineConnection::SQLite(settings);
+        let saved = backend
+            .save_engine_with_credentials(None, form.clone(), key, keys, Default::default())
+            .await?;
+        assert!(matches!(
+            backend
+                .test_engine_with_credentials(
+                    Some(saved.id.clone()),
+                    form.clone(),
+                    String::new(),
+                    String::new()
+                )
+                .await?,
+            DevelopmentConnectionTest::Reachable { .. }
+        ));
+        let wrong = backend
+            .test_engine_with_credentials(
+                Some(saved.id.clone()),
+                form,
+                String::new(),
+                json!({"archive":"wrong"}).to_string(),
+            )
+            .await;
+        assert!(
+            matches!(wrong, Ok(DevelopmentConnectionTest::Failed { .. })),
+            "Incorrect attachment passphrase accepted"
+        );
         let session = backend.open_sqlite_session(saved.id).await?;
+        session
+            .execute(
+                session.ticket(),
+                "CREATE TABLE archive.notes (body TEXT)".into(),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         let result = session
             .execute(
                 session.ticket(),
@@ -86,6 +129,10 @@ async fn main() -> Result<(), String> {
             );
         }
         exercise_grid(Grid::Sqlite(&session), "main", "items").await?;
+        session
+            .execute(session.ticket(), "DELETE FROM items".into(), true)
+            .await
+            .map_err(|e| e.to_string())?;
         session
             .execute(
                 session.ticket(),
@@ -347,10 +394,6 @@ async fn main() -> Result<(), String> {
         extra["ssl"] = json!(true);
         extra["options"]["mysqlTls"] = json!("verify-identity");
     }
-    if kind == "redis-tls" {
-        extra["options"]["clientCert"] = json!(env::var("DBUNK_CLIENT_CERT").unwrap());
-        extra["options"]["clientKey"] = json!(env::var("DBUNK_CLIENT_KEY").unwrap());
-    }
     if let Ok(ca) = env::var("DBUNK_CA") {
         if !kind.starts_with("postgres") {
             extra["options"]["caPath"] = json!(ca);
@@ -422,6 +465,25 @@ async fn main() -> Result<(), String> {
             )
             .await?;
         assert!(matches!(failure, DevelopmentConnectionTest::Failed { .. }));
+    }
+    if let Ok(cert) = env::var("DBUNK_CLIENT_CERT") {
+        let missing = serde_json::from_value(form.clone()).map_err(|e| e.to_string())?;
+        let rejected = backend
+            .test_development_engine_connection(None, missing, secret.clone())
+            .await?;
+        if !matches!(rejected, DevelopmentConnectionTest::Failed { .. }) {
+            return Err(
+                "The server accepted a connection without the required client certificate".into(),
+            );
+        }
+        let key = env::var("DBUNK_CLIENT_KEY").map_err(|_| "Missing client key")?;
+        if kind.starts_with("postgres") {
+            form["tls"]["clientCertPath"] = json!(cert);
+            form["tls"]["clientKeyPath"] = json!(key);
+        } else {
+            form["options"]["clientCert"] = json!(cert);
+            form["options"]["clientKey"] = json!(key);
+        }
     }
     if env::var("DBUNK_CA").is_ok() && !kind.starts_with("postgres-allow") {
         let mut wrong = form.clone();
@@ -730,6 +792,32 @@ async fn main() -> Result<(), String> {
                     );
                 }
             }
+            // Use the app's actual writer for both protocols. The ClickHouse
+            // VALUES parser can misread a fractional wall time before 1970.
+            let precise = format!("precise_types_{}", kind.replace('-', "_"));
+            session.query(&format!("CREATE TABLE default.{precise} (u UInt256, i Int256, d Decimal(38,9), t DateTime64(4, 'UTC')) ENGINE=MergeTree ORDER BY u"),true,&id()).await.map_err(|e|e.message)?;
+            let expected = vec![
+                Some("115792089237316195423570985008687907853269984665640564039457584007913129639935".into()),
+                Some("-57896044618658097711785492504343953926634992332820282019728792003956564819968".into()),
+                Some("123456789012345678901.123456789".into()), Some("1969-12-31 23:59:59.9999".into())];
+            Grid::ClickHouse(&session)
+                .apply(grid_changes::Change {
+                    namespace: "default".into(),
+                    table: precise.clone(),
+                    columns: vec!["u".into(), "i".into(), "d".into(), "t".into()],
+                    action: grid_changes::Action::Insert,
+                    rows: vec![expected.clone()],
+                })
+                .await?;
+            let sql = format!("SELECT u,i,d,toString(t) FROM default.{precise}");
+            let ClickHouseQueryOutcome::Rows(rows) = session
+                .query(&sql, true, &id())
+                .await
+                .map_err(|e| e.message)?
+            else {
+                return Err("Unexpected confirmation".into());
+            };
+            assert_eq!(rows.rows[0], expected);
             if kind.contains("-tcp") {
                 for sql in [
                     "CREATE TEMPORARY TABLE precise (id UInt64, price Decimal(38,9), tags Array(String), item Tuple(Int32,String), matrix Array(Array(Int32)))",
@@ -1020,6 +1108,37 @@ async fn main() -> Result<(), String> {
                 session.structure(db, &target, &id()).await?.columns.len(),
                 2
             );
+            if engine == "SQL Server" {
+                let wider = format!("{table}_wider");
+                remote_ddl(&session,&format!("CREATE TABLE {db}.{wider}(id int PRIMARY KEY,label nvarchar(60) NULL,amount decimal(18,2) NULL)")).await?;
+                remote_ddl(
+                    &session,
+                    &format!("ALTER TABLE {db}.{target} ADD amount decimal(10,2) NULL"),
+                )
+                .await?;
+                let diff = structure_diff::compare(
+                    &Snapshot::tabular(
+                        engine,
+                        db,
+                        &wider,
+                        &session.structure(db, &wider, &id()).await?,
+                    )?,
+                    &Snapshot::tabular(
+                        engine,
+                        db,
+                        &target,
+                        &session.structure(db, &target, &id()).await?,
+                    )?,
+                )?;
+                let sql = diff.migration.ok_or("No SQL Server widening suggestion")?;
+                assert!(sql.contains("ALTER COLUMN [amount] decimal(18,2) NULL"));
+                remote_ddl(&session, &sql).await?;
+                let shape = session.structure(db, &target, &id()).await?;
+                assert!(shape
+                    .columns
+                    .iter()
+                    .any(|c| c.name == "amount" && c.type_name.contains("decimal(18,2)")));
+            }
             let page = session.browse(db, table, None, 0, 101, &id()).await?;
             let review = session
                 .review_cell(CellChange {
@@ -1093,15 +1212,15 @@ async fn main() -> Result<(), String> {
                         },
                     )
                 };
-                let ddl = migration(
-                    Snapshot::postgres(
+                let diff = structure_diff::compare(
+                    &Snapshot::postgres(
                         "public",
                         "shape_source",
                         &capture("shape_source")
                             .await
                             .map_err(|e| format!("{e:?}"))?,
                     )?,
-                    Snapshot::postgres(
+                    &Snapshot::postgres(
                         "public",
                         "shape_target",
                         &capture("shape_target")
@@ -1109,6 +1228,8 @@ async fn main() -> Result<(), String> {
                             .map_err(|e| format!("{e:?}"))?,
                     )?,
                 )?;
+                let ddl = diff.migration.ok_or("Missing PostgreSQL migration")?;
+                assert!(ddl.contains("TYPE pg_catalog.numeric(18,2)"));
                 assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
                 backend
                     .close_data_document(&doc)
@@ -1211,6 +1332,35 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         let reply = command(session, args).await?;
         assert!(!matches!(reply, RedisValue::Error(_)), "{reply:?}");
     }
+    command(session, &["PEXPIRE", "metrics", "120000"]).await?;
+    let ttl = command(session, &["PEXPIRETIME", "metrics"]).await?;
+    let points = session
+        .inspect(0, "metrics".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let edit = session
+        .review_sample(&points, 0, "4.5".into())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(edit.timestamp(), 11);
+    let stale = session
+        .review_sample(&points, 0, "5".into())
+        .map_err(|e| e.to_string())?;
+    session
+        .apply_sample(edit)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(session.apply_sample(stale).await.is_err());
+    assert_eq!(command(session, &["PEXPIRETIME", "metrics"]).await?, ttl);
+    let points = session
+        .inspect(0, "metrics".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(points.sample(0), Some((11, "4.5")));
+    let deleted = session
+        .review_sample(&points, 1, "1".into())
+        .map_err(|e| e.to_string())?;
+    command(session, &["TS.DEL", "metrics", "10", "10"]).await?;
+    assert!(session.apply_sample(deleted).await.is_err());
     for key in ["metrics", "seen", "hits"] {
         let inspection = session
             .inspect(0, key.into())
@@ -1221,7 +1371,10 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         };
         assert!(!fields.is_empty());
         match key {
-            "metrics" => assert_eq!(fields[0].0, RedisValue::Int(11)),
+            "metrics" => {
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].0, RedisValue::Int(11));
+            }
             "hits" => assert!(fields.iter().any(|(_, v)| *v == RedisValue::Int(2))),
             _ => assert!(fields.iter().any(|(_, v)| *v == RedisValue::Int(1))),
         }
@@ -1265,7 +1418,8 @@ fn stream_fixture<F: std::future::Future<Output = Result<(), String>>>(
 
 async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {
     for sql in [
-        "CREATE TABLE dbunk.collections_probe (id int PRIMARY KEY, marker text, flags set<int>, scores map<text,bigint>, frozen_tags frozen<list<text>> )".into(),
+        "CREATE TYPE dbunk.profile (name text, scores frozen<list<int>>)".into(),
+        "CREATE TABLE dbunk.collections_probe (id int PRIMARY KEY, marker text, flags set<int>, scores map<text,bigint>, frozen_tags frozen<list<text>>, p frozen<profile>, pair frozen<tuple<text,bigint>>, amounts map<text,frozen<list<decimal>>> )".into(),
         schema::statement("Cassandra", "dbunk", "collections_probe", schema::Change::AddColumn, "tags", "list<text>")?,
         "INSERT INTO dbunk.collections_probe (id,marker,tags,flags,scores,frozen_tags) VALUES (1,'live',['a','O''Neil'],{1,3},{'x':9007199254740993},['old'])".into()
     ] {
@@ -1288,6 +1442,15 @@ async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {
                 (index("flags"), Some("[2,4]".into())),
                 (index("scores"), Some(r#"{"x":9007199254740995}"#.into())),
                 (index("frozen_tags"), Some(r#"["next"]"#.into())),
+                (
+                    index("p"),
+                    Some(r#"{"scores":[1,2],"name":"O'Neil"}"#.into()),
+                ),
+                (index("pair"), Some("[null,9007199254740993]".into())),
+                (
+                    index("amounts"),
+                    Some(r#"{"x":["123.4500","-0.005"]}"#.into()),
+                ),
             ],
         },
     };
@@ -1300,6 +1463,18 @@ async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {
     let next = session
         .browse("dbunk", "collections_probe", None, 0, 10, &id())
         .await?;
+    for (name, expected) in [
+        ("pair", "9007199254740993"),
+        ("amounts", "123.4500"),
+        ("p", "Neil"),
+    ] {
+        assert!(
+            next.rows[0][index(name)]
+                .as_deref()
+                .is_some_and(|value| value.contains(expected)),
+            "{name} mismatch"
+        );
+    }
     assert!(next.rows[0][index("scores")]
         .as_deref()
         .unwrap()
@@ -1595,5 +1770,10 @@ async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(
         .all(|row| row[1].as_deref() == Some("O'Brien")));
     grid.apply(change(Action::Delete, updated)).await?;
     assert!(grid.browse(namespace, table).await?.is_empty());
+    let batch = (1..=1001)
+        .map(|i| vec![Some(i.to_string()), Some(format!("batch {i}"))])
+        .collect();
+    grid.apply(change(Action::Insert, batch)).await?;
+    assert_eq!(grid.export(namespace, table)?.rows, 1001);
     Ok(())
 }

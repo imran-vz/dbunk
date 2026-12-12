@@ -110,9 +110,9 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
                 .as_ref()
                 .and_then(|t| t.server_name.as_deref())
                 .is_some_and(|name| !name.trim().is_empty());
-        if tls.root_cert_path.is_some() || tls.client_auth_configured() || explicit_name {
+        if tls.root_cert_path.is_some() || explicit_name {
             return Err(
-                "Choose a TLS-first mode to use PostgreSQL certificates or a server name override"
+                "Choose a verifying TLS mode for a PostgreSQL root certificate or server name override"
                     .into(),
             );
         }

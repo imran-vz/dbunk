@@ -153,7 +153,7 @@ impl std::fmt::Display for TlsMaterialError {
         match self {
             Self::PlainFirstMaterial { path } => write!(
                 f,
-                "PostgreSQL sslmode=allow starts in plaintext. Remove certificate material ({path}) or choose a verifying TLS mode."
+                "PostgreSQL sslmode=allow starts in plaintext. Remove the root certificate ({path}) or choose a verifying TLS mode."
             ),
             Self::ClientPairIncomplete { present, path } => write!(
                 f,
@@ -297,12 +297,9 @@ fn validate_plain_first_material(tls: &ResolvedTls) -> Result<(), TlsMaterialErr
     if tls.mode != PgTlsMode::Allow {
         return Ok(());
     }
-    if let Some(path) = tls
-        .root_cert_path
-        .as_deref()
-        .or(tls.client_cert_path.as_deref())
-        .or(tls.client_key_path.as_deref())
-    {
+    // Allow may present a client identity on its TLS retry. It cannot
+    // guarantee verification of the server on a successful plaintext attempt.
+    if let Some(path) = tls.root_cert_path.as_deref() {
         return Err(TlsMaterialError::PlainFirstMaterial {
             path: display_path(path),
         });
@@ -892,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_requires_an_explicit_fallback_driver_and_no_tls_material() {
+    fn allow_keeps_the_client_identity_for_fallback_but_rejects_a_trust_root() {
         let mut tls = ResolvedTls::with_mode("db.internal", PgTlsMode::Allow);
         assert!(matches!(tokio_ssl_mode(tls.mode), SslMode::Require));
         assert!(client_config(&tls).unwrap().is_some());
@@ -913,11 +910,14 @@ mod tests {
         tls.root_cert_path = None;
         tls.client_cert_path = Some(testdata("client.pem"));
         tls.client_key_path = Some(testdata("client-key.pem"));
+        assert!(client_config(&tls).unwrap().is_some());
+        assert!(native::client_config(&tls).unwrap().is_some());
+        assert!(apply_to_command(&tls, "db.internal", &mut Command::new("psql")).is_ok());
+        tls.client_key_path = None;
         assert!(matches!(
             client_config(&tls),
-            Err(TlsMaterialError::PlainFirstMaterial { .. })
+            Err(TlsMaterialError::ClientPairIncomplete { .. })
         ));
-        assert!(apply_to_command(&tls, "db.internal", &mut Command::new("psql")).is_err());
     }
 
     #[test]

@@ -111,7 +111,7 @@ impl fmt::Display for UriError {
             Self::UnsupportedTlsMode => {
                 "Unsupported sslmode. Use disable, allow, prefer, require, verify-ca or verify-full"
             }
-            Self::ConflictingAllowOptions => "Choose a TLS-first mode to use certificates or a server name override",
+            Self::ConflictingAllowOptions => "Choose a verifying TLS mode to use a root certificate or server name override",
             Self::InvalidDriverOption => "Invalid or conflicting PostgreSQL URI driver settings",
             Self::InvalidChannelBinding => {
                 "Use channel_binding=disable, prefer or require. Required binding needs a TLS-first mode"
@@ -448,14 +448,9 @@ pub fn build_postgres_uri(
     }
     let tls = &input.tls;
     if tls.mode == DevelopmentTlsMode::Allow
-        && [
-            &tls.root_cert_path,
-            &tls.client_cert_path,
-            &tls.client_key_path,
-            &tls.server_name,
-        ]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        && [&tls.root_cert_path, &tls.server_name]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()))
     {
         return Err(UriError::ConflictingAllowOptions);
     }

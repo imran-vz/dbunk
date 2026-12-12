@@ -433,9 +433,13 @@ fn allow_imports_explicitly_and_rejects_conflicting_security_settings() {
         assert_eq!(profile.tls.mode, DevelopmentTlsMode::Allow);
         assert!(!profile.tls_defaulted);
     }
+    let client = imported("postgresql://db/orders?sslmode=allow&sslcert=/cert&sslkey=/key");
+    assert_eq!(client.tls.mode, DevelopmentTlsMode::Allow);
+    assert_eq!(client.tls.client_cert_path.as_deref(), Some("/cert"));
+    assert_eq!(client.tls.client_key_path.as_deref(), Some("/key"));
     for text in [
         "host=db sslmode=allow channel_binding=require",
-        "postgresql://db/orders?sslmode=allow&sslcert=/cert&sslkey=/key",
+        "postgresql://db/orders?sslmode=allow&sslcert=/cert",
         "postgresql://db/orders?sslmode=allow&ssl=true",
         "jdbc:postgresql://db/orders?ssl=true&sslmode=allow",
         "jdbc:postgresql://db/orders?sslmode=allow&ssl=true",

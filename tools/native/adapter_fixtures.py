@@ -75,6 +75,10 @@ CASES = {
         ["sqlserver", "sqlserver-tls"],
     ),
 }
+# A separate fresh server for each policy keeps the ordinary TLS checks and
+# proves the missing-certificate rejection against the same login.
+for engine in ("postgres", "mysql", "clickhouse", "cassandra"):
+    CASES[engine + "-mtls"] = CASES[engine + "-tls"]
 
 
 def docker(*args, env=None, check=True, timeout=120):
@@ -176,7 +180,7 @@ def run_probe(binary, probe, port, env, secret):
             timeout=90,
         )
     print(
-        probe,
+        probe + (" (client certificate)" if "DBUNK_CLIENT_CERT" in env else ""),
         "PASS"
         if not result.returncode
         else "FAIL " + result.stderr[-1200:].replace(secret, "[redacted]"),
@@ -237,6 +241,9 @@ def mysql_route(binary, primary, env, secret):
 
 def run(kind, binary):
     image, ports, probes = CASES[kind]
+    mutual = kind.endswith("-mtls")
+    if mutual:
+        kind = kind.removesuffix("-mtls") + "-tls"
     name = "dbunk-test-" + uuid.uuid4().hex
     secret = "Test.29a" + secrets.token_hex(16)
     env = {
@@ -259,7 +266,7 @@ def run(kind, binary):
             flags += ["--entrypoint", "sh"]
             cmd = [
                 "-ec",
-                "chown postgres /tmp/tls.key; chmod 600 /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key",
+                "chown postgres /tmp/tls.key; chmod 600 /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/tls.crt -c ssl_key_file=/tmp/tls.key -c ssl_ca_file=/tmp/ca.crt",
             ]
     elif kind in ("mysql", "mysql-tls", "mariadb"):
         variables = {
@@ -357,6 +364,13 @@ wait""",
             "HEAP_NEWSIZE": "160M",
             "CASSANDRA_BROADCAST_RPC_ADDRESS": "127.0.0.1",
         }
+        if mutual:
+            variables["FIXTURE_STORE_PASS"] = secret
+            flags += ["--entrypoint", "sh"]
+            cmd = [
+                "-ec",
+                "keytool -importcert -noprompt -alias fixture -file /tmp/ca.crt -storetype PKCS12 -keystore /tmp/trust.p12 -storepass:env FIXTURE_STORE_PASS; chmod 644 /tmp/trust.p12; exec docker-entrypoint.sh cassandra -f",
+            ]
         if kind == "cassandra-auth":
             variables["TEST_CQL_PASSWORD"] = secret
         else:
@@ -384,11 +398,12 @@ wait""",
                     (Path(tmp) / "tls.key").chmod(0o644)
                 if kind == "clickhouse-tls":
                     cfg = Path(tmp) / "secure.xml"
-                    cfg.write_text("""<clickhouse>
+                    verification = "strict" if mutual else "none"
+                    cfg.write_text(f"""<clickhouse>
   <https_port>8443</https_port><tcp_port_secure>9440</tcp_port_secure>
   <openSSL><server>
     <certificateFile>/tmp/tls.crt</certificateFile><privateKeyFile>/tmp/tls.key</privateKeyFile>
-    <verificationMode>none</verificationMode>
+    <caConfig>/tmp/ca.crt</caConfig><verificationMode>{verification}</verificationMode>
   </server></openSSL>
 </clickhouse>""")
                     docker(
@@ -407,6 +422,11 @@ wait""",
                         for i in range(start + 1, len(text))
                         if text[i] == "\n" and text[i + 1 : i + 2].isalpha()
                     )
+                    client_auth = (
+                        f"require_client_auth: true\n    truststore: /tmp/trust.p12\n    truststore_password: {secret}"
+                        if mutual
+                        else "require_client_auth: false"
+                    )
                     cfg.write_text(
                         text[:start]
                         + f"""
@@ -416,7 +436,7 @@ client_encryption_options:
     keystore: /tmp/test.p12
     keystore_password: {secret}
     store_type: PKCS12
-    require_client_auth: false
+    {client_auth}
 """
                         + text[end:]
                     )
@@ -457,7 +477,7 @@ client_encryption_options:
                         + (Path(tmp) / "ca.crt").read_bytes()
                     )
                     env["DBUNK_CA"] = str(roots)
-                if kind == "redis-tls":
+                if mutual or kind == "redis-tls":
                     env["DBUNK_CLIENT_CERT"] = str(Path(tmp) / "client.crt")
                     env["DBUNK_CLIENT_KEY"] = str(Path(tmp) / "client.key")
             if kind == "cassandra-auth":
@@ -560,9 +580,19 @@ client_encryption_options:
                     "-v",
                     "ON_ERROR_STOP=1",
                     "-c",
-                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,label text); CREATE TABLE public.shape_target(id int PRIMARY KEY)",
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,2),label text); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2))",
                 )
             if kind == "postgres-tls":
+                if mutual:
+                    docker(
+                        "exec",
+                        "--user",
+                        "postgres",
+                        container,
+                        "sh",
+                        "-ec",
+                        'sed -i "1i hostssl postgres dbunk all scram-sha-256 clientcert=verify-full" "$PGDATA/pg_hba.conf"',
+                    )
                 # Force denial before a password exchange, including for the
                 # native Allow probe. Only this fixture's fresh cluster is affected.
                 docker(
@@ -573,6 +603,14 @@ client_encryption_options:
                     "sh",
                     "-ec",
                     'sed -i "1i hostnossl postgres dbunk all reject" "$PGDATA/pg_hba.conf"; pg_ctl reload -D "$PGDATA"',
+                )
+            if kind == "mysql-tls" and mutual:
+                docker(
+                    "exec",
+                    container,
+                    "sh",
+                    "-ec",
+                    """MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -u root -e "ALTER USER 'dbunk'@'%' REQUIRE X509" """,
                 )
             if kind == "cassandra-auth":
                 # Bootstrap a fresh fixture role after the default system role is created.
