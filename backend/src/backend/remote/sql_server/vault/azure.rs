@@ -1,6 +1,13 @@
-//! Only an explicitly selected Azure CLI tenant can authorize this provider.
+//! The configured CLI tenant or explicitly selected VM identity authorizes this provider.
 //! The token never travels to SQL Server or the JDBC helper.
-use super::{ResultKey, Secret, Transport, Uuid, Value, Zeroizing, DENIED};
+use super::{
+    super::managed, ResultKey, Secret, Target, Transport, Uuid, Value, Zeroizing, API_VERSION,
+    DENIED,
+};
+use reqwest::{
+    header::{HeaderMap, WWW_AUTHENTICATE},
+    StatusCode,
+};
 use serde::Deserialize;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -43,7 +50,7 @@ async fn token(tenant: Uuid) -> ResultKey<Zeroizing<String>> {
                 "--tenant",
                 &tenant.to_string(),
                 "--resource",
-                "https://vault.azure.net",
+                managed::VAULT,
                 "--output",
                 "json",
                 "--only-show-errors",
@@ -77,22 +84,86 @@ async fn token(tenant: Uuid) -> ResultKey<Zeroizing<String>> {
         .map_err(|_| AUTH)?
 }
 
-pub(super) struct Client {
-    tenant: Uuid,
+const CHALLENGE: &str = "Could not confirm the pinned Key Vault tenant and resource";
+
+// Check the challenge against local constants and the selected UUID. Never
+// follow a server-supplied login URL or request its suggested resource.
+fn check_challenge(status: StatusCode, headers: &HeaderMap, tenant: Uuid) -> ResultKey<()> {
+    if status != StatusCode::UNAUTHORIZED {
+        return Err(CHALLENGE);
+    }
+    let mut challenges = headers.get_all(WWW_AUTHENTICATE).iter();
+    let raw = challenges
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .ok_or(CHALLENGE)?;
+    let (scheme, params) = raw.split_once(' ').ok_or(CHALLENGE)?;
+    if raw.len() > 4096 || !scheme.eq_ignore_ascii_case("Bearer") || challenges.next().is_some() {
+        return Err(CHALLENGE);
+    }
+    let mut authority = None;
+    let mut resource = None;
+    for param in params.split(',') {
+        let (name, value) = param.trim().split_once('=').ok_or(CHALLENGE)?;
+        let value = value
+            .trim()
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .ok_or(CHALLENGE)?;
+        match name.trim().to_ascii_lowercase().as_str() {
+            "authorization" | "authorization_uri" if authority.is_none() => authority = Some(value),
+            "resource" if resource.is_none() => resource = Some(value),
+            _ => return Err(CHALLENGE),
+        }
+    }
+    let authority = authority.ok_or(CHALLENGE)?;
+    let issuer = authority.strip_suffix('/').unwrap_or(authority);
+    if resource != Some(managed::VAULT)
+        || !["login.windows.net", "login.microsoftonline.com"]
+            .iter()
+            .any(|host| issuer.eq_ignore_ascii_case(&format!("https://{host}/{tenant}")))
+    {
+        return Err(CHALLENGE);
+    }
+    Ok(())
+}
+
+async fn grant(http: &reqwest::Client, target: &Target) -> ResultKey<Zeroizing<String>> {
+    let Some(identity) = target.identity else {
+        return token(target.tenant).await;
+    };
+    // Key Vault returns its tenant in the unauthenticated 401 response.
+    let response = http
+        .get(format!("{}?api-version={API_VERSION}", target.key))
+        .send()
+        .await
+        .map_err(|_| CHALLENGE)?;
+    check_challenge(response.status(), response.headers(), target.tenant)?;
+    managed::vault_token(identity, target.tenant).await
+}
+
+pub(super) struct Client<'a> {
+    target: &'a Target,
     grant: Option<(reqwest::Client, Zeroizing<String>)>,
 }
 
-impl Client {
-    pub(super) fn new(tenant: Uuid) -> Self {
+impl<'a> Client<'a> {
+    pub(super) fn new(target: &'a Target) -> Self {
         Self {
-            tenant,
+            target,
             grant: None,
         }
     }
 }
 
-impl Transport for Client {
+impl Transport for Client<'_> {
     async fn post(&mut self, url: String, body: Value) -> ResultKey<Secret> {
+        if !["verify", "unwrapkey"]
+            .iter()
+            .any(|op| url == format!("{}/{op}?api-version={API_VERSION}", self.target.key))
+        {
+            return Err(DENIED);
+        }
         if self.grant.is_none() {
             let client = reqwest::Client::builder()
                 .https_only(true)
@@ -108,7 +179,8 @@ impl Transport for Client {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|_| DENIED)?;
-            self.grant = Some((client, token(self.tenant).await?));
+            let token = grant(&client, self.target).await?;
+            self.grant = Some((client, token));
         }
         let (http, grant) = self.grant.as_ref().ok_or(AUTH)?;
         let mut response = http
@@ -146,5 +218,29 @@ mod tests {
         assert!(parse_token(grant(tenant, "Bearer").as_bytes(), tenant).is_ok());
         assert!(parse_token(grant(Uuid::new_v4(), "Bearer").as_bytes(), tenant).is_err());
         assert!(parse_token(grant(tenant, "Basic").as_bytes(), tenant).is_err());
+    }
+    #[test]
+    fn only_a_single_vault_challenge_for_the_pinned_tenant_is_accepted() {
+        let tenant = Uuid::new_v4();
+        let valid = format!(
+            r#"Bearer authorization="https://login.windows.net/{tenant}", resource="https://vault.azure.net""#
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(WWW_AUTHENTICATE, valid.parse().unwrap());
+        check_challenge(StatusCode::UNAUTHORIZED, &headers, tenant).unwrap();
+        assert!(check_challenge(StatusCode::FOUND, &headers, tenant).is_err());
+        assert!(check_challenge(StatusCode::UNAUTHORIZED, &headers, Uuid::new_v4()).is_err());
+        headers.append(WWW_AUTHENTICATE, valid.parse().unwrap());
+        assert!(check_challenge(StatusCode::UNAUTHORIZED, &headers, tenant).is_err());
+        for bad in [
+            valid.replace("login.windows.net", "login.windows.net.evil.test"),
+            valid.replace("vault.azure.net", "vault.azure.net.evil.test"),
+            valid.replace("https", "http"),
+            valid.replace("Bearer", "Basic"),
+            format!("{valid}, resource=\"https://vault.azure.net\""),
+        ] {
+            headers.insert(WWW_AUTHENTICATE, bad.parse().unwrap());
+            assert!(check_challenge(StatusCode::UNAUTHORIZED, &headers, tenant).is_err());
+        }
     }
 }

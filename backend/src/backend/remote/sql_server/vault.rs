@@ -1,5 +1,5 @@
 //! The database never supplies a network destination. Rust owns the pinned
-//! versioned key URL and Azure CLI grant. JDBC can request only verification
+//! versioned key URL and the vault grant. JDBC can request only verification
 //! of that key's enclave authorization or unwrapping of a signed CEK.
 mod azure;
 #[cfg(test)]
@@ -35,6 +35,7 @@ type ResultKey<T> = Result<T, &'static str>;
 pub(super) struct Target {
     key: String,
     tenant: Uuid,
+    identity: Option<super::managed::Identity>,
     enclave: bool,
 }
 
@@ -92,7 +93,7 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<Option<Target>, String> {
         return Err(BAD_HGS.into());
     }
     let Some(key) = &endpoint.sql_vault_key else {
-        return if endpoint.sql_vault_tenant.is_some() {
+        return if endpoint.sql_vault_tenant.is_some() || endpoint.sql_vault_identity.is_some() {
             Err(BAD_KEY.into())
         } else {
             Ok(None)
@@ -118,6 +119,11 @@ pub(super) fn validate(endpoint: &Endpoint) -> Result<Option<Target>, String> {
     Ok(Some(Target {
         key: key.clone(),
         tenant,
+        identity: endpoint
+            .sql_vault_identity
+            .as_deref()
+            .map(super::managed::Identity::parse)
+            .transpose()?,
         enclave: endpoint.sql_enclave_hgs.is_some(),
     }))
 }
@@ -130,7 +136,7 @@ impl Target {
         Broker {
             target: self,
             writer,
-            client: azure::Client::new(self.tenant),
+            client: azure::Client::new(self),
             cache: HashMap::new(),
             calls: 0,
         }
@@ -142,7 +148,7 @@ impl Target {
 pub(super) struct Broker<'a> {
     target: &'a Target,
     writer: &'a mut ChildStdin,
-    client: azure::Client,
+    client: azure::Client<'a>,
     cache: HashMap<[u8; 32], Secret>,
     calls: usize,
 }

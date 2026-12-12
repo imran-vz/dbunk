@@ -155,3 +155,31 @@ async fn enclave_authorization_verifies_the_canonical_cmk_identity_only() {
         B64.encode(Sha256::digest(utf16le(&text)))
     );
 }
+
+#[test]
+fn vault_identity_is_explicit_and_cannot_outlive_its_pinned_target() {
+    use super::super::managed::Identity;
+    let mut config = profile();
+    assert!(validate(&config).unwrap().unwrap().identity.is_none());
+    config.sql_vault_identity = Some("system".into());
+    assert!(matches!(
+        validate(&config).unwrap().unwrap().identity,
+        Some(Identity::System)
+    ));
+    let id = Uuid::new_v4();
+    config.sql_vault_identity = Some(id.to_string());
+    assert!(validate(&config).unwrap().unwrap().identity == Some(Identity::User(id)));
+    for bad in [
+        "",
+        "auto",
+        "client_id=other",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        config.sql_vault_identity = Some(bad.into());
+        assert!(validate(&config).is_err());
+    }
+    config.sql_vault_key = None;
+    config.sql_vault_tenant = None;
+    config.sql_vault_identity = Some("system".into());
+    assert!(validate(&config).is_err());
+}

@@ -26,6 +26,7 @@ pub(super) fn azure_endpoint() -> Endpoint {
         sql_strict: false,
         sql_vault_key: None,
         sql_vault_tenant: None,
+        sql_vault_identity: None,
         sql_enclave_hgs: None,
         sql_keystore: None,
         sql_keystore_sha256: None,

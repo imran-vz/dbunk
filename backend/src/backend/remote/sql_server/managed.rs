@@ -1,14 +1,19 @@
 //! Azure VM managed identity. No credential chain, discovery, proxy, or
-//! configurable metadata URL. The token exists only for this TDS login.
+//! configurable metadata URL. SQL and Key Vault grants use distinct audiences.
 //! https://learn.microsoft.com/entra/identity/managed-identities-azure-resources/how-to-use-vm-token
+mod key_vault;
+pub(super) use key_vault::{vault_token, Identity};
+
 use super::{azure, browser, Endpoint};
 use reqwest::{header::HeaderValue, Method, Request, StatusCode, Url};
 use serde::Deserialize;
 use std::{future::Future, time::Duration};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const IMDS: &str = "http://169.254.169.254/metadata/identity/oauth2/token";
 const RESOURCE: &str = "https://database.windows.net/";
+pub(super) const VAULT: &str = "https://vault.azure.net";
 const LIMIT: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const UNAVAILABLE: &str =
@@ -54,13 +59,13 @@ struct Token {
     client_id: Option<String>,
 }
 
-fn decode(bytes: &[u8], id: Option<Uuid>, now: u64) -> Result<String, String> {
+fn decode(bytes: &[u8], id: Option<Uuid>, now: u64, resource: &str) -> Result<String, String> {
     if bytes.len() > LIMIT {
         return Err(INVALID.into());
     }
     let token: Token = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     if !token.token_type.eq_ignore_ascii_case("Bearer")
-        || token.resource != RESOURCE
+        || token.resource != resource
         || token.expires_on.seconds()? <= now.saturating_add(30)
         || token
             .not_before
@@ -96,14 +101,22 @@ where
     let (host, instance) = browser::target(&endpoint.host, endpoint.port)?;
     azure::validate(endpoint, host, instance)?;
     let id = client_id(&endpoint.user)?;
+    acquire_for(RESOURCE, id, send).await
+}
+
+fn token_request(resource: &'static str, id: Option<Uuid>) -> Result<Request, String> {
     let mut url = Url::parse(IMDS).map_err(|_| UNAVAILABLE)?;
     url.query_pairs_mut()
         .append_pair("api-version", "2018-02-01")
-        .append_pair("resource", RESOURCE);
+        .append_pair("resource", resource);
     if let Some(id) = id {
         url.query_pairs_mut()
             .append_pair("client_id", &id.to_string());
     }
+    Ok(metadata_request(url))
+}
+
+fn metadata_request(url: Url) -> Request {
     let mut request = Request::new(Method::GET, url);
     request
         .headers_mut()
@@ -111,6 +124,18 @@ where
     request
         .headers_mut()
         .insert("accept", HeaderValue::from_static("application/json"));
+    request
+}
+
+async fn acquire_for<F>(
+    resource: &'static str,
+    id: Option<Uuid>,
+    send: impl FnOnce(Request) -> F,
+) -> Result<String, String>
+where
+    F: Future<Output = Result<(StatusCode, Vec<u8>), ()>>,
+{
+    let request = token_request(resource, id)?;
     let (status, bytes) = tokio::time::timeout(TIMEOUT, send(request))
         .await
         .map_err(|_| UNAVAILABLE)?
@@ -122,38 +147,43 @@ where
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| INVALID)?
         .as_secs();
-    decode(&bytes, id, now)
+    decode(&Zeroizing::new(bytes), id, now, resource)
 }
 
 pub(super) async fn token(endpoint: &Endpoint) -> Result<String, String> {
-    acquire(endpoint, |request| async move {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .http1_only()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| ())?;
-        let mut response = client.execute(request).await.map_err(|_| ())?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            return Ok((status, Vec::new()));
-        }
-        if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+    acquire(endpoint, send).await
+}
+
+async fn send(request: Request) -> Result<(StatusCode, Vec<u8>), ()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http1_only()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|_| ())?;
+    let mut response = client.execute(request).await.map_err(|_| ())?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        return Ok((status, Vec::new()));
+    }
+    if response.content_length().is_some_and(|n| n > LIMIT as u64) {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if chunk.len() > LIMIT - bytes.len() {
             return Err(());
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            if chunk.len() > LIMIT - bytes.len() {
-                return Err(());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok((status, bytes))
-    })
-    .await
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, bytes))
 }
 
 #[cfg(test)]
@@ -263,12 +293,17 @@ mod tests {
         ] {
             let mut body = reply();
             body[key] = value.into();
-            let error =
-                decode(body.to_string().as_bytes(), client_id(ID).unwrap(), 100).unwrap_err();
+            let error = decode(
+                body.to_string().as_bytes(),
+                client_id(ID).unwrap(),
+                100,
+                RESOURCE,
+            )
+            .unwrap_err();
             assert_eq!(error, INVALID);
         }
         assert_eq!(
-            decode(&vec![b'a'; LIMIT + 1], None, 100).unwrap_err(),
+            decode(&vec![b'a'; LIMIT + 1], None, 100, RESOURCE).unwrap_err(),
             INVALID
         );
     }
