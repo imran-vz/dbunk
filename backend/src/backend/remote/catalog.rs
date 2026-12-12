@@ -1,4 +1,4 @@
-//! Reuse the native read-only grid and navigator. Their database node represents
+//! Reuse the native grid and navigator. Their database node represents
 //! a SQL Server schema in the selected database, or a Cassandra keyspace.
 use super::{Limits, RemoteSession, Rows};
 use crate::backend::clickhouse::{
@@ -47,7 +47,7 @@ enum Objects {
     Views,
 }
 
-fn cell(row: &[Option<String>], index: usize) -> Result<&str, String> {
+pub(super) fn cell(row: &[Option<String>], index: usize) -> Result<&str, String> {
     row.get(index)
         .and_then(Option::as_deref)
         .ok_or_else(|| "Incomplete catalog response".into())
@@ -230,7 +230,7 @@ impl RemoteSession {
     }
 }
 
-fn check_names(database: &str, table: &str) -> Result<(), String> {
+pub(super) fn check_names(database: &str, table: &str) -> Result<(), String> {
     if [database, table]
         .iter()
         .any(|name| name.is_empty() || name.len() > 4096 || name.contains('\0'))
@@ -240,11 +240,11 @@ fn check_names(database: &str, table: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn literal(name: &str) -> String {
+pub(super) fn literal(name: &str) -> String {
     format!("'{}'", name.replace('\'', "''"))
 }
 
-fn bracket(name: &str) -> String {
+pub(super) fn bracket(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
 }
 
