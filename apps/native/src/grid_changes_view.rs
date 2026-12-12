@@ -530,6 +530,8 @@ impl GridChanges {
                                 "{} rows. Earlier batches stay committed if a later batch fails.",
                                 review.count()
                             )
+                        } else if matches!(&this.session, Some(Driver::Remote(session,_)) if session.engine_name()=="SQL Server") {
+                            format!("Review {} changes in one transaction",review.count())
                         } else if !matches!(this.session, Some(Driver::Remote(..))) {
                             format!("Review {} changes before applying", review.count())
                         } else {

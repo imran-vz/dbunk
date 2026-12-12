@@ -74,8 +74,8 @@ pub(super) struct Statement {
     pub(super) span: Range<usize>,
 }
 
-/// The first failed or unacknowledged row stops the operation. Earlier
-/// confirmed writes remain committed. A lost reply is never a safe retry.
+/// SQL Server counts multi-row changes only after commit. Cassandra
+/// retains its confirmed prefix. A lost reply is never a safe retry.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RowsOutcome {
     pub applied: usize,
@@ -120,6 +120,48 @@ fn command(engine: DatabaseEngine, action: &RowsAction) -> &'static str {
     }
 }
 
+// Never take ownership of a transaction started by the user. Acknowledged
+// boundaries keep driver errors and cancellation from leaking an open
+// transaction into the next operation on the shared server connection.
+const BEGIN: &str =
+    "IF @@TRANCOUNT <> 0 OR (@@OPTIONS & 2) <> 0 THROW 50001, 'Finish your transaction first', 1;
+BEGIN TRANSACTION;
+SELECT 1 AS [dbunk_applied];";
+const COMMIT: &str =
+    "IF @@TRANCOUNT <> 1 OR XACT_STATE() <> 1 THROW 50002, 'Unexpected transaction state', 1;
+COMMIT TRANSACTION;
+SELECT 1 AS [dbunk_applied];";
+const ROLLBACK: &str = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+SELECT 1 AS [dbunk_applied];";
+const ROW_GUARD: &str = "
+IF @@ROWCOUNT <> 1 THROW 50003, 'Expected one matching row', 1;";
+
+fn transaction(sql: String, statements: &mut [Statement], insert: bool) -> Result<String, String> {
+    let limit = if insert {
+        crate::backend::grid_changes::IMPORT_SQL_BYTES
+    } else {
+        MAX_SQL
+    };
+    let mut wrapped = format!("{BEGIN}\n");
+    for statement in statements {
+        let start = wrapped.len();
+        wrapped.push_str(&sql[statement.span.clone()]);
+        wrapped.push_str(ROW_GUARD);
+        if wrapped.len() - start > MAX_SQL || wrapped.len() + 1 + COMMIT.len() > limit {
+            return Err("The transaction exceeds the review limit. Choose fewer rows".into());
+        }
+        statement.span = start..wrapped.len();
+        wrapped.push('\n');
+    }
+    wrapped.push_str(COMMIT);
+    Ok(wrapped)
+}
+
+async fn boundary(client: &mut Client, sql: &str, deadline: Instant, limits: Limits) -> bool {
+    matches!(tokio::time::timeout_at(deadline,client.run(sql,limits,Request::Query)).await,
+        Ok(Ok(rows)) if applied(DatabaseEngine::SqlServer,&rows)==Some(true))
+}
+
 impl RemoteSession {
     pub async fn review_rows(&self, change: RowsChange) -> Result<RowsReview, String> {
         if let Err(SafetyRefusal::Blocked { reason, .. }) =
@@ -134,7 +176,14 @@ impl RemoteSession {
         let shape = self
             .edit_shape(&change.database, &change.table, &Uuid::new_v4().to_string())
             .await?;
-        let (sql, statements) = plan::render(self.engine(), &shape, &change)?;
+        let (mut sql, mut statements) = plan::render(self.engine(), &shape, &change)?;
+        if self.engine() == DatabaseEngine::SqlServer && statements.len() > 1 {
+            sql = transaction(
+                sql,
+                &mut statements,
+                matches!(change.action, RowsAction::Insert),
+            )?;
+        }
         let generation = self
             .data_epoch()
             .filter(|epoch| *epoch == change.epoch)
@@ -189,6 +238,22 @@ impl RemoteSession {
             max_rows: 2,
             max_bytes: 512 * 1024,
         };
+        let atomic = self.engine() == DatabaseEngine::SqlServer && count > 1;
+        if atomic {
+            let client = &mut flight.socket.as_mut().expect("request owns socket").client;
+            let began = tokio::select! {
+                biased;
+                _=closed.changed()=>false,
+                _=stop.changed()=>false,
+                result=boundary(client,BEGIN,deadline,limits)=>result,
+            };
+            if !began {
+                outcome.error = Some(
+                    "Could not start the review transaction. Reconnect and review again".into(),
+                );
+                return Ok(outcome);
+            }
+        }
         for statement in plan.statements {
             let row = statement.row;
             if *closed.borrow() || *stop.borrow() || Instant::now() >= deadline {
@@ -221,10 +286,51 @@ impl RemoteSession {
             if !outcome.record(row, acknowledgement) {
                 break;
             }
-            if outcome.applied == 1
+            if !atomic
+                && outcome.applied == 1
                 && auth.audit_disposition() == AuditDisposition::RequiredAfterSuccess
             {
                 gate::record_override(&self.0.pool, &self.0.id, plan.command, &intent).await;
+            }
+        }
+        if atomic {
+            // No row is confirmed yet. On cancellation mid-packet the
+            // socket must be discarded; do not issue more statements on it.
+            outcome.applied = 0;
+            let client = &mut flight.socket.as_mut().expect("request owns socket").client;
+            if outcome.error.is_some()
+                || *closed.borrow()
+                || *stop.borrow()
+                || Instant::now() >= deadline
+            {
+                if outcome.uncertain
+                    || !boundary(
+                        client,
+                        ROLLBACK,
+                        Instant::now() + Duration::from_secs(5),
+                        limits,
+                    )
+                    .await
+                {
+                    outcome.uncertain = true;
+                    outcome.error = Some(
+                        "Rollback was not acknowledged. Check the table before retrying".into(),
+                    );
+                    return Ok(outcome);
+                }
+                let reason = outcome.error.as_deref().unwrap_or("Stopped before commit");
+                outcome.error = Some(format!("{reason}. Transaction rolled back"));
+            } else {
+                // Once sent, wait for the commit receipt even if Stop is pressed.
+                if !boundary(client, COMMIT, deadline, limits).await {
+                    outcome.error = Some(UNCERTAIN.into());
+                    outcome.uncertain = true;
+                    return Ok(outcome);
+                }
+                outcome.applied = count;
+                if auth.audit_disposition() == AuditDisposition::RequiredAfterSuccess {
+                    gate::record_override(&self.0.pool, &self.0.id, plan.command, &intent).await;
+                }
             }
         }
         if !outcome.uncertain && !self.is_closed() {
