@@ -223,7 +223,9 @@ pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> 
             {
                 return Err("Use the native MySQL session for server identity and routing".into());
             }
-            let (charset, collation) = super::transport::mysql_encoding(&c.options)?;
+            let super::transport::MySqlEncoding::Utf8(charset, collation) = super::transport::mysql_encoding(&c.options)? else {
+                return Err("Use the native MySQL session for legacy expression collations".into());
+            };
             let host = if let Ok(ip) = c.host.parse::<std::net::Ipv6Addr>() {
                 format!("[{ip}]")
             } else if c.host.contains(['/', '?', '#', '@', ':', '\\']) {
@@ -743,10 +745,8 @@ pub(crate) fn columns_only(names: Vec<String>) -> TableStructure {
 // ---------------------------------------------------------------------------
 
 /// Connect + `SELECT 1` to verify the connection is live and measure
-/// latency. Routes ClickHouse through HTTP, PostgreSQL through its
-/// pooled native driver (so the probe exercises the same TLS decision
-/// as every metadata query — ADR-0006), and MySQL / SQLite through
-/// sqlx-Any.
+/// latency. PostgreSQL must negotiate the configured route and transport
+/// on a fresh connection even if the profile already has an idle pool.
 pub async fn ping_connection(connection: &StoredConnection) -> Result<ConnectResult, String> {
     match connection.engine() {
         DatabaseEngine::ClickHouse => {
@@ -758,13 +758,7 @@ pub async fn ping_connection(connection: &StoredConnection) -> Result<ConnectRes
         }
         DatabaseEngine::PostgreSQL => {
             let start = Instant::now();
-            let mut conn = crate::postgres::connect(connection).await?;
-            sqlx::query("SELECT 1")
-                .execute(&mut *conn)
-                .await
-                .map_err(|error| {
-                    friendly_sqlx_error(error, connection.host(), connection.port())
-                })?;
+            postgres::ping(connection).await?;
             Ok(ConnectResult {
                 latency_ms: start.elapsed().as_millis() as u64,
                 redis_capabilities: None,
