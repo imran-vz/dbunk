@@ -1,7 +1,9 @@
 //! Explicit pg_service.conf prefill. Read only the selected file and section,
 //! never follow includes, consult passfiles or perform service discovery.
 
-use super::{append_endpoint, parse_tls, validate_host, MAX_FIELD_BYTES, MAX_PASSWORD_BYTES};
+use super::{
+    parse_host_list, parse_tls, validate_host, Endpoints, MAX_FIELD_BYTES, MAX_PASSWORD_BYTES,
+};
 use crate::backend::{DevelopmentDriverOptions, DevelopmentTlsMode, DevelopmentTlsOptions};
 use std::{collections::HashMap, fmt, net::IpAddr, path::Path};
 
@@ -219,45 +221,27 @@ pub fn parse_postgres_service(
     }
     let endpoints = addresses
         .or(hosts)
-        .ok_or("Specify a TCP host or hostaddr in the selected service")?;
-    let count = endpoints.split(',').count();
-    if count > 9 {
-        return Err("Use a primary PostgreSQL host and at most eight alternates".into());
+        .ok_or("Specify a host or hostaddr in the selected service")?;
+    if addresses.is_some()
+        && endpoints
+            .split(',')
+            .any(|name| name.trim().parse::<IpAddr>().is_err())
+    {
+        return Err("hostaddr must contain numeric IP addresses".into());
     }
-    let ports = get("port").unwrap_or_default();
-    let port_count = ports.split(',').count();
-    if port_count != 1 && port_count != count {
-        return Err("Provide one port or one port per PostgreSQL host".into());
-    }
-    let mut ports = ports.split(',').map(str::trim).cycle();
-    let mut primary = None;
-    let mut alternates = String::new();
-    for name in endpoints.split(',').map(str::trim) {
-        if addresses.is_some() && name.parse::<IpAddr>().is_err() {
-            return Err("hostaddr must contain numeric IP addresses".into());
+    let Endpoints {
+        host,
+        port,
+        alternate_hosts,
+    } = parse_host_list(endpoints, get("port")).map_err(|error| error.to_string())?;
+    if host.starts_with('/') {
+        if (get("sslmode").is_some() && tls.mode != DevelopmentTlsMode::Disable)
+            || get("sslrootcert").is_some()
+            || tls.client_cert_path.is_some()
+        {
+            return Err("PostgreSQL Unix sockets require SSL mode Disable and no TLS files".into());
         }
-        validate_host(name).map_err(|_| "Use a TCP hostname or IP address in the service file")?;
-        let port = match ports.next().unwrap_or_default() {
-            "" => 5432,
-            value => value
-                .parse::<u16>()
-                .ok()
-                .filter(|p| *p != 0)
-                .ok_or("PostgreSQL port must be between 1 and 65535")?,
-        };
-        if primary.is_none() {
-            primary = Some((name.to_owned(), port));
-        } else {
-            if !alternates.is_empty() {
-                alternates.push(',');
-            }
-            append_endpoint(&mut alternates, name, port);
-        }
-    }
-    let (host, port) = primary.ok_or("A PostgreSQL TCP host is required")?;
-    let alternate_hosts = (!alternates.is_empty()).then_some(alternates);
-    if let Some(value) = &alternate_hosts {
-        crate::postgres::connect_spec::alternates(value, port)?;
+        tls.mode = DevelopmentTlsMode::Disable;
     }
     let channel_binding = get("channel_binding");
     if !matches!(
@@ -389,6 +373,24 @@ mod tests {
             let text = format!("[prod]\nhost=example\npassword=SECRET\n{invalid}");
             let message = parse_postgres_service(&text, "prod").unwrap_err();
             assert!(!message.contains("SECRET"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_services_require_one_socket_directory_and_no_tls_material() {
+        let text = "[local]\nhost=/var/run/postgresql\nport=5439";
+        let service = parse_postgres_service(text, "local").unwrap();
+        assert_eq!(service.host, "/var/run/postgresql");
+        assert_eq!(service.port, 5439);
+        assert_eq!(service.tls.mode, DevelopmentTlsMode::Disable);
+        for suffix in [
+            "sslmode=require",
+            "hostaddr=127.0.0.1",
+            "channel_binding=require",
+            "sslrootcert=system",
+        ] {
+            assert!(parse_postgres_service(&format!("{text}\n{suffix}"), "local").is_err());
         }
     }
 }

@@ -1,7 +1,6 @@
 //! Canonical dedicated tokio-postgres socket used by Query Session, Table
 //! Browse, and Result Mutation. TLS comes from `super::tls` (ADR-0006).
 
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +17,7 @@ use tokio_postgres::{AsyncMessage, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::connect_error::{self, ConnectFailure};
-use super::connect_spec::ResolvedPostgresConnectSpec;
+use super::connect_spec::{Peer, ResolvedPostgresConnectSpec, Socket};
 use super::options::driver_option_sql;
 use super::tls;
 use crate::{ConnectionPooling, TlsFailureKind};
@@ -94,7 +93,7 @@ pub(crate) struct DedicatedConnection {
 #[derive(Clone)]
 pub(crate) struct CancelHandle {
     token: tokio_postgres::CancelToken,
-    peer: SocketAddr,
+    peer: Peer,
     server_name: String,
 }
 
@@ -331,16 +330,8 @@ async fn open<'a>(
                 }
             })?;
         let peer = socket
-            .peer_addr()
+            .prepare(selected.keepalive)
             .map_err(|_| DedicatedError::ConnectionLost)?;
-        socket
-            .set_nodelay(true)
-            .map_err(|_| DedicatedError::ConnectionLost)?;
-        if let Some(idle) = selected.keepalive {
-            socket2::SockRef::from(&socket)
-                .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))
-                .map_err(|_| DedicatedError::ConnectionLost)?;
-        }
         // Only TCP establishment can select another host. Never repeat
         // startup, authentication, session setup or a statement.
         let mut config = selected.tokio_config();
@@ -349,7 +340,7 @@ async fn open<'a>(
         match &tls_config {
             Some(tls_config) => {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
-                let Ok(connector) = MakeTlsConnect::<Observed<TcpStream>>::make_tls_connect(
+                let Ok(connector) = MakeTlsConnect::<Observed<Socket>>::make_tls_connect(
                     &mut make,
                     &selected.tls.server_name,
                 );
@@ -544,7 +535,17 @@ async fn with_deadline<T>(
 
 pub(crate) async fn cancel(cancel: CancelHandle, tls: TlsConfig) -> bool {
     let future = async move {
-        let socket = TcpStream::connect(cancel.peer).await.ok()?;
+        let socket = match cancel.peer {
+            Peer::Tcp(addr) => TcpStream::connect(addr).await.ok()?,
+            #[cfg(unix)]
+            Peer::Unix(peer) => {
+                if tls.is_some() {
+                    return None;
+                }
+                let stream = peer.reconnect().await.ok()?;
+                return cancel.token.cancel_query_raw(stream, NoTls).await.ok();
+            }
+        };
         match tls {
             Some(config) => {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&config));
@@ -625,6 +626,55 @@ async fn cancellation_returns_to_the_selected_tcp_peer_after_failover() {
         .unwrap()
         .unwrap();
     connection.close().await;
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn unix_cancel_is_pinned_to_the_listener_that_started_the_session() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join(".s.PGSQL.5439");
+    let listener = UnixListener::bind(&path).unwrap();
+    let crate::StoredConnection::PostgreSQL(mut pg) =
+        crate::app::test_postgres_connection("local", crate::SafeMode::Protected, false)
+    else {
+        unreachable!()
+    };
+    pg.host = directory.path().to_str().unwrap().to_owned();
+    pg.port = 5439;
+    pg.ssl = false;
+    let spec = ResolvedPostgresConnectSpec::from_postgres(&pg);
+    let server = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let len = client.read_u32().await.unwrap() as usize;
+        assert!((8..8192).contains(&len));
+        client.read_exact(&mut vec![0; len - 4]).await.unwrap();
+        client
+            .write_all(&[
+                b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'K', 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 42, b'Z', 0,
+                0, 0, 5, b'I',
+            ])
+            .await
+            .unwrap();
+        let (mut request, _) = listener.accept().await.unwrap();
+        for word in [16, 80877102, 7, 42] {
+            assert_eq!(request.read_u32().await.unwrap(), word);
+        }
+        (client, listener)
+    });
+    let (session, _) = open(&spec, NoticeSink::Ignore, None).await.unwrap();
+    assert!(cancel(session.cancel.clone(), session.tls.clone()).await);
+    let (client, _original) = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::rename(&path, directory.path().join("previous")).unwrap();
+    let _replacement = UnixListener::bind(&path).unwrap();
+    assert!(!cancel(session.cancel.clone(), session.tls.clone()).await);
+    drop(client);
+    session.close().await;
 }
 
 #[cfg(test)]

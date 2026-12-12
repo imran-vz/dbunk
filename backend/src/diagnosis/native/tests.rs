@@ -1,5 +1,6 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 fn pg(port: u16, mode: PgTlsMode, timeout: u32) -> crate::PgStoredConnection {
     crate::PgStoredConnection {
         organization: Default::default(),
@@ -27,7 +28,7 @@ fn pg(port: u16, mode: PgTlsMode, timeout: u32) -> crate::PgStoredConnection {
         ssh_tunnel: Default::default(),
     }
 }
-async fn startup_packet(stream: &mut TcpStream) {
+async fn startup_packet(stream: &mut (impl tokio::io::AsyncRead + Unpin)) {
     let length = stream.read_u32().await.unwrap() as usize;
     assert!((8..8192).contains(&length));
     let mut payload = vec![0; length - 4];
@@ -376,4 +377,48 @@ async fn staged_tls_preserves_channel_binding_on_the_selected_endpoint() {
             .await
             .is_err()
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_diagnosis_skips_dns_and_tls_but_attributes_startup_failures() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let mut saved = pg(5439, PgTlsMode::Disable, 2000);
+    saved.host = directory.path().to_str().unwrap().to_owned();
+    let listener = tokio::net::UnixListener::bind(directory.path().join(".s.PGSQL.5439")).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        startup_packet(&mut stream).await;
+        let body = b"SERROR\0C28P01\0Mauth failure\0\0";
+        stream.write_u8(b'E').await.unwrap();
+        stream.write_u32((body.len() + 4) as u32).await.unwrap();
+        stream.write_all(body).await.unwrap();
+    });
+    let (_cancel, receiver) = watch::channel(false);
+    let report = run(&saved, &DriverJoins::default(), receiver)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.stages[1].result,
+        NativeStageResult::Skipped {
+            reason: NativeSkipReason::NotApplicable
+        }
+    ));
+    assert!(matches!(
+        report.stages[2].result,
+        NativeStageResult::Passed { .. }
+    ));
+    assert!(matches!(
+        report.stages[3].result,
+        NativeStageResult::Skipped {
+            reason: NativeSkipReason::TlsDisabled
+        }
+    ));
+    assert!(matches!(
+        report.outcome,
+        NativeDiagnosisOutcome::Failed {
+            stage: NativeStageKind::Authentication
+        }
+    ));
+    server.await.unwrap();
 }

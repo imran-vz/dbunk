@@ -1,3 +1,6 @@
+mod socket;
+pub(crate) use socket::{Peer, Socket};
+
 use crate::postgres::tls::ResolvedTls;
 use crate::{PgDriverOptions, PgStoredConnection, StoredConnection};
 use std::time::Duration;
@@ -57,7 +60,58 @@ pub(crate) fn validate_driver_options(options: &PgDriverOptions) -> Result<(), S
     Ok(())
 }
 
+/// libpq and SQLx expect a socket directory. PostgreSQL includes the port
+/// number in the socket filename even when TCP is disabled.
+pub(crate) fn socket_path(host: &str, port: u16) -> Result<std::path::PathBuf, String> {
+    if !cfg!(unix) {
+        return Err("PostgreSQL Unix sockets are unavailable on this platform".into());
+    }
+    let directory = std::path::Path::new(host);
+    if !host.starts_with('/')
+        || host.contains(',')
+        || host.chars().any(char::is_control)
+        || directory
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(".s.PGSQL."))
+    {
+        return Err(
+            "Enter an absolute PostgreSQL socket directory, without the socket filename".into(),
+        );
+    }
+    let path = directory.join(format!(".s.PGSQL.{port}"));
+    let capacity = if cfg!(any(target_os = "linux", target_os = "android")) {
+        108
+    } else {
+        104
+    };
+    if path.as_os_str().len() >= capacity {
+        return Err("The PostgreSQL socket path exceeds this platform's limit".into());
+    }
+    Ok(path)
+}
+
 pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String> {
+    if pg.host.starts_with('/') {
+        socket_path(&pg.host, pg.effective_port())?;
+        if pg.ssh_tunnel.enabled
+            || pg
+                .driver_options
+                .as_ref()
+                .is_some_and(|o| o.alternate_hosts.is_some())
+        {
+            return Err("PostgreSQL Unix sockets cannot use SSH or alternate TCP hosts".into());
+        }
+        let tls = ResolvedTls::from_postgres(pg);
+        if tls.mode != crate::PgTlsMode::Disable
+            || tls.root_cert_path.is_some()
+            || tls.client_auth_configured()
+            || tls.server_name_differs_from(&pg.host)
+        {
+            return Err(
+                "Use SSL mode Disable and remove TLS settings for a local PostgreSQL socket".into(),
+            );
+        }
+    }
     if let Some(options) = &pg.driver_options {
         validate_driver_options(options)?;
         if pg.ssh_tunnel.enabled && options.alternate_hosts.is_some() {
@@ -95,6 +149,7 @@ pub(crate) fn validate_sqlx(pg: &PgStoredConnection) -> Result<(), String> {
 /// separately from an unresolvable host, even on a cancelled probe.
 #[derive(Default)]
 pub(crate) struct DialProgress {
+    pub local: bool,
     pub addresses: Vec<std::net::SocketAddr>,
     pub tcp_started: Option<std::time::Instant>,
 }
@@ -102,12 +157,26 @@ pub(crate) struct DialProgress {
 pub(crate) async fn dial<'a>(
     spec: &'a ResolvedPostgresConnectSpec,
     progress: &mut DialProgress,
-) -> std::io::Result<(
-    tokio::net::TcpStream,
-    std::borrow::Cow<'a, ResolvedPostgresConnectSpec>,
-)> {
+) -> std::io::Result<(Socket, std::borrow::Cow<'a, ResolvedPostgresConnectSpec>)> {
     use std::borrow::Cow;
     use std::io::{Error, ErrorKind};
+    if spec.host.starts_with('/') {
+        progress.local = true;
+        progress.tcp_started = Some(std::time::Instant::now());
+        #[cfg(unix)]
+        {
+            if spec.tls.mode != crate::PgTlsMode::Disable
+                || spec.driver_options.alternate_hosts.is_some()
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            let path = socket_path(&spec.host, spec.port)
+                .map_err(|msg| Error::new(ErrorKind::InvalidInput, msg))?;
+            return Ok((Socket::unix(path).await?, Cow::Borrowed(spec)));
+        }
+        #[cfg(not(unix))]
+        return Err(ErrorKind::Unsupported.into());
+    }
     let mut hosts = vec![(spec.host.as_str(), spec.port)];
     if let Some(value) = &spec.driver_options.alternate_hosts {
         hosts.extend(
@@ -151,7 +220,7 @@ pub(crate) async fn dial<'a>(
                     }
                     Cow::Owned(selected)
                 };
-                return Ok((stream, selected));
+                return Ok((Socket::Tcp(stream), selected));
             }
             Err(error) => last = error.kind(),
         }
@@ -221,7 +290,7 @@ impl ResolvedPostgresConnectSpec {
             }),
         }
     }
-    /// The caller dials TCP first. The selected endpoint's logical name
+    /// The caller opens the socket first. The selected endpoint's logical name
     /// remains available to TLS for SNI and certificate verification.
     pub(crate) fn tokio_config(&self) -> tokio_postgres::Config {
         use tokio_postgres::config::ChannelBinding;
@@ -391,5 +460,30 @@ mod tests {
         let mut pg = connection(None);
         pg.port = 0;
         assert_eq!(ResolvedPostgresConnectSpec::from_postgres(&pg).port, 5432);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_directory_requires_local_transport_and_no_tls() {
+        let mut pg = connection(None);
+        pg.host = "/tmp".into();
+        assert!(validate_sqlx(&pg).is_ok());
+        assert_eq!(
+            socket_path(&pg.host, pg.port).unwrap(),
+            std::path::Path::new("/tmp/.s.PGSQL.5432")
+        );
+        assert!(socket_path("/tmp/.s.PGSQL.5544", pg.port).is_err());
+        assert!(socket_path(&format!("/{}", "a".repeat(120)), pg.port).is_err());
+        pg.ssh_tunnel.enabled = true;
+        assert!(validate_connection(&pg).is_err());
+        pg.ssh_tunnel.enabled = false;
+        pg.ssl = true;
+        assert!(validate_connection(&pg).is_err());
+        pg.ssl = false;
+        pg.driver_options = Some(PgDriverOptions {
+            alternate_hosts: Some("other".into()),
+            ..Default::default()
+        });
+        assert!(validate_connection(&pg).is_err());
     }
 }

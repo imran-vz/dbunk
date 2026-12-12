@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 use super::manager::JobContext;
 use super::protocol::*;
-use crate::postgres::tls;
+use crate::postgres::{connect_spec, tls};
 use crate::{PgStoredConnection, StoredConnection};
 
 const STDERR_LIMIT: usize = 64 * 1024;
@@ -280,7 +280,7 @@ pub(crate) async fn run(
             let partial = Arc::new(partial);
             #[cfg(feature = "isolated-profile")]
             let native_archive = context.retain_native_archive(partial.clone());
-            let (mut command, material) = connection_command(pg, &binary)?;
+            let (mut command, material) = job_command(&context, pg, &binary).await?;
             command.args(backup_args(payload, partial.path()));
             process(
                 command,
@@ -333,7 +333,7 @@ pub(crate) async fn run(
                 )
                 .await?;
             }
-            let (mut command, material) = connection_command(pg, &binary)?;
+            let (mut command, material) = job_command(&context, pg, &binary).await?;
             let (args, plain_input) = match payload.format {
                 PgBackupFormat::Plain => {
                     let key = format!("DBUNK{}", uuid::Uuid::new_v4().simple());
@@ -466,43 +466,114 @@ fn preflight_command(binary: &Path) -> Command {
     command
 }
 
-fn connection_command(
+async fn job_command(
+    context: &JobContext,
+    connection: &PgStoredConnection,
+    binary: &Path,
+) -> Result<(Command, tls::LibpqTlsMaterial), PgToolJobError> {
+    tokio::select! {
+        biased;
+        _ = context.cancelled() => Err(PgToolJobError::Cancelled),
+        result = connection_command(connection, binary) => result,
+    }
+}
+
+/// Never give libpq the list. Select a reachable endpoint before disclosing
+/// credentials, then pin all subprocess connections to that IP, port and
+/// TLS name. A failed startup or partial restore must never be replayed.
+async fn tool_target(
+    spec: &connect_spec::ResolvedPostgresConnectSpec,
+) -> Result<(String, u16, tls::ResolvedTls), PgToolJobError> {
+    // PGHOSTADDR must be numeric when --host supplies a separate TLS name.
+    let resolve_override = spec.tls.server_name_differs_from(&spec.host)
+        && spec.host.parse::<std::net::IpAddr>().is_err();
+    if spec.driver_options.alternate_hosts.is_none() && !resolve_override {
+        return Ok((spec.host.clone(), spec.port, spec.tls.clone()));
+    }
+    let timeout = spec
+        .connect_timeout
+        .unwrap_or(connect_spec::DEFAULT_CONNECT_TIMEOUT);
+    let select = async {
+        let mut progress = connect_spec::DialProgress::default();
+        let (mut socket, selected) = connect_spec::dial(spec, &mut progress).await?;
+        let address = match &socket {
+            connect_spec::Socket::Tcp(stream) => stream.peer_addr()?,
+            #[cfg(unix)]
+            connect_spec::Socket::Unix(..) => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        let mut tls = selected.tls.clone();
+        // Prefer may let libpq retry a failed handshake in plaintext. Decide
+        // once from SSLRequest, before starting the tool or authenticating.
+        if tls.mode == crate::PgTlsMode::Prefer {
+            tls.mode = if socket.ssl_request().await? {
+                crate::PgTlsMode::Require
+            } else if tls.client_auth_configured() || tls.root_cert_path.is_some() {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            } else {
+                crate::PgTlsMode::Disable
+            };
+        }
+        Ok::<_, std::io::Error>((address.ip().to_string(), address.port(), tls))
+    };
+    tokio::time::timeout(timeout, select)
+        .await
+        .map_err(|_| PgToolJobError::Timeout {
+            operation: "selectPostgresHost".into(),
+        })?
+        .map_err(|error| PgToolJobError::io("selectPostgresHost", &error))
+}
+
+async fn connection_command(
     connection: &PgStoredConnection,
     binary: &Path,
 ) -> Result<(Command, tls::LibpqTlsMaterial), PgToolJobError> {
     let mut command = std::process::Command::new(binary);
-    crate::postgres::connect_spec::validate_connection(connection)
+    connect_spec::validate_connection(connection)
         .map_err(|_| PgToolJobError::invalid("driver", "Invalid PostgreSQL connection policy"))?;
+    let spec = connect_spec::ResolvedPostgresConnectSpec::from_postgres(connection);
     let driver = connection.driver_options.as_ref();
-    if driver.is_some_and(|options| options.alternate_hosts.is_some()) {
+    let (host, port, resolved) = tool_target(&spec).await?;
+    if host.is_empty()
+        || host.contains(',')
+        || resolved.server_name.starts_with('@')
+        || resolved.server_name.contains(',')
+        || (resolved.server_name.starts_with('/') && resolved.server_name != host)
+    {
         return Err(PgToolJobError::invalid(
             "host",
-            "Select one host for PostgreSQL backup or restore",
+            "Expected one PostgreSQL endpoint",
         ));
     }
-    let resolved =
-        crate::postgres::connect_spec::ResolvedPostgresConnectSpec::from_postgres(connection).tls;
-    let material = tls::apply_to_command(&resolved, &connection.host, &mut command)
+    let material = tls::apply_to_command(&resolved, &host, &mut command)
         .map_err(|_| PgToolJobError::invalid("tls", "Unable to prepare TLS material"))?;
+    if let Some(timeout) = spec.connect_timeout {
+        command.env(
+            "PGCONNECT_TIMEOUT",
+            timeout.as_millis().div_ceil(1000).max(2).to_string(),
+        );
+    }
     if let Some(binding) = driver.and_then(|options| options.channel_binding.as_deref()) {
         command.env("PGCHANNELBINDING", binding);
     }
+    // Libpq expands --dbname values containing '=' or a URI as conninfo.
+    // Quote the database name so it cannot redirect hydrated credentials.
+    let mut conninfo = format!(
+        "dbname='{}'",
+        connection
+            .database
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+    );
+    if let Some(idle) = spec.keepalive {
+        conninfo.push_str(&format!(" keepalives_idle={}", idle.as_secs()));
+    }
     command
         .arg("--port")
-        .arg(connection.effective_port().to_string())
+        .arg(port.to_string())
         .arg("--username")
         .arg(&connection.user)
         .arg("--dbname")
-        // libpq expands --dbname values containing '=' or a URI as conninfo.
-        // Wrap the name as one quoted conninfo value so it cannot redirect the
-        // hydrated credential to a different host, database, or TLS policy.
-        .arg(format!(
-            "dbname='{}'",
-            connection
-                .database
-                .replace('\\', "\\\\")
-                .replace('\'', "\\'")
-        ))
+        .arg(conninfo)
         .arg("--no-password")
         .env("PGPASSWORD", &connection.password)
         .env("PGAPPNAME", "dbunk-pg-tool");
@@ -1139,15 +1210,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn connection_database_is_one_escaped_conninfo_value() {
+    #[tokio::test]
+    async fn multi_host_tools_pin_the_selected_transport_before_authentication() {
+        use tokio::net::{TcpListener, TcpSocket};
+        let unused = TcpSocket::new_v4().unwrap();
+        unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let StoredConnection::PostgreSQL(mut connection) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        connection.port = unused.local_addr().unwrap().port();
+        connection.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Prefer,
+            server_name: Some("database.example".into()),
+            ..Default::default()
+        });
+        connection.driver_options = Some(crate::PgDriverOptions {
+            alternate_hosts: Some(address.to_string()),
+            connect_timeout_ms: Some(2500),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(stream.read_u32().await.unwrap(), 8);
+            assert_eq!(stream.read_u32().await.unwrap(), 80877103);
+            stream.write_all(b"S").await.unwrap();
+            // No startup, authentication or data on the selection socket.
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        });
+        let (command, _material) = connection_command(&connection, Path::new("pg_restore"))
+            .await
+            .unwrap();
+        let command = command.as_std();
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--host", "database.example"]));
+        let port = address.port().to_string();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--port", port.as_str()]));
+        for (key, value) in [
+            ("PGHOSTADDR", "127.0.0.1"),
+            ("PGSSLMODE", "require"),
+            ("PGCONNECT_TIMEOUT", "3"),
+        ] {
+            assert!(command
+                .get_envs()
+                .any(|(k, v)| k == key && v == Some(OsStr::new(value))));
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_probe_never_selects_another_tool_target() {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        second.set_nonblocking(true).unwrap();
+        let StoredConnection::PostgreSQL(mut connection) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        connection.port = first.local_addr().unwrap().port();
+        connection.ssl = true;
+        connection.driver_options = Some(crate::PgDriverOptions {
+            alternate_hosts: Some(second.local_addr().unwrap().to_string()),
+            connect_timeout_ms: Some(2000),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = first.accept().await.unwrap();
+            stream.read_exact(&mut [0; 8]).await.unwrap();
+            stream.write_all(b"?").await.unwrap();
+        });
+        assert!(connection_command(&connection, Path::new("pg_dump"))
+            .await
+            .is_err());
+        assert_eq!(
+            second.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_database_is_one_escaped_conninfo_value() {
         let StoredConnection::PostgreSQL(mut connection) =
             crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
         else {
             unreachable!()
         };
         connection.database = "db' host=attacker\\tail".into();
-        let (command, _material) = connection_command(&connection, Path::new("psql")).unwrap();
+        let (command, _material) = connection_command(&connection, Path::new("psql"))
+            .await
+            .unwrap();
         let args: Vec<_> = command
             .as_std()
             .get_args()

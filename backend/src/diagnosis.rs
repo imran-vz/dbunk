@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tokio::net::TcpStream;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::NoTls;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -321,6 +320,9 @@ pub(crate) async fn run(
     mode: CredentialStorageMode,
     connection: &StoredConnection,
 ) -> Result<ConnectionDiagnosis, String> {
+    if let StoredConnection::PostgreSQL(pg) = connection {
+        connect_spec::validate_connection(pg)?;
+    }
     let mut report = Report::new(connection.engine());
     let route = tunnel::EphemeralRoute::new("diag");
 
@@ -412,19 +414,23 @@ fn report_dial<T>(
         );
         return None;
     };
-    report.record(
-        DiagnosisStageKind::Dns,
-        StageResult::Passed {
-            elapsed_ms: tcp_started.saturating_duration_since(started).as_millis() as u64,
-            detail: Some(StageDetail::Dns {
-                addresses: progress
-                    .addresses
-                    .iter()
-                    .map(|address| address.ip().to_string())
-                    .collect(),
-            }),
-        },
-    );
+    if progress.local {
+        report.skip(DiagnosisStageKind::Dns, SkipReason::NotApplicable);
+    } else {
+        report.record(
+            DiagnosisStageKind::Dns,
+            StageResult::Passed {
+                elapsed_ms: tcp_started.saturating_duration_since(started).as_millis() as u64,
+                detail: Some(StageDetail::Dns {
+                    addresses: progress
+                        .addresses
+                        .iter()
+                        .map(|address| address.ip().to_string())
+                        .collect(),
+                }),
+            },
+        );
+    }
     match result {
         Ok(socket) => {
             report.pass(DiagnosisStageKind::Tcp, tcp_started, None);
@@ -443,7 +449,20 @@ fn report_dial<T>(
                 DiagnosisStageKind::Tcp,
                 tcp_started,
                 kind,
-                "No PostgreSQL endpoint accepted the connection".into(),
+                if progress.local {
+                    match error.kind() {
+                        io::ErrorKind::NotFound => {
+                            "No PostgreSQL socket found in this directory for the selected port"
+                        }
+                        io::ErrorKind::PermissionDenied => {
+                            "Permission denied opening the PostgreSQL socket"
+                        }
+                        _ => "Could not connect to the local PostgreSQL socket",
+                    }
+                } else {
+                    "No PostgreSQL endpoint accepted the connection"
+                }
+                .into(),
             );
             None
         }
@@ -532,7 +551,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
         Some(tls_config) => {
             let mut stream = stream;
             let server_accepts =
-                match tokio::time::timeout(connect_timeout, ssl_request(&mut stream)).await {
+                match tokio::time::timeout(connect_timeout, stream.ssl_request()).await {
                     Ok(Ok(accepts)) => accepts,
                     Ok(Err(error)) => {
                         report.fail(
@@ -582,7 +601,7 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
             } else {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
                 let connector =
-                    match <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
+                    match <MakeRustlsConnect as MakeTlsConnect<connect_spec::Socket>>::make_tls_connect(
                         &mut make,
                         &spec.tls.server_name,
                     ) {
@@ -820,25 +839,6 @@ fn tls_detail(
         hostname_verified: encrypted && mode.verifies_hostname(),
         client_certificate_presented,
         pool_hostname_verification,
-    }
-}
-
-/// Send the SSLRequest packet and read the one-byte answer.
-async fn ssl_request(stream: &mut TcpStream) -> io::Result<bool> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // length (8) + SSLRequest code 80877103.
-    stream
-        .write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
-        .await?;
-    let mut answer = [0u8; 1];
-    stream.read_exact(&mut answer).await?;
-    match answer[0] {
-        b'S' => Ok(true),
-        b'N' => Ok(false),
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unexpected SSLRequest response {other:#x}"),
-        )),
     }
 }
 

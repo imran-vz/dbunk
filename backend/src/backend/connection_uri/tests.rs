@@ -194,7 +194,15 @@ fn ambiguous_or_unsupported_uri_shapes_refuse_without_endpoint_normalization() {
         "postgres://h/db?channel_binding=disable&channel_binding=require",
         "postgres://h/db?connect_timeout=-1",
         "postgres://h/db?connect_timeout=4294968",
-        "postgres://%2Ftmp/db",
+        "postgres://%2Ftmp/db?sslmode=verify-full",
+        "postgres://%2Ftmp/db?hostaddr=127.0.0.1",
+        "postgres:///db?host=/tmp&sslcert=/private/cert",
+        "postgres:///db?host=/tmp,standby",
+        "postgres://primary/db?host=other",
+        "postgres://primary:4444/db?port=5432",
+        "postgres://primary,backup/db?hostaddr=127.0.0.1",
+        "postgres://primary/db?hostaddr=name",
+        "postgres://primary/db?keepalives_idle=0",
         "postgres://[::1%25eth0]/db",
         "postgres://h:0/db",
         "postgres://h:65536/db",
@@ -333,4 +341,65 @@ fn secrets_never_enter_export_omission_flags_debug_or_errors() {
     );
     assert!(!format!("{exported:?}").contains("SENTINEL"));
     assert_eq!(exported.uri, "postgres://app_user@db.internal:5433/orders");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_authority_and_query_forms_round_trip_the_directory_and_port() {
+    let mut saved = input();
+    saved.host = "/tmp/postgres sockets".into();
+    saved.tls.mode = DevelopmentTlsMode::Disable;
+    let exported = build_postgres_uri(&saved).unwrap();
+    assert_eq!(
+        exported.uri,
+        "postgres://app_user@%2Ftmp%2Fpostgres%20sockets:5433/orders?sslmode=disable"
+    );
+    for uri in [
+        exported.uri.as_str(),
+        "postgresql://app_user@/orders?host=/tmp/postgres%20sockets&port=5433",
+        "postgres://app_user@%2ftmp%2fpostgres%20sockets/orders?port=5433",
+    ] {
+        let parsed = parse_postgres_uri(uri).unwrap();
+        assert_eq!(parsed.host, saved.host);
+        assert_eq!(parsed.port, saved.port);
+        assert_eq!(parsed.user, saved.user);
+        assert_eq!(parsed.tls_mode, Some(DevelopmentTlsMode::Disable));
+        assert!(parsed.ignored_params.is_empty());
+    }
+}
+
+#[test]
+fn libpq_hosts_and_keepalive_preserve_the_logical_tls_name() {
+    let profile = parse_postgres_uri("postgres://orders.example/db?hostaddr=192.0.2.20&port=6543&sslmode=verify-full&keepalives_idle=15").unwrap();
+    assert_eq!(profile.host, "192.0.2.20");
+    assert_eq!(profile.server_name.as_deref(), Some("orders.example"));
+    assert_eq!(profile.tls_mode, Some(DevelopmentTlsMode::VerifyFull));
+    assert_eq!(profile.port, 6543);
+    assert_eq!(profile.keepalive_seconds, Some(15));
+    let list =
+        parse_postgres_uri("postgres:///db?host=primary,replica,::1&port=5433,,5444").unwrap();
+    assert_eq!(list.host, "primary");
+    assert_eq!(list.port, 5433);
+    assert_eq!(
+        list.alternate_hosts.as_deref(),
+        Some("replica:5432,[::1]:5444")
+    );
+}
+
+#[test]
+fn query_only_identity_and_system_roots_are_unambiguous() {
+    let uri = parse_postgres_uri("postgresql://?host=db&user=ops+reader&dbname=archive&sslrootcert=system&fallback_application_name=reporting").unwrap();
+    assert_eq!(uri.user, "ops+reader");
+    assert_eq!(uri.database, "archive");
+    assert_eq!(uri.application_name.as_deref(), Some("reporting"));
+    assert_eq!(uri.tls_mode, Some(DevelopmentTlsMode::VerifyFull));
+    assert!(uri.ignored_params.is_empty());
+    for uri in [
+        "postgres://db?sslrootcert=system&sslmode=require",
+        "postgres://db?sslrootcert=system&sslrootcert=other",
+        "postgres://db/one?dbname=two",
+        "postgres://reader@db?user=writer",
+    ] {
+        assert!(parse_postgres_uri(uri).is_err());
+    }
 }

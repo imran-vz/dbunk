@@ -211,7 +211,7 @@ async fn diagnose(
     let mut handshake = None;
     let auth_started;
     let startup = if let Some(tls_config) = tls_config {
-        let accepts = match probe.wait(ssl_request(&mut stream)).await {
+        let accepts = match probe.wait(stream.ssl_request()).await {
             Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tls, tls_started),
             Ok(Err(_)) => {
                 fail(
@@ -246,22 +246,23 @@ async fn diagnose(
             startup(&config, stream, NoTls, probe).await
         } else {
             let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&tls_config));
-            let connector = match <MakeRustlsConnect as MakeTlsConnect<TcpStream>>::make_tls_connect(
-                &mut make,
-                &spec.tls.server_name,
-            ) {
-                Ok(connector) => connector,
-                Err(_) => {
-                    fail(
-                        report,
-                        DiagnosisStageKind::Tls,
-                        tls_started,
-                        FailureKind::InvalidLocalMaterial,
-                        "The TLS server name is invalid",
-                    );
-                    return Ok(());
-                }
-            };
+            let connector =
+                match <MakeRustlsConnect as MakeTlsConnect<connect_spec::Socket>>::make_tls_connect(
+                    &mut make,
+                    &spec.tls.server_name,
+                ) {
+                    Ok(connector) => connector,
+                    Err(_) => {
+                        fail(
+                            report,
+                            DiagnosisStageKind::Tls,
+                            tls_started,
+                            FailureKind::InvalidLocalMaterial,
+                            "The TLS server name is invalid",
+                        );
+                        return Ok(());
+                    }
+                };
             let stream = match probe.wait(connector.connect(stream)).await {
                 Err(stop) => return stopped(stop, report, DiagnosisStageKind::Tls, tls_started),
                 Ok(Err(error)) => {

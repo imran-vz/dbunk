@@ -68,9 +68,16 @@ pub(crate) fn known(spec: &ResolvedPostgresConnectSpec) -> Option<ConnectionPool
 }
 
 fn key(spec: &ResolvedPostgresConnectSpec) -> Key {
+    let canonical = |name: &str| {
+        if name.starts_with('/') {
+            name.to_owned()
+        } else {
+            name.to_ascii_lowercase()
+        }
+    };
     (
-        spec.tls.server_name.to_ascii_lowercase(),
-        spec.host.to_ascii_lowercase(),
+        canonical(&spec.tls.server_name),
+        canonical(&spec.host),
         spec.port,
         spec.database.clone(),
         spec.user.clone(),
@@ -79,6 +86,9 @@ fn key(spec: &ResolvedPostgresConnectSpec) -> Key {
 
 /// Managed services whose pooling mode is fixed by the address.
 fn known_endpoint(host: &str, port: u16) -> Option<ConnectionPooling> {
+    if host.starts_with('/') {
+        return None;
+    }
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.ends_with(".pooler.supabase.com") {
         return match port {

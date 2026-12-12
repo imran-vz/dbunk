@@ -41,6 +41,9 @@ fn build_connect_options(spec: &ResolvedPostgresConnectSpec) -> PgConnectOptions
         // `Some("")` is intentional: it makes the stored value authoritative
         // and prevents SQLx from consulting `.pgpass` for passwordless records.
         .password(&spec.password);
+    if spec.host.starts_with('/') {
+        options = options.socket(&spec.host);
+    }
     if let Some(name) = &spec.driver_options.application_name {
         options = options.application_name(name);
     }
