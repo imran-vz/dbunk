@@ -1,0 +1,373 @@
+// Java 17 source-file helper. One private stdin/stdout pair, one verified
+// JDBC connection, no shell, interactive prompts, SQL or credential logging.
+import com.microsoft.sqlserver.jdbc.SQLServerDriver;
+import java.io.*;
+import java.net.*;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.CertificateFactory;
+import java.security.interfaces.RSAPrivateKey;
+import java.sql.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.LogManager;
+import javax.net.SocketFactory;
+
+public final class AlwaysEncrypted {
+    private static final int MAX = 16 * 1024 * 1024;
+    private static final String JDBC = "com.microsoft.sqlserver.jdbc.SQLServer";
+    private static final DataInputStream in = new DataInputStream(new BufferedInputStream(System.in));
+    private static final DataOutputStream out = new DataOutputStream(
+        new BufferedOutputStream(new FileOutputStream(FileDescriptor.out), 64 * 1024));
+    private static String failure = "PROTOCOL";
+
+    // The driver's internal login loop can follow routing tokens or retry
+    // handshakes independently of connectRetryCount. Permit a single dial.
+    public static final class SingleSocket extends SocketFactory {
+        private static final AtomicBoolean opened = new AtomicBoolean();
+        public Socket createSocket() throws IOException {
+            if (!opened.compareAndSet(false, true)) throw new IOException();
+            return new Socket(Proxy.NO_PROXY);
+        }
+        public Socket createSocket(String h, int p) throws IOException { throw new IOException(); }
+        public Socket createSocket(InetAddress h, int p) throws IOException { throw new IOException(); }
+        public Socket createSocket(String h, int p, InetAddress l, int n) throws IOException { throw new IOException(); }
+        public Socket createSocket(InetAddress h, int p, InetAddress l, int n) throws IOException { throw new IOException(); }
+    }
+
+    // The Java source launcher loads the helper below the application loader.
+    // JDBC resolves socketFactoryClass via its own loader. Expose only this
+    // factory to the pinned jar, and use the driver's public extension APIs.
+    private static final class DriverLoader extends URLClassLoader {
+        DriverLoader() {
+            super(new URL[] { SQLServerDriver.class.getProtectionDomain().getCodeSource().getLocation() },
+                  ClassLoader.getPlatformClassLoader());
+        }
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.equals(SingleSocket.class.getName())) return SingleSocket.class;
+            return super.loadClass(name, resolve);
+        }
+    }
+
+    private static void check(boolean ok) throws IOException {
+        if (!ok) throw new IOException();
+    }
+
+    private static String input(int size, int limit) throws IOException {
+        check(size >= 0 && size <= limit);
+        byte[] bytes = new byte[size];
+        in.readFully(bytes);
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+    private static String field(int limit) throws IOException {
+        return input(in.readInt(), limit);
+    }
+
+    private static void output(byte[] bytes) throws IOException {
+        if (bytes == null) {
+            out.writeInt(-1);
+        } else {
+            out.writeInt(bytes.length);
+            out.write(bytes);
+        }
+    }
+
+    private static Properties settings(String host, int port, String database, String user,
+                                       String password, String name, String strict, String app,
+                                       String intent) throws IOException {
+        failure = "CONFIG";
+        check(!host.isBlank() && host.indexOf('\\') < 0 && host.indexOf(';') < 0);
+        check(port > 0 && port <= 65535 && !user.isBlank());
+        check(!name.isBlank() && !name.contains("*") && !name.contains("\\"));
+        check(strict.equals("1") || strict.equals("0"));
+        check(intent.equals("ReadOnly") || intent.equals("ReadWrite"));
+        // JDBC registers the Windows certificate provider outside the
+        // per-connection registry. Only run where this cannot occur.
+        check(!System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("windows"));
+        Properties p = new Properties();
+        p.setProperty("serverName", host);
+        p.setProperty("portNumber", Integer.toString(port));
+        if (!database.isEmpty()) p.setProperty("databaseName", database);
+        p.setProperty("user", user);
+        p.setProperty("password", password);
+        p.setProperty("applicationName", app.isEmpty() ? "dbunk" : app);
+        p.setProperty("applicationIntent", intent);
+        p.setProperty("encrypt", strict.equals("1") ? "strict" : "true");
+        p.setProperty("trustServerCertificate", "false");
+        p.setProperty("hostNameInCertificate", name);
+        p.setProperty("columnEncryptionSetting", "Enabled");
+        p.setProperty("socketFactoryClass", SingleSocket.class.getName());
+        p.setProperty("TransparentNetworkIPResolution", "false");
+        p.setProperty("multiSubnetFailover", "false");
+        p.setProperty("connectRetryCount", "0");
+        p.setProperty("disableStatementPooling", "true");
+        p.setProperty("loginTimeout", "10");
+        p.setProperty("responseBuffering", "adaptive");
+        p.setProperty("maxResultBuffer", "33554432");
+        // Explicit setNString still sends Unicode. setString must stay
+        // VARCHAR for the driver's exact encrypted column type matching.
+        p.setProperty("sendStringParametersAsUnicode", "false");
+        return p;
+    }
+
+    // A custom trust store replaces the JVM roots. Only public certificates
+    // are written, in the private snapshot directory, and only during login.
+    private static Path trustStore(Properties p, Path snapshot) throws Exception {
+        failure = "TLS";
+        check(Files.isRegularFile(snapshot, LinkOption.NOFOLLOW_LINKS)
+                && Files.size(snapshot) <= 1024 * 1024);
+        KeyStore trust = KeyStore.getInstance("JKS");
+        trust.load(null, null);
+        try (InputStream ca = Files.newInputStream(snapshot, LinkOption.NOFOLLOW_LINKS)) {
+            var certs = CertificateFactory.getInstance("X.509").generateCertificates(ca);
+            check(!certs.isEmpty());
+            int n = 0;
+            for (var cert : certs) trust.setCertificateEntry("root" + n++, cert);
+        }
+        Path file = Files.createTempFile(snapshot.getParent(), "jdbc-roots-", ".jks");
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String password = Base64.getEncoder().encodeToString(random);
+        try (OutputStream target = Files.newOutputStream(file, StandardOpenOption.WRITE,
+                                                        LinkOption.NOFOLLOW_LINKS)) {
+            trust.store(target, password.toCharArray());
+        }
+        p.setProperty("trustStore", file.toString());
+        p.setProperty("trustStoreType", "JKS");
+        p.setProperty("trustStorePassword", password);
+        return file;
+    }
+
+    private static Connection connect(DriverLoader loader) throws Exception {
+        String host = field(1024);
+        int port = Integer.parseInt(field(5));
+        String database = field(1024), user = field(1024), password = field(65536);
+        String name = field(1024), ca = field(65536), store = field(65536);
+        char[] secret = field(65536).toCharArray();
+        String alias = field(4096), strict = field(1), app = field(1024), intent = field(16);
+        Properties props = settings(host, port, database, user, password,
+                                    name.isEmpty() ? host : name, strict, app, intent);
+        Path roots = null;
+        try {
+            failure = "KEYSTORE";
+            check(alias.matches("[a-zA-Z0-9._-]{1,128}") && secret.length > 0);
+            Path path = Path.of(store).toAbsolutePath();
+            check(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
+            KeyStore keys = KeyStore.getInstance(store.endsWith(".p12") ? "PKCS12" : "JKS");
+            try (InputStream stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                keys.load(stream, secret);
+            }
+            check(keys.getKey(alias, secret) instanceof RSAPrivateKey && keys.getCertificate(alias) != null);
+            if (!ca.isEmpty()) roots = trustStore(props, Path.of(ca).toAbsolutePath());
+
+            failure = "DRIVER";
+            Class<?> api = loader.loadClass(JDBC + "Connection");
+            // JDBC 13.6.3 keys its allowlist by serverName:portNumber when
+            // portNumber was supplied. Never accept a server-chosen alias.
+            api.getMethod("setColumnEncryptionTrustedMasterKeyPaths", Map.class)
+                .invoke(null, Map.of(host + ":" + port, List.of(alias)));
+            Object provider = loader.loadClass(JDBC + "ColumnEncryptionJavaKeyStoreProvider")
+                .getConstructor(String.class, char[].class).newInstance(path.toString(), secret);
+            Driver driver = (Driver) loader.loadClass(JDBC + "Driver").getConstructor().newInstance();
+            failure = "LOGIN";
+            Connection db = driver.connect("jdbc:sqlserver://", props);
+            check(db != null && SingleSocket.opened.get());
+            failure = "DRIVER";
+            // Register exactly one provider. No global, vault, network or
+            // filesystem provider may be selected by column metadata.
+            api.getMethod("registerColumnEncryptionKeyStoreProvidersOnConnection", Map.class)
+                .invoke(db, Map.of("MSSQL_JAVA_KEYSTORE", provider));
+            return db;
+        } finally {
+            Arrays.fill(secret, '\0');
+            props.clear();
+            if (roots != null) Files.deleteIfExists(roots);
+        }
+    }
+
+    private static void bind(Class<?> api, PreparedStatement stmt, int index, String type,
+                             String value) throws Exception {
+        failure = "PARAMETER";
+        // In driver 13.6.3 setObject(..., null, ..., true) drops forceEncrypt.
+        // Do not fall back to setNull for types with only primitive setters.
+        String method;
+        Class<?> argument;
+        Object data;
+        switch (type) {
+            case "int" -> {
+                method = "setInt"; argument = int.class; data = Integer.valueOf(value);
+            }
+            case "bigint" -> {
+                method = "setLong"; argument = long.class; data = Long.valueOf(value);
+            }
+            case "bit" -> {
+                check("1".equals(value) || "0".equals(value) ||
+                      "true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value));
+                method = "setBoolean"; argument = boolean.class;
+                data = "1".equals(value) || Boolean.parseBoolean(value);
+            }
+            case "uniqueidentifier" -> {
+                if (value != null) check(UUID.fromString(value).toString().equalsIgnoreCase(value));
+                method = "setUniqueIdentifier"; argument = String.class; data = value;
+            }
+            case "nvarchar", "varchar" -> {
+                method = type.equals("nvarchar") ? "setNString" : "setString";
+                argument = String.class; data = value;
+            }
+            case "varbinary" -> {
+                method = "setBytes"; argument = byte[].class;
+                data = value == null ? null : HexFormat.of().parseHex(value,
+                        value.regionMatches(true, 0, "0x", 0, 2) ? 2 : 0, value.length());
+            }
+            default -> throw new IOException();
+        }
+        api.getMethod(method, int.class, argument, boolean.class).invoke(stmt, index, data, true);
+    }
+
+    private static byte[] encode(String value, int available) throws IOException {
+        if (value == null) return null;
+        failure = "LIMIT";
+        // Count exactly before UTF-8 expansion. Reject unpaired UTF-16
+        // surrogates rather than replacing them with a different value.
+        check(value.length() <= available);
+        int used = 0;
+        for (int pos = 0; pos < value.length();) {
+            int cp = value.codePointAt(pos);
+            check(cp < 0xd800 || cp > 0xdfff);
+            used += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            check(used <= available);
+            pos += Character.charCount(cp);
+        }
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        check(bytes.length == used);
+        return bytes;
+    }
+
+    private static void rows(ResultSet result) throws Exception {
+        ResultSetMetaData meta = result.getMetaData();
+        int width = meta.getColumnCount();
+        failure = "LIMIT";
+        check(width >= 1 && width <= 4096);
+        boolean[] binary = new boolean[width];
+        byte[][] header = new byte[width * 2][];
+        int budget = MAX - 8 * width;
+        for (int i = 0; i < width; i++) {
+            binary[i] = switch (meta.getColumnType(i+1)) {
+                case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> true;
+                default -> false;
+            };
+            header[2*i] = encode(meta.getColumnLabel(i+1), budget);
+            budget -= header[2*i].length;
+            header[2*i+1] = encode(meta.getColumnTypeName(i+1), budget);
+            budget -= header[2*i+1].length;
+        }
+        out.writeByte('H');
+        out.writeInt(width);
+        for (byte[] bytes : header) output(bytes);
+        failure = "QUERY";
+        // The Microsoft driver authenticates and decrypts an entire AE
+        // cell. Stream getters are unsupported for encrypted values. Retain
+        // one bounded row so failures never interrupt an R frame.
+        while (result.next()) {
+            byte[][] row = new byte[width][];
+            budget = MAX - 4 * width;
+            for (int i = 0; i < width; i++) {
+                failure = "QUERY";
+                if (binary[i]) {
+                    byte[] value = result.getBytes(i+1);
+                    if (value != null) {
+                        failure = "LIMIT";
+                        check(2L + 2L * value.length <= budget);
+                        row[i] = ("0x" + HexFormat.of().formatHex(value)).getBytes(StandardCharsets.US_ASCII);
+                    }
+                } else {
+                    row[i] = encode(result.getString(i+1), budget);
+                }
+                if (row[i] != null) budget -= row[i].length;
+            }
+            failure = "QUERY";
+            out.writeByte('R');
+            for (byte[] bytes : row) output(bytes);
+        }
+    }
+
+    private static void execute(Connection db, DriverLoader loader, String sql) throws Exception {
+        failure = "PROTOCOL";
+        int count = in.readInt();
+        check(count >= 0 && count <= 2100);
+        failure = "QUERY";
+        try (Statement stmt = count == 0 ? db.createStatement() : db.prepareStatement(sql)) {
+            boolean result;
+            if (count == 0) {
+                result = stmt.execute(sql);
+            } else {
+                Class<?> api = loader.loadClass(JDBC + "PreparedStatement");
+                PreparedStatement prepared = (PreparedStatement) stmt;
+                int remaining = MAX;
+                for (int i = 1; i <= count; i++) {
+                    failure = "PROTOCOL";
+                    String type = field(32);
+                    int n = in.readInt();
+                    String value = n == -1 ? null : input(n, remaining);
+                    if (n != -1) remaining -= n;
+                    bind(api, prepared, i, type, value);
+                }
+                failure = "QUERY";
+                result = prepared.execute();
+            }
+            int sets = 0;
+            for (;;) {
+                if (result) {
+                    failure = "LIMIT";
+                    check(++sets <= 64);
+                    failure = "QUERY";
+                    try (ResultSet rs = stmt.getResultSet()) {
+                        rows(rs);
+                    }
+                } else if (stmt.getLargeUpdateCount() == -1) {
+                    break;
+                }
+                result = stmt.getMoreResults(Statement.CLOSE_CURRENT_RESULT);
+            }
+        }
+        out.writeByte('D');
+        out.flush();
+    }
+
+    public static void main(String[] args) {
+        try {
+            LogManager.getLogManager().reset();
+            Locale.setDefault(Locale.ROOT);
+            try (DriverLoader loader = new DriverLoader(); Connection db = connect(loader)) {
+                out.writeByte('K');
+                out.flush();
+                for (;;) {
+                    failure = "PROTOCOL";
+                    int first = in.read();
+                    if (first == -1) break;
+                    int size = (first << 24) | (in.readUnsignedByte() << 16)
+                             | (in.readUnsignedByte() << 8) | in.readUnsignedByte();
+                    execute(db, loader, input(size, MAX));
+                }
+            }
+        } catch (Throwable error) {
+            try {
+                out.writeByte('E');
+                output((error instanceof OutOfMemoryError ? "LIMIT" : failure)
+                    .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            } catch (Throwable ignored) {
+                // The parent closes both pipes when a request is cancelled.
+            }
+            System.exit(1);
+        }
+    }
+}
