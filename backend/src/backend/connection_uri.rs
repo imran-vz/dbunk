@@ -82,6 +82,7 @@ pub enum UriError {
     Fragment,
     ConflictingTlsModes,
     UnsupportedTlsMode,
+    ConflictingAllowOptions,
     InvalidDriverOption,
     InvalidChannelBinding,
 }
@@ -108,11 +109,12 @@ impl fmt::Display for UriError {
             Self::Fragment => "Connection URI fragments are unsupported",
             Self::ConflictingTlsModes => "Connection URI contains conflicting sslmode values",
             Self::UnsupportedTlsMode => {
-                "Unsupported sslmode. Use disable, prefer, require, verify-ca or verify-full"
+                "Unsupported sslmode. Use disable, allow, prefer, require, verify-ca or verify-full"
             }
+            Self::ConflictingAllowOptions => "Choose a TLS-first mode to use certificates or a server name override",
             Self::InvalidDriverOption => "Invalid or conflicting PostgreSQL URI driver settings",
             Self::InvalidChannelBinding => {
-                "Use channel_binding=disable, prefer or require. Required channel binding needs TLS"
+                "Use channel_binding=disable, prefer or require. Required binding needs a TLS-first mode"
             }
         })
     }
@@ -349,8 +351,18 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
         }
         host = address;
     }
-    if tls_mode == Some(DevelopmentTlsMode::Disable)
-        && channel_binding.as_deref() == Some("require")
+    if tls_mode == Some(DevelopmentTlsMode::Allow)
+        && (server_name.is_some()
+            || ignored_params
+                .iter()
+                .any(|key| matches!(key.as_str(), "sslrootcert" | "sslcert" | "sslkey")))
+    {
+        return Err(UriError::ConflictingAllowOptions);
+    }
+    if matches!(
+        tls_mode,
+        Some(DevelopmentTlsMode::Disable | DevelopmentTlsMode::Allow)
+    ) && channel_binding.as_deref() == Some("require")
     {
         return Err(UriError::InvalidChannelBinding);
     }
@@ -435,6 +447,18 @@ pub fn build_postgres_uri(
         validate_host(host)?;
     }
     let tls = &input.tls;
+    if tls.mode == DevelopmentTlsMode::Allow
+        && [
+            &tls.root_cert_path,
+            &tls.client_cert_path,
+            &tls.client_key_path,
+            &tls.server_name,
+        ]
+        .iter()
+        .any(|value| value.as_deref().is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(UriError::ConflictingAllowOptions);
+    }
     let options = &input.driver_options;
     let mut uri = String::from("postgres://");
     if !input.user.is_empty() {
@@ -478,7 +502,11 @@ pub fn build_postgres_uri(
     }
     if let Some(binding) = options.channel_binding.as_deref() {
         if !matches!(binding, "disable" | "prefer" | "require")
-            || (binding == "require" && tls.mode == DevelopmentTlsMode::Disable)
+            || (binding == "require"
+                && matches!(
+                    tls.mode,
+                    DevelopmentTlsMode::Disable | DevelopmentTlsMode::Allow
+                ))
         {
             return Err(UriError::InvalidChannelBinding);
         }
@@ -739,6 +767,7 @@ fn encode_component(value: &str, output: &mut String) {
 fn parse_tls(value: &str) -> Option<DevelopmentTlsMode> {
     Some(match value {
         "disable" => DevelopmentTlsMode::Disable,
+        "allow" => DevelopmentTlsMode::Allow,
         "prefer" => DevelopmentTlsMode::Prefer,
         "require" => DevelopmentTlsMode::Require,
         "verify-ca" => DevelopmentTlsMode::VerifyCa,
@@ -750,6 +779,7 @@ fn parse_tls(value: &str) -> Option<DevelopmentTlsMode> {
 fn tls_name(mode: DevelopmentTlsMode) -> &'static str {
     match mode {
         DevelopmentTlsMode::Disable => "disable",
+        DevelopmentTlsMode::Allow => "allow",
         DevelopmentTlsMode::Prefer => "prefer",
         DevelopmentTlsMode::Require => "require",
         DevelopmentTlsMode::VerifyCa => "verify-ca",

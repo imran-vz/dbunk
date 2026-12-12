@@ -95,6 +95,7 @@ fn export_round_trips_exact_identifiers_hosts_and_raw_dot_database_names() {
 fn only_exact_sslmode_applies_and_ignored_keys_are_ordered_and_unique() {
     for (mode, name) in [
         (DevelopmentTlsMode::Disable, "disable"),
+        (DevelopmentTlsMode::Allow, "allow"),
         (DevelopmentTlsMode::Prefer, "prefer"),
         (DevelopmentTlsMode::Require, "require"),
         (DevelopmentTlsMode::VerifyCa, "verify-ca"),
@@ -128,7 +129,7 @@ fn only_exact_sslmode_applies_and_ignored_keys_are_ordered_and_unique() {
         ]
     );
     assert_eq!(parsed.connect_timeout_ms, Some(5000));
-    for mode in ["allow", "REQUIRE", "other", ""] {
+    for mode in ["ALLOW", "REQUIRE", "other", ""] {
         assert_eq!(
             parse_postgres_uri(&format!("postgres://u@h/db?sslmode={mode}")).unwrap_err(),
             UriError::UnsupportedTlsMode
@@ -194,6 +195,9 @@ fn ambiguous_or_unsupported_uri_shapes_refuse_without_endpoint_normalization() {
         "postgres://h:5432,%2Ftmp/db",
         "postgres://h,a,b,c,d,e,f,g,h,i/db",
         "postgres://h/db?sslmode=disable&channel_binding=require",
+        "postgres://h/db?sslmode=allow&channel_binding=require",
+        "postgres://h/db?sslmode=allow&hostaddr=192.0.2.3",
+        "postgres://h/db?sslmode=allow&sslrootcert=/private/ca",
         "postgres://h/db?channel_binding=invalid",
         "postgres://h/db?target_session_attrs=invalid",
         "postgres://h/db?target_session_attrs=primary&target_session_attrs=standby",
@@ -416,6 +420,48 @@ fn imported(text: &str) -> ParsedPostgresService {
         panic!("expected inline PostgreSQL settings");
     };
     *settings
+}
+
+#[test]
+fn allow_imports_explicitly_and_rejects_conflicting_security_settings() {
+    for profile in [
+        imported("host=db sslmode=allow"),
+        imported("jdbc:postgresql://db/orders?sslmode=allow"),
+        imported("postgresql://db/orders?password=example&sslmode=allow"),
+        parse_postgres_service("[db]\nhost=db\nsslmode=allow", "db").unwrap(),
+    ] {
+        assert_eq!(profile.tls.mode, DevelopmentTlsMode::Allow);
+        assert!(!profile.tls_defaulted);
+    }
+    for text in [
+        "host=db sslmode=allow channel_binding=require",
+        "postgresql://db/orders?sslmode=allow&sslcert=/cert&sslkey=/key",
+        "postgresql://db/orders?sslmode=allow&ssl=true",
+        "jdbc:postgresql://db/orders?ssl=true&sslmode=allow",
+        "jdbc:postgresql://db/orders?sslmode=allow&ssl=true",
+    ] {
+        assert!(parse_postgres_connection(text).is_err(), "{text}");
+    }
+    let PostgresImport::Service(request) =
+        parse_postgres_connection("service=db sslmode=allow").unwrap()
+    else {
+        panic!("expected service request");
+    };
+    assert!(request.resolve("[db]\nhost=db\nsslmode=require").is_err());
+
+    let mut profile = input();
+    profile.tls.mode = DevelopmentTlsMode::Allow;
+    profile.driver_options.channel_binding = Some("require".into());
+    assert_eq!(
+        build_postgres_uri(&profile).unwrap_err(),
+        UriError::InvalidChannelBinding
+    );
+    profile.driver_options.channel_binding = None;
+    profile.tls.server_name = Some("db.example".into());
+    assert_eq!(
+        build_postgres_uri(&profile).unwrap_err(),
+        UriError::ConflictingAllowOptions
+    );
 }
 
 #[test]

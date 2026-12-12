@@ -11,6 +11,7 @@ impl Form {
                 let mut row = chip_row();
                 for (label, mode) in [
                     ("Disable", DevelopmentTlsMode::Disable),
+                    ("Allow", DevelopmentTlsMode::Allow),
                     ("Prefer", DevelopmentTlsMode::Prefer),
                     ("Require", DevelopmentTlsMode::Require),
                     ("Verify CA", DevelopmentTlsMode::VerifyCa),
@@ -19,7 +20,14 @@ impl Form {
                     row =
                         row.child(self.button(label, FormAction::Tls(mode), self.tls == mode, cx));
                 }
-                return Some(choices("Mode").child(row));
+                return Some(choices("Mode").child(row).when(
+                    self.tls == DevelopmentTlsMode::Allow,
+                    |row| {
+                        row.child(hint(
+                            "Allow tries plaintext first and may expose credentials.",
+                        ))
+                    },
+                ));
             }
             Engine::MySql => {
                 let mut row = chip_row();

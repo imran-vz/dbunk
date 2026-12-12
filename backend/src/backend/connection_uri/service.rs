@@ -203,7 +203,7 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
             return Err("sslrootcert=system requires verify-full".into())
         }
         Some("system") => None,
-        Some(_) if matches!(mode, Disable | Prefer) => {
+        Some(_) if matches!(mode, Disable | Allow | Prefer) => {
             return Err(
                 "Choose require, verify-ca or verify-full with an explicit root certificate".into(),
             )
@@ -219,8 +219,8 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
     if client_cert_path.is_some() != client_key_path.is_some() {
         return Err("Specify both sslcert and sslkey".into());
     }
-    if mode == Disable && client_cert_path.is_some() {
-        return Err("Client certificates require TLS".into());
+    if matches!(mode, Disable | Allow) && client_cert_path.is_some() {
+        return Err("Client certificates require a TLS-first mode".into());
     }
     Ok(DevelopmentTlsOptions {
         mode,
@@ -258,7 +258,10 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
             return Err("Pair host with hostaddr for a single endpoint only".into());
         }
         validate_host(host).map_err(|_| "Invalid PostgreSQL TLS hostname")?;
-        if tls.mode != DevelopmentTlsMode::Disable {
+        if host != addr && tls.mode == DevelopmentTlsMode::Allow {
+            return Err(super::UriError::ConflictingAllowOptions.to_string());
+        }
+        if host != addr && tls.mode != DevelopmentTlsMode::Disable {
             tls.server_name = Some(host.into());
         }
     }
@@ -297,10 +300,14 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
     if !matches!(
         channel_binding,
         None | Some("disable" | "prefer" | "require")
-    ) || (channel_binding == Some("require") && tls.mode == DevelopmentTlsMode::Disable)
+    ) || (channel_binding == Some("require")
+        && matches!(
+            tls.mode,
+            DevelopmentTlsMode::Disable | DevelopmentTlsMode::Allow
+        ))
     {
         return Err(
-            "Use disable, prefer or require for channel_binding. Required binding needs TLS".into(),
+            "Use disable, prefer or require for channel_binding. Required binding needs a TLS-first mode".into(),
         );
     }
     let application_name = get("application_name").or_else(|| get("fallback_application_name"));
@@ -590,7 +597,11 @@ mod tests {
             "options=-c role=SECRET",
             "ldap://SECRET",
             "SECRET=unrecognized",
-            "sslmode=allow",
+            "sslmode=unsupported",
+            "sslmode=allow\nchannel_binding=require",
+            "sslmode=allow\nsslrootcert=/SECRET",
+            "sslmode=allow\nsslcert=/SECRET\nsslkey=/other",
+            "sslmode=allow\nhostaddr=192.0.2.3",
             "sslmode=disable\nchannel_binding=require",
             "sslmode=require\nsslrootcert=system",
             "sslkey=/private/key",

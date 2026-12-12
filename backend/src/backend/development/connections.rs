@@ -44,6 +44,7 @@ pub enum DevelopmentSafeMode {
 pub enum DevelopmentTlsMode {
     #[default]
     Disable,
+    Allow,
     Prefer,
     Require,
     VerifyCa,
@@ -1112,6 +1113,7 @@ impl DevelopmentPostgresConnection {
             tls: DevelopmentTlsOptions {
                 mode: match tls.mode {
                     crate::PgTlsMode::Disable => DevelopmentTlsMode::Disable,
+                    crate::PgTlsMode::Allow => DevelopmentTlsMode::Allow,
                     crate::PgTlsMode::Prefer => DevelopmentTlsMode::Prefer,
                     crate::PgTlsMode::Require => DevelopmentTlsMode::Require,
                     crate::PgTlsMode::VerifyCa => DevelopmentTlsMode::VerifyCa,
@@ -1194,6 +1196,7 @@ impl DevelopmentPostgresConnection {
             tls_options: Some(crate::PgTlsOptions {
                 mode: match self.tls.mode {
                     DevelopmentTlsMode::Disable => crate::PgTlsMode::Disable,
+                    DevelopmentTlsMode::Allow => crate::PgTlsMode::Allow,
                     DevelopmentTlsMode::Prefer => crate::PgTlsMode::Prefer,
                     DevelopmentTlsMode::Require => crate::PgTlsMode::Require,
                     DevelopmentTlsMode::VerifyCa => crate::PgTlsMode::VerifyCa,
@@ -1372,6 +1375,37 @@ async fn settle_probe(
     tasks.abort_all();
     tasks.drain().await;
     false
+}
+
+#[test]
+fn postgres_allow_survives_profile_storage_as_an_explicit_mode() {
+    let connection = DevelopmentPostgresConnection {
+        name: "Local".into(),
+        host: "localhost".into(),
+        port: 5432,
+        user: "app".into(),
+        database: "orders".into(),
+        environment: DevelopmentEnvironment::Development,
+        safe_mode: DevelopmentSafeMode::Protected,
+        read_only: false,
+        tls: DevelopmentTlsOptions {
+            mode: DevelopmentTlsMode::Allow,
+            ..Default::default()
+        },
+        driver_options: Default::default(),
+        ssh_tunnel: None,
+    };
+    let StoredConnection::PostgreSQL(stored) = connection.into_stored("id".into(), None).unwrap()
+    else {
+        panic!("expected PostgreSQL");
+    };
+    assert_eq!(stored.resolved_tls_mode(), crate::PgTlsMode::Allow);
+    let restored = DevelopmentPostgresConnection::from_stored(&stored);
+    assert_eq!(restored.tls.mode, DevelopmentTlsMode::Allow);
+    assert_eq!(
+        serde_json::to_string(&restored.tls.mode).unwrap(),
+        r#""allow""#
+    );
 }
 
 #[cfg(test)]
