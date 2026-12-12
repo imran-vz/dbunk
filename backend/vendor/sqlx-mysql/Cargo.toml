@@ -69,6 +69,11 @@ default-features = false
 [dependencies.dotenvy]
 version = "0.15.5"
 
+[dependencies.ed25519-dalek]
+version = "2.2"
+features = ["hazmat", "zeroize", "fast"]
+default-features = false
+
 [dependencies.either]
 version = "1.6.1"
 
@@ -192,6 +197,9 @@ optional = true
 [dependencies.whoami]
 version = "1.2.1"
 default-features = false
+
+[dependencies.zeroize]
+version = "1"
 
 [dev-dependencies.sqlx]
 version = "=0.8.6"

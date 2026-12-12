@@ -5,7 +5,7 @@ use generic_array::GenericArray;
 use rand::thread_rng;
 use rsa::{pkcs8::DecodePublicKey, Oaep, RsaPublicKey};
 use sha1::Sha1;
-use sha2::Sha256;
+use sha2::{Sha256, Sha512};
 
 use crate::connection::stream::MySqlStream;
 use crate::error::Error;
@@ -24,6 +24,8 @@ impl AuthPlugin {
             AuthPlugin::CachingSha2Password => Ok(scramble_sha256(password, nonce).to_vec()),
 
             AuthPlugin::MySqlNativePassword => Ok(scramble_sha1(password, nonce).to_vec()),
+
+            AuthPlugin::MariaDbEd25519 => sign_ed25519(password, nonce),
 
             // https://mariadb.com/kb/en/sha256_password-plugin/
             AuthPlugin::Sha256Password => encrypt_rsa(stream, 0x01, password, nonce).await,
@@ -71,6 +73,48 @@ impl AuthPlugin {
                 self.name()
             )),
         }
+    }
+}
+
+fn sign_ed25519(password: &str, nonce: &Chain<Bytes, Bytes>) -> Result<Vec<u8>, Error> {
+    use ed25519_dalek::{hazmat, VerifyingKey};
+    use zeroize::Zeroizing;
+
+    let (first, rest) = (nonce.first_ref(), nonce.last_ref());
+    let mut challenge = [0; AuthPlugin::ED25519_NONCE_BYTES];
+    if first.len() + rest.len() != challenge.len() {
+        return Err(err_protocol!("invalid MariaDB Ed25519 challenge"));
+    }
+    challenge[..first.len()].copy_from_slice(first);
+    challenge[first.len()..].copy_from_slice(rest);
+
+    // MariaDB expands the variable-length password directly with SHA-512.
+    // SigningKey expects a fixed 32-byte seed and would hash it again.
+    // Both the scalar and nonce prefix come from the same digest, and the
+    // public key must be derived locally from this exact expanded key.
+    let digest: Zeroizing<[u8; 64]> = Zeroizing::new(Sha512::digest(password.as_bytes()).into());
+    let secret = hazmat::ExpandedSecretKey::from_bytes(&digest);
+    let public = VerifyingKey::from(&secret);
+    let signature = hazmat::raw_sign::<Sha512>(&secret, &challenge, &public);
+    Ok(signature.to_bytes().to_vec())
+}
+
+#[test]
+fn ed25519_matches_mariadb_reference_in_greeting_and_switch() {
+    use bytes::Buf;
+
+    // MariaDB server, plugin/auth_ed25519/ed25519-t.c.
+    let expected = concat!(
+        "e83dc93f433f33355649ee23aa7592d61a1123090884f58d3063423a24e43054",
+        "73febba858a2f93923554feea76a44753887ab2f140e854f0fe57ca0b0648a0e"
+    );
+    for split in [8, 32] {
+        let mut challenge = Bytes::from(vec![b'A'; 32]);
+        let nonce = challenge.split_to(split).chain(challenge);
+        assert_eq!(
+            hex::encode(sign_ed25519("foobar", &nonce).unwrap()),
+            expected
+        );
     }
 }
 

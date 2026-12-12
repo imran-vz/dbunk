@@ -10,15 +10,19 @@ pub enum AuthPlugin {
     CachingSha2Password,
     Sha256Password,
     MySqlClearPassword,
+    MariaDbEd25519,
 }
 
 impl AuthPlugin {
+    pub(crate) const ED25519_NONCE_BYTES: usize = 32;
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             AuthPlugin::MySqlNativePassword => "mysql_native_password",
             AuthPlugin::CachingSha2Password => "caching_sha2_password",
             AuthPlugin::Sha256Password => "sha256_password",
             AuthPlugin::MySqlClearPassword => "mysql_clear_password",
+            AuthPlugin::MariaDbEd25519 => "client_ed25519",
         }
     }
 }
@@ -32,8 +36,9 @@ impl FromStr for AuthPlugin {
             "caching_sha2_password" => Ok(AuthPlugin::CachingSha2Password),
             "sha256_password" => Ok(AuthPlugin::Sha256Password),
             "mysql_clear_password" => Ok(AuthPlugin::MySqlClearPassword),
+            "client_ed25519" => Ok(AuthPlugin::MariaDbEd25519),
 
-            _ => Err(err_protocol!("unknown authentication plugin: {}", s)),
+            _ => Err(err_protocol!("unknown authentication plugin")),
         }
     }
 }

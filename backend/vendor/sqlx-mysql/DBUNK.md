@@ -24,3 +24,19 @@ an incompatible floor and the original hostname through the socket bridge.
 When upgrading, reapply the changes in sqlx-mysql's `options/mod.rs`
 and `connection/tls.rs` and sqlx-core's `net/tls/mod.rs` and
 `net/tls/tls_rustls.rs` until upstream provides per-connection TLS versions.
+
+## Authentication
+
+MariaDB's [Ed25519 plugin](https://mariadb.com/docs/server/reference/plugins/authentication-plugins/authentication-plugin-ed25519)
+selects `client_ed25519` on the wire. Keep the changes in `protocol/auth.rs`,
+`protocol/connect/{handshake,auth_switch}.rs` and `connection/auth.rs`.
+The connector signs the 32-byte challenge with ed25519-dalek. The
+[MariaDB reference](https://github.com/MariaDB/server/blob/11.4/plugin/auth_ed25519/ref10/sign.c)
+expands the entire password with SHA-512. The low-level signing API accepts
+this expanded key and its locally derived public key. The
+[reference vector](https://github.com/MariaDB/server/blob/11.4/plugin/auth_ed25519/ed25519-t.c)
+covers both contiguous and split challenges.
+
+Keep the `connection/establish.rs` guard and `options/mod.rs` documentation.
+Both initial greetings and authentication switches require explicit opt-in
+and verified server identity for `mysql_clear_password`.

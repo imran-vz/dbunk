@@ -63,6 +63,9 @@ impl ProtocolDecode<'_> for Handshake {
 
         let auth_plugin_data_2 = if capabilities.contains(Capabilities::SECURE_CONNECTION) {
             let len = cmp::max(auth_plugin_data_len.saturating_sub(9), 12);
+            if buf.len() <= usize::from(len) {
+                return Err(err_protocol!("truncated authentication data"));
+            }
             let v = buf.get_bytes(len as usize);
             buf.advance(1); // NUL-terminator
 

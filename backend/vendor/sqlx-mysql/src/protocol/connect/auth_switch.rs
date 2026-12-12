@@ -26,6 +26,14 @@ impl ProtocolDecode<'_, bool> for AuthSwitchRequest {
 
         let plugin = buf.get_str_nul()?.parse()?;
 
+        if matches!(plugin, AuthPlugin::MariaDbEd25519) {
+            // The entire challenge is binary, including any final zero byte.
+            if buf.len() != AuthPlugin::ED25519_NONCE_BYTES {
+                return Err(err_protocol!("invalid MariaDB Ed25519 challenge"));
+            }
+            return Ok(Self { plugin, data: buf });
+        }
+
         if matches!(plugin, AuthPlugin::MySqlClearPassword) && !enable_cleartext_plugin {
             return Err(err_protocol!("mysql_cleartext_plugin disabled"));
         }
@@ -62,6 +70,22 @@ impl ProtocolEncode<'_, Capabilities> for AuthSwitchResponse {
     fn encode_with(&self, buf: &mut Vec<u8>, _: Capabilities) -> Result<(), Error> {
         buf.extend_from_slice(&self.0);
         Ok(())
+    }
+}
+
+#[test]
+fn ed25519_switch_preserves_binary_data_and_rejects_wrong_sizes() {
+    for len in [20, 21, 31, 32, 33] {
+        let mut packet = b"\xfeclient_ed25519\0".to_vec();
+        packet.extend(vec![0; len]);
+        let result = AuthSwitchRequest::decode_with(packet.into(), false);
+        if len == 32 {
+            let switch = result.unwrap();
+            assert_eq!(switch.plugin.name(), "client_ed25519");
+            assert_eq!(&switch.data[..], &[0; 32]);
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
 

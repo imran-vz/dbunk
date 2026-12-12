@@ -6,6 +6,7 @@ use crate::common::StatementCache;
 use crate::connection::{tls, MySqlConnectionInner, MySqlStream, MAX_PACKET_SIZE};
 use crate::error::Error;
 use crate::net::{Socket, WithSocket};
+use crate::protocol::auth::AuthPlugin;
 use crate::protocol::connect::{
     AuthSwitchRequest, AuthSwitchResponse, Handshake, HandshakeResponse,
 };
@@ -50,15 +51,6 @@ impl<'a> DoHandshake<'a> {
             .map(|collation| collation.parse())
             .transpose()?
             .unwrap_or_else(|| charset.default_collation());
-
-        if options.enable_cleartext_plugin
-            && matches!(
-                options.ssl_mode,
-                MySqlSslMode::Disabled | MySqlSslMode::Preferred
-            )
-        {
-            log::warn!("Security warning: sending cleartext passwords without requiring SSL");
-        }
 
         Ok(Self {
             options,
@@ -118,6 +110,15 @@ impl<'a> DoHandshake<'a> {
 
         let mut stream = tls::maybe_upgrade(stream, self.options).await?;
 
+        // A server may select the cleartext plugin in either the initial
+        // greeting or a later switch. Apply the same policy before both.
+        let allow_cleartext = options.enable_cleartext_plugin
+            && matches!(options.ssl_mode, MySqlSslMode::VerifyIdentity)
+            && stream.is_tls;
+        if matches!(plugin, Some(AuthPlugin::MySqlClearPassword)) && !allow_cleartext {
+            return Err(err_protocol!("mysql_cleartext_plugin disabled"));
+        }
+
         let auth_response = if let (Some(plugin), Some(password)) = (plugin, &options.password) {
             Some(plugin.scramble(&mut stream, password, &nonce).await?)
         } else {
@@ -145,8 +146,7 @@ impl<'a> DoHandshake<'a> {
                 }
 
                 0xfe => {
-                    let switch: AuthSwitchRequest =
-                        packet.decode_with(self.options.enable_cleartext_plugin)?;
+                    let switch: AuthSwitchRequest = packet.decode_with(allow_cleartext)?;
 
                     plugin = Some(switch.plugin);
                     let nonce = switch.data.chain(Bytes::new());

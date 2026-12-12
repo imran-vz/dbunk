@@ -342,8 +342,8 @@ impl MySqlConnectOptions {
     /// ssl-mode=VERIFY_IDENTITY, an attacker can compromise a router
     /// and trick the application into divulging its credentials.
     ///
-    /// It is strongly recommended to set `.ssl_mode` to `Required`,
-    /// `VerifyCa`, or `VerifyIdentity` when enabling cleartext plugin.
+    /// This driver requires `VerifyIdentity` and an established TLS connection
+    /// before it can send a cleartext plugin response.
     pub fn enable_cleartext_plugin(mut self, flag_val: bool) -> Self {
         self.enable_cleartext_plugin = flag_val;
         self
