@@ -484,14 +484,19 @@ async fn job_command(
 async fn tool_target(
     spec: &connect_spec::ResolvedPostgresConnectSpec,
 ) -> Result<(String, u16, tls::ResolvedTls, Option<String>), PgToolJobError> {
-    let mut routes = connect_spec::Routes::new(spec)
-        .map_err(|_| PgToolJobError::invalid("host", "Invalid PostgreSQL routing settings"))?;
-    if routes.target != connect_spec::Target::Any {
+    // An SSLRequest cannot tell us whether plaintext startup is permitted.
+    // Resolve Allow even for one host, so pg_dump workers and pg_restore
+    // cannot each retry authentication under a different transport.
+    if spec.has_target() || spec.tls.mode == crate::PgTlsMode::Allow {
         return crate::postgres::dedicated::tool_target(spec)
             .await
             .map_err(|_| {
                 PgToolJobError::invalid(
-                    "target_session_attrs",
+                    if spec.has_target() {
+                        "target_session_attrs"
+                    } else {
+                        "tls"
+                    },
                     "Could not authenticate and verify a PostgreSQL target for this job",
                 )
             });
@@ -505,6 +510,8 @@ async fn tool_target(
     {
         return Ok((spec.host.clone(), spec.port, spec.tls.clone(), None));
     }
+    let mut routes = connect_spec::Routes::new(spec)
+        .map_err(|_| PgToolJobError::invalid("host", "Invalid PostgreSQL routing settings"))?;
     let timeout = spec
         .connect_timeout
         .unwrap_or(connect_spec::DEFAULT_CONNECT_TIMEOUT);
@@ -1229,6 +1236,66 @@ mod tests {
         for forbidden in ["secret", "/private", "TLS-KEY", "INSERT"] {
             assert!(!message.contains(forbidden));
         }
+    }
+
+    #[tokio::test]
+    async fn allow_pins_the_accepted_plaintext_startup_before_launching_a_tool() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let StoredConnection::PostgreSQL(mut connection) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        connection.host = "127.0.0.1".into();
+        connection.port = listener.local_addr().unwrap().port();
+        connection.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Allow,
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let len = stream.read_u32().await.unwrap() as usize;
+            assert!((9..8192).contains(&len));
+            // A v3 startup, not an SSLRequest or any authentication data.
+            assert_eq!(stream.read_u32().await.unwrap(), 196608);
+            stream.read_exact(&mut vec![0; len - 8]).await.unwrap();
+            stream
+                .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                .await
+                .unwrap();
+            if let Ok(tag) = stream.read_u8().await {
+                assert_eq!(tag, b'X');
+            }
+        });
+        let (command, _material) = connection_command(&connection, Path::new("pg_restore"))
+            .await
+            .unwrap();
+        assert!(command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| { key == "PGSSLMODE" && value == Some(OsStr::new("disable")) }));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn allow_never_starts_a_tool_or_changes_host_on_an_auth_error() {
+        use crate::postgres::dedicated::routing_tests::{endpoint, profile};
+        let (first, server) = endpoint("auth-error").await;
+        let next = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        next.set_nonblocking(true).unwrap();
+        let mut connection = profile(first, next.local_addr().unwrap().port(), "any");
+        connection.tls_options = Some(crate::PgTlsOptions {
+            mode: crate::PgTlsMode::Allow,
+            ..Default::default()
+        });
+        assert!(connection_command(&connection, Path::new("pg_dump"))
+            .await
+            .is_err());
+        assert_eq!(
+            next.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

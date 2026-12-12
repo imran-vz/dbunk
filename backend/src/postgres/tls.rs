@@ -4,8 +4,8 @@
 //! driver, the SQLx metadata pool, the SQLx-Any DSN fallback, and the
 //! libpq subprocess tools — and before this module each made its own
 //! `prefer | disable` decision. [`ResolvedTls`] is computed once from the
-//! stored record and rendered per backend here, so a mode means the same
-//! thing everywhere and a new mode is a change to this file only.
+//! stored record and rendered per backend here. A backend that cannot
+//! honor the requested policy must refuse the connection before dialing.
 
 pub(crate) mod native;
 
@@ -127,6 +127,9 @@ fn path_of(raw: Option<&str>) -> Option<PathBuf> {
 /// Every variant names the offending path so the message is actionable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TlsMaterialError {
+    PlainFirstMaterial {
+        path: String,
+    },
     /// Exactly one of client certificate / client key was configured.
     ClientPairIncomplete {
         present: &'static str,
@@ -148,6 +151,10 @@ pub(crate) enum TlsMaterialError {
 impl std::fmt::Display for TlsMaterialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PlainFirstMaterial { path } => write!(
+                f,
+                "PostgreSQL sslmode=allow starts in plaintext. Remove certificate material ({path}) or choose a verifying TLS mode."
+            ),
             Self::ClientPairIncomplete { present, path } => write!(
                 f,
                 "Client certificate authentication needs both a certificate and a key; only the {present} was provided at {path}."
@@ -168,21 +175,35 @@ impl std::fmt::Display for TlsMaterialError {
 
 /// tokio-postgres only knows whether to *request* TLS; verification is
 /// the rustls config's job, so every verifying mode maps to `Require`.
+/// The dedicated driver splits Allow into separate plaintext/TLS attempts.
+/// If called directly, only the encrypted fallback is safe to construct.
 pub(crate) fn tokio_ssl_mode(mode: PgTlsMode) -> SslMode {
     match mode {
         PgTlsMode::Disable => SslMode::Disable,
         PgTlsMode::Prefer => SslMode::Prefer,
-        PgTlsMode::Require | PgTlsMode::VerifyCa | PgTlsMode::VerifyFull => SslMode::Require,
+        PgTlsMode::Allow | PgTlsMode::Require | PgTlsMode::VerifyCa | PgTlsMode::VerifyFull => {
+            SslMode::Require
+        }
     }
 }
 
+/// SQLx 0.8 implements Allow as Disable. Both SQLx entry points check this
+/// before touching a cached pool, building a DSN or opening a socket.
+pub(crate) fn validate_sqlx_mode(mode: PgTlsMode) -> Result<(), String> {
+    if mode == PgTlsMode::Allow {
+        return Err("PostgreSQL sslmode=allow requires the dedicated query driver. SQLx cannot retry with TLS".into());
+    }
+    Ok(())
+}
+
 /// SQLx verifies only the socket hostname. The caller rejects a distinct
-/// name before opening a pooled or Any connection.
+/// name and Allow before opening a pooled or Any connection. Never pass
+/// SQLx an Allow value, even if a future caller misses the guard.
 pub(crate) fn sqlx_ssl_mode(mode: PgTlsMode) -> PgSslMode {
     match mode {
         PgTlsMode::Disable => PgSslMode::Disable,
         PgTlsMode::Prefer => PgSslMode::Prefer,
-        PgTlsMode::Require => PgSslMode::Require,
+        PgTlsMode::Allow | PgTlsMode::Require => PgSslMode::Require,
         PgTlsMode::VerifyCa => PgSslMode::VerifyCa,
         PgTlsMode::VerifyFull => PgSslMode::VerifyFull,
     }
@@ -214,6 +235,7 @@ fn config_from_parts(
     client_auth: Option<ClientAuth>,
     roots: Option<Arc<RootCertStore>>,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, TlsMaterialError> {
+    validate_plain_first_material(tls)?;
     let builder = rustls::ClientConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .expect("ring protocol versions");
@@ -236,7 +258,7 @@ fn config_from_parts(
             Arc::new(CaOnlyVerifier { inner: webpki })
         }
     } else {
-        // `prefer` / `require`: encrypt without authenticating the peer —
+        // `allow` fallback / `prefer` / `require`: encrypt without authenticating the peer —
         // libpq semantics, and the policy every pre-ADR-0006 `ssl: true`
         // connection already had.
         Arc::new(NoVerification)
@@ -271,7 +293,25 @@ fn client_auth_error(tls: &ResolvedTls, error: RustlsError) -> TlsMaterialError 
 
 pub(crate) type ClientAuth = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
+fn validate_plain_first_material(tls: &ResolvedTls) -> Result<(), TlsMaterialError> {
+    if tls.mode != PgTlsMode::Allow {
+        return Ok(());
+    }
+    if let Some(path) = tls
+        .root_cert_path
+        .as_deref()
+        .or(tls.client_cert_path.as_deref())
+        .or(tls.client_key_path.as_deref())
+    {
+        return Err(TlsMaterialError::PlainFirstMaterial {
+            path: display_path(path),
+        });
+    }
+    Ok(())
+}
+
 fn load_client_auth(tls: &ResolvedTls) -> Result<Option<ClientAuth>, TlsMaterialError> {
+    validate_plain_first_material(tls)?;
     match (&tls.client_cert_path, &tls.client_key_path) {
         (None, None) => Ok(None),
         (Some(cert_path), None) => Err(TlsMaterialError::ClientPairIncomplete {
@@ -393,7 +433,7 @@ fn root_store(root_cert_path: Option<&Path>) -> Result<Arc<RootCertStore>, TlsMa
     Ok(Arc::new(store))
 }
 
-/// `prefer` / `require`: accept any certificate. Encryption without
+/// `allow` fallback / `prefer` / `require`: accept any certificate. Encryption without
 /// authentication — never used for the verifying modes.
 #[derive(Debug)]
 struct NoVerification;
@@ -531,7 +571,13 @@ pub(crate) fn apply_to_pg_options(
 /// Percent-encoding is the caller's helper so this module stays free of
 /// the dispatch layer.
 pub(crate) fn dsn_query(tls: &ResolvedTls, _host: &str, encode: impl Fn(&str) -> String) -> String {
-    let mut query = format!("sslmode={}", tls.mode.as_str());
+    // Same defensive mapping as sqlx_ssl_mode, after validate_sqlx_mode.
+    let mode = if tls.mode == PgTlsMode::Allow {
+        PgTlsMode::Require
+    } else {
+        tls.mode
+    };
+    let mut query = format!("sslmode={}", mode.as_str());
     for (key, path) in [
         ("sslrootcert", &tls.root_cert_path),
         ("sslcert", &tls.client_cert_path),
@@ -567,6 +613,8 @@ const LIBPQ_INHERITED_OVERRIDES: &[&str] = &[
     "PGPASSFILE",
     "PGOPTIONS",
     "PGCONNECT_TIMEOUT",
+    "PGMINPROTOCOLVERSION",
+    "PGMAXPROTOCOLVERSION",
     "PGSSLMODE",
     "PGREQUIRESSL",
     "PGSSLCOMPRESSION",
@@ -582,9 +630,14 @@ const LIBPQ_INHERITED_OVERRIDES: &[&str] = &[
     "PGSSLSNI",
     "PGCHANNELBINDING",
     "PGREQUIREAUTH",
+    "PGREQUIREPEER",
     "PGTARGETSESSIONATTRS",
-    "PGLOADBALANCE",
+    "PGLOADBALANCEHOSTS",
     "PGGSSENCMODE",
+    "PGKRBSRVNAME",
+    "PGGSSLIB",
+    "PGGSSDELEGATION",
+    "PGOAUTHCAFILE",
 ];
 
 /// Keeps generated libpq TLS material alive until its child exits.
@@ -836,6 +889,73 @@ mod tests {
         ));
         assert_eq!(PgTlsMode::VerifyCa.as_str(), "verify-ca");
         assert_eq!(PgTlsMode::VerifyFull.as_str(), "verify-full");
+    }
+
+    #[test]
+    fn allow_requires_an_explicit_fallback_driver_and_no_tls_material() {
+        let mut tls = ResolvedTls::with_mode("db.internal", PgTlsMode::Allow);
+        assert!(matches!(tokio_ssl_mode(tls.mode), SslMode::Require));
+        assert!(client_config(&tls).unwrap().is_some());
+        assert!(native::client_config(&tls).unwrap().is_some());
+        assert!(validate_sqlx_mode(tls.mode).is_err());
+        assert!(matches!(sqlx_ssl_mode(tls.mode), PgSslMode::Require));
+        assert_eq!(
+            dsn_query(&tls, "db.internal", str::to_owned),
+            "sslmode=require"
+        );
+
+        tls.root_cert_path = Some(testdata("ca.pem"));
+        assert!(matches!(
+            client_config(&tls),
+            Err(TlsMaterialError::PlainFirstMaterial { .. })
+        ));
+        assert!(native::client_config(&tls).is_err());
+        tls.root_cert_path = None;
+        tls.client_cert_path = Some(testdata("client.pem"));
+        tls.client_key_path = Some(testdata("client-key.pem"));
+        assert!(matches!(
+            client_config(&tls),
+            Err(TlsMaterialError::PlainFirstMaterial { .. })
+        ));
+        assert!(apply_to_command(&tls, "db.internal", &mut Command::new("psql")).is_err());
+    }
+
+    #[test]
+    fn libpq_allow_uses_plain_first_without_inherited_credentials_or_transport() {
+        let tls = ResolvedTls::with_mode("db.internal", PgTlsMode::Allow);
+        let mut command = Command::new("pg_dump");
+        for key in LIBPQ_INHERITED_OVERRIDES {
+            command.env(key, "/ambient/value");
+        }
+        let material = apply_to_command(&tls, "db.internal", &mut command).unwrap();
+        let env = |key: &str| {
+            command
+                .get_envs()
+                .find_map(|(name, value)| (name == key).then_some(value))
+                .expect("explicit override")
+        };
+        assert_eq!(env("PGSSLMODE"), Some(std::ffi::OsStr::new("allow")));
+        assert_eq!(env("PGGSSENCMODE"), Some(std::ffi::OsStr::new("disable")));
+        for key in [
+            "PGSSLNEGOTIATION",
+            "PGREQUIRESSL",
+            "PGSERVICE",
+            "PGHOSTADDR",
+            "PGCHANNELBINDING",
+            "PGPASSWORD",
+            "PGOPTIONS",
+            "PGLOADBALANCEHOSTS",
+            "PGGSSDELEGATION",
+            "PGMINPROTOCOLVERSION",
+            "PGMAXPROTOCOLVERSION",
+        ] {
+            assert!(env(key).is_none(), "{key}");
+        }
+        for key in ["PGSSLROOTCERT", "PGSSLCERT", "PGSSLKEY", "PGPASSFILE"] {
+            let path = Path::new(env(key).unwrap());
+            assert!(path.starts_with(material._isolated_home.path()));
+            assert!(!path.exists());
+        }
     }
 
     #[test]
