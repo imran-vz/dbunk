@@ -1,64 +1,154 @@
 //! Only named non-secret query settings may be stored. Never pass a raw
 //! query string through to the HTTP endpoint or concatenate it into SQL.
+//! The driver owns the wire format, session, auth and dedicated query limits.
 use crate::ClickHouseStoredConnection;
+use values::{decimal, number};
+
+#[cfg(test)]
+mod tests;
+mod values;
 
 pub(super) fn parse(input: Option<&str>) -> Result<Vec<(&str, &str)>, String> {
-    let Some(input) = input else {
+    let Some(mut input) = input else {
         return Ok(Vec::new());
     };
     if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
         return Err("Enter up to 4096 bytes of comma-separated ClickHouse settings".into());
     }
     let mut entries = Vec::new();
-    for pair in input.split(',') {
-        let (key, value) = pair
-            .split_once('=')
-            .ok_or("Use ClickHouse settings like max_block_size=8192, join_use_nulls=1")?;
-        let (key, value) = (key.trim(), value.trim());
+    loop {
+        let (key, value, next) = values::pair(input)?;
         if entries.iter().any(|(known, _)| *known == key) {
             return Err("Duplicate ClickHouse setting".into());
         }
-        let valid = match key {
-            "max_block_size" | "max_insert_block_size"
-            | "max_insert_threads" | "max_download_threads" | "max_rows_to_read"
-            | "max_bytes_to_read" | "max_rows_to_group_by" | "max_rows_to_sort"
-            | "max_bytes_to_sort" | "max_bytes_before_external_group_by"
-            | "max_bytes_before_external_sort" | "max_partitions_per_insert_block"
-            | "max_rows_in_join" | "max_bytes_in_join" | "max_rows_in_set"
-            | "max_bytes_in_set" | "max_distributed_connections"
-            | "max_parallel_replicas" | "connect_timeout" | "send_timeout"
-            | "receive_timeout" | "max_query_size" | "max_parser_depth"
-            | "max_result_rows" | "max_result_bytes" | "preferred_block_size_bytes"
-            | "insert_quorum_timeout"
-            | "max_rows_in_distinct" | "max_bytes_in_distinct" | "priority"
-            | "max_final_threads" | "max_replica_delay_for_distributed_queries"
-            | "max_execution_time_leaf" => value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok(),
-            "use_uncompressed_cache" | "use_query_cache" | "use_skip_indexes"
-            | "optimize_read_in_order" | "optimize_move_to_prewhere" | "optimize_aggregation_in_order"
-            | "allow_experimental_analyzer" | "enable_analyzer" | "join_use_nulls" | "group_by_use_nulls"
-            | "final" | "extremes" | "log_queries" | "log_query_threads" | "log_profile_events"
-            | "insert_deduplicate" | "distributed_foreground_insert" | "prefer_localhost_replica"
-            | "fallback_to_stale_replicas_for_distributed_queries" | "input_format_skip_unknown_fields"
-            | "input_format_defaults_for_omitted_fields" | "select_sequential_consistency"
-            | "cast_keep_nullable" | "aggregate_functions_null_for_empty" | "allow_suspicious_low_cardinality_types"
-            | "output_format_native_write_json_as_string" | "enable_time_time64_type"
-            | "allow_experimental_object_type" | "use_hedged_requests" => matches!(value, "0" | "1"),
-            "mutations_sync" | "alter_sync" => matches!(value, "0" | "1" | "2"),
-            "date_time_input_format" => matches!(value, "basic" | "best_effort" | "best_effort_us"),
-            "date_time_output_format" => matches!(value, "simple" | "iso" | "unix_timestamp"),
-            "join_algorithm" => matches!(value, "auto" | "hash" | "parallel_hash" | "grace_hash" | "partial_merge" | "full_sorting_merge" | "direct" | "prefer_partial_merge"),
-            "join_default_strictness" => matches!(value, "ALL" | "ANY"),
-            "load_balancing" => matches!(value, "random" | "nearest_hostname" | "hostname_levenshtein_distance" | "in_order" | "first_or_random" | "round_robin"),
-            "distributed_product_mode" => matches!(value, "deny" | "local" | "global" | "allow"),
-            "session_timezone" => !value.is_empty() && value.len() <= 128 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(&b)),
-            _ => return Err("Unsupported ClickHouse setting. Use a supported query setting without credentials or HTTP parameters".into()),
-        };
-        if !valid {
-            return Err(format!("Invalid value for ClickHouse setting {key}"));
-        }
+        check(key, value)?;
         entries.push((key, value));
+        let Some(rest) = next else { break };
+        input = rest;
     }
+    values::check_pairs(&entries)?;
     Ok(entries)
+}
+
+fn check(key: &str, value: &str) -> Result<(), String> {
+    let boolean = matches!(value, "0" | "1");
+    // Preserve existing profiles with zero-valued server defaults. These
+    // settings never change the driver's own response and time limits.
+    let valid = match key {
+        "max_rows_to_read" | "max_bytes_to_read" | "max_rows_to_group_by"
+        | "max_rows_to_sort" | "max_bytes_to_sort" | "max_bytes_before_external_group_by"
+        | "max_bytes_before_external_sort" | "max_rows_in_join" | "max_bytes_in_join"
+        | "max_rows_in_set" | "max_bytes_in_set" | "max_result_rows" | "max_result_bytes"
+        | "max_rows_in_distinct" | "max_bytes_in_distinct" => number(value, 0, i64::MAX as u64),
+        "max_rows_to_read_leaf" | "max_bytes_to_read_leaf" | "max_rows_to_transfer"
+        | "max_bytes_to_transfer" | "max_network_bandwidth" | "max_network_bytes"
+        | "min_execution_speed" | "max_execution_speed" | "min_execution_speed_bytes"
+        | "max_execution_speed_bytes" | "max_temporary_data_on_disk_size_for_query"
+        | "group_by_two_level_threshold" | "group_by_two_level_threshold_bytes"
+        | "parallel_replicas_min_number_of_rows_per_replica" | "max_rows_in_set_to_optimize_join"
+        | "cross_join_min_rows_to_compress" | "cross_join_min_bytes_to_compress"
+        | "partial_merge_join_left_table_buffer_bytes" => number(value, 1, i64::MAX as u64),
+        "max_bytes_ratio_before_external_sort" | "max_bytes_ratio_before_external_group_by"
+        | "totals_auto_threshold" => decimal(value, 1),
+        "max_block_size" | "max_insert_block_size" => number(value, 0, 1 << 24),
+        "max_joined_block_size_rows"
+        | "min_joined_block_size_rows" | "partial_merge_join_rows_in_right_blocks"
+        | "input_format_max_rows_to_read_for_schema_inference" => number(value, 1, 1 << 24),
+        "preferred_block_size_bytes" => number(value, 0, 1 << 30),
+        "aggregation_in_order_max_block_bytes"
+        | "max_joined_block_size_bytes" | "min_joined_block_size_bytes"
+        | "input_format_max_bytes_to_read_for_schema_inference" => number(value, 1, 1 << 30),
+        "max_insert_threads" | "max_download_threads" | "max_final_threads"
+        | "max_distributed_connections" | "max_parallel_replicas" => number(value, 0, 1024),
+        "max_parser_depth" => number(value, 0, 4096),
+        "max_ast_depth" | "max_subquery_depth"
+        | "max_recursive_cte_evaluation_depth" => number(value, 1, 4096),
+        "max_ast_elements" | "max_expanded_ast_elements" | "optimize_skip_unused_shards_limit"
+        | "max_parser_backtracks" => number(value, 1, 10_000_000),
+        "max_columns_to_read" | "max_temporary_columns" | "max_temporary_non_const_columns"
+        | "grace_hash_join_initial_buckets"
+        | "grace_hash_join_max_buckets" => number(value, 1, 65_536),
+        "max_query_size" => number(value, 0, 64 << 20),
+        "max_partitions_per_insert_block" => number(value, 0, 65_536),
+        "join_on_disk_max_files_to_merge" | "max_external_merge_fan_in" => number(value, 2, 1024),
+        "priority" | "load_balancing_first_offset" => number(value, 0, 65_535),
+        "max_distributed_depth" | "optimize_skip_unused_shards_nesting"
+        | "force_optimize_skip_unused_shards_nesting" => number(value, 1, 128),
+        "connect_timeout" | "send_timeout" | "receive_timeout" | "max_replica_delay_for_distributed_queries" => number(value, 0, 86_400),
+        "distributed_ddl_task_timeout" | "query_cache_ttl"
+        | "timeout_before_checking_execution_speed" => number(value, 1, 86_400),
+        "max_execution_time_leaf" => number(value, 0, 86_400) || decimal(value, 86_400),
+        "max_estimated_execution_time" => decimal(value, 86_400),
+        "insert_quorum_timeout" => number(value, 0, 86_400_000),
+        "hedged_connection_timeout_ms" | "receive_data_timeout_ms" => number(value, 1, 86_400_000),
+
+        // Never opt a connection into silently incomplete results.
+        "read_overflow_mode" | "read_overflow_mode_leaf" | "result_overflow_mode"
+        | "timeout_overflow_mode" | "timeout_overflow_mode_leaf" | "group_by_overflow_mode"
+        | "sort_overflow_mode" | "join_overflow_mode" | "set_overflow_mode"
+        | "transfer_overflow_mode" | "distinct_overflow_mode"
+        | "date_time_overflow_behavior" => value == "throw",
+        "skip_unavailable_shards" | "input_format_allow_errors_num"
+        | "input_format_allow_errors_ratio" => value == "0",
+
+        "use_uncompressed_cache" | "use_query_cache" | "use_query_condition_cache"
+        | "use_skip_indexes" | "optimize_read_in_order" | "optimize_move_to_prewhere"
+        | "optimize_aggregation_in_order" | "optimize_respect_aliases"
+        | "enable_positional_arguments" | "allow_experimental_analyzer" | "enable_analyzer"
+        | "group_by_use_nulls" | "final" | "extremes" | "log_queries" | "log_query_threads"
+        | "log_profile_events" | "cast_keep_nullable" | "aggregate_functions_null_for_empty"
+        | "allow_suspicious_low_cardinality_types" | "allow_experimental_object_type" => boolean,
+        "totals_mode" => matches!(value, "before_having" | "after_having_exclusive" | "after_having_inclusive" | "after_having_auto"),
+
+        // Use the TCP decoder's timezone database for both transports.
+        "session_timezone" => value.len() <= 128 && value.parse::<klickhouse::Tz>().is_ok(),
+        "date_time_input_format" => matches!(value, "basic" | "best_effort" | "best_effort_us"),
+        "date_time_output_format" => matches!(value, "simple" | "iso" | "unix_timestamp"),
+        "enable_time_time64_type" | "enable_extended_results_for_datetime_functions"
+        | "to_start_of_interval_preserves_argument_type" | "formatdatetime_f_prints_single_zero"
+        | "formatdatetime_f_prints_scale_number_of_digits" | "formatdatetime_parsedatetime_m_is_month_name"
+        | "parsedatetime_parse_without_leading_zeros" | "parsedatetime_e_requires_space_padding"
+        | "formatdatetime_format_without_leading_zeros" => boolean,
+
+        "mutations_sync" | "alter_sync" | "force_optimize_skip_unused_shards"
+        | "cross_to_inner_join_rewrite" => matches!(value, "0" | "1" | "2"),
+        "insert_quorum" => value == "auto" || number(value, 1, 1024),
+        "insert_quorum_parallel" | "insert_deduplicate" | "distributed_foreground_insert"
+        | "prefer_localhost_replica" | "fallback_to_stale_replicas_for_distributed_queries"
+        | "select_sequential_consistency" | "update_sequential_consistency"
+        | "use_hedged_requests" | "allow_changing_replica_until_first_data_packet"
+        | "distributed_aggregation_memory_efficient" | "optimize_distributed_group_by_sharding_key"
+        | "optimize_skip_unused_shards" | "optimize_skip_unused_shards_rewrite_in"
+        | "parallel_replicas_prefer_local_join" | "prefer_global_in_and_join" => boolean,
+        "load_balancing" => matches!(value, "random" | "nearest_hostname" | "hostname_levenshtein_distance" | "in_order" | "first_or_random" | "round_robin"),
+        "distributed_product_mode" => matches!(value, "deny" | "local" | "global" | "allow"),
+        "join_algorithm" => values::join_algorithms(value),
+        "join_default_strictness" => matches!(value, "ALL" | "ANY"),
+        "join_use_nulls" | "join_any_take_last_row" | "any_join_distinct_right_table_keys"
+        | "joined_block_split_single_row" | "parallel_non_joined_rows_processing" => boolean,
+
+        // Native JSON requires the string representation on supported servers.
+        "output_format_native_write_json_as_string" => boolean,
+        "format_csv_delimiter" => matches!(value, "," | ";" | "|" | ":" | "^" | "~"),
+        "format_csv_allow_double_quotes" | "format_csv_allow_single_quotes"
+        | "input_format_csv_trim_whitespaces" | "input_format_csv_detect_header"
+        | "input_format_tsv_detect_header" | "input_format_csv_empty_as_default"
+        | "input_format_tsv_empty_as_default" | "input_format_csv_use_best_effort_in_schema_inference"
+        | "input_format_tsv_use_best_effort_in_schema_inference" | "input_format_json_read_numbers_as_strings"
+        | "input_format_json_read_bools_as_strings" | "input_format_json_read_objects_as_strings"
+        | "input_format_json_read_arrays_as_strings" | "input_format_import_nested_json"
+        | "input_format_json_named_tuples_as_objects" | "input_format_json_validate_types_from_metadata"
+        | "input_format_parallel_parsing" | "input_format_parquet_filter_push_down"
+        | "input_format_parquet_preserve_order" | "input_format_values_accurate_types_of_literals"
+        | "input_format_values_deduce_templates_of_expressions" | "precise_float_parsing"
+        | "input_format_try_infer_dates" | "input_format_try_infer_datetimes"
+        | "input_format_skip_unknown_fields" | "input_format_defaults_for_omitted_fields" => boolean,
+        _ => return Err("Unsupported ClickHouse setting. Use a supported query setting without credentials or HTTP parameters".into()),
+    };
+    if !valid {
+        return Err(format!("Invalid value for ClickHouse setting {key}"));
+    }
+    Ok(())
 }
 
 pub(super) fn validate(ch: &ClickHouseStoredConnection) -> Result<(), String> {
@@ -79,32 +169,4 @@ pub(super) fn validate(ch: &ClickHouseStoredConnection) -> Result<(), String> {
         return Err("A ClickHouse password requires a user".into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_reject_duplicate_keys_control_parameters_and_untyped_values() {
-        assert_eq!(
-            parse(Some("join_use_nulls=1, session_timezone=Asia/Kolkata")).unwrap(),
-            [
-                ("join_use_nulls", "1"),
-                ("session_timezone", "Asia/Kolkata")
-            ]
-        );
-        for text in [
-            "password=secret",
-            "query=1",
-            "session_id=1",
-            "max_block_size=1&user=x",
-            "join_use_nulls=2",
-            "output_format_native_write_json_as_string=true",
-            "max_result_rows=1,max_result_rows=0",
-            "log_queries=1;SELECT 1",
-        ] {
-            assert!(parse(Some(text)).is_err(), "{text}");
-        }
-    }
 }
