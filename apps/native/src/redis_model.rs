@@ -1,6 +1,7 @@
 //! Plan 031 step 4, Redis: the pure state behind the keyspace tree, the
 //! console and the key inspector. No GPUI and no I/O, so every bound and
 //! estimate here is unit-tested.
+pub mod search;
 use dbunk_lib::backend::{
     RedisDatabase, RedisKeyInspection, RedisKeyValue, RedisScanPage, RedisValue,
 };

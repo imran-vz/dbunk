@@ -289,10 +289,23 @@ impl Console {
         {
             return Ok(self.reject("Use DISCARD after a rejected transaction command"));
         }
+        let search = match search::parse(tokens) {
+            Ok(read) => read,
+            Err(reason) => return Ok(self.reject(reason)),
+        };
+        if search.is_some() && (self.watching || self.client_state) {
+            return Ok(self.reject("Run Redis Search outside WATCH and before changing the console identity or client state"));
+        }
         if let Some(routes) = &session.routes {
-            let mut target = match routing::target(&head, tokens) {
-                Ok(target) => target,
-                Err(reason) => return Ok(self.reject(reason)),
+            // An index is not a Redis key. Let the server coordinate its
+            // own shards, without guessing a slot or replaying module calls.
+            let mut target = if search.is_some() {
+                Target::Node
+            } else {
+                match routing::target(&head, tokens) {
+                    Ok(target) => target,
+                    Err(reason) => return Ok(self.reject(reason)),
+                }
             };
             if let Target::Scatter(read) = target {
                 if self.in_multi
@@ -504,7 +517,17 @@ impl Console {
             _ => {}
         }
         match reply {
-            Ok(value) => Ok(self.reply(value, started)),
+            Ok(value) => {
+                let value = if let Some(read) = search {
+                    match read.normalize(value) {
+                        Ok(value) => value,
+                        Err(reason) => return Ok(self.reject(reason)),
+                    }
+                } else {
+                    value
+                };
+                Ok(self.reply(value, started))
+            }
             Err(RedisSessionError::Failed(message)) => Ok(RedisConsoleOutcome::Reply {
                 value: RedisValue::Error(message),
                 truncated: false,

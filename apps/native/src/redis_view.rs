@@ -13,7 +13,7 @@ use crate::{
     accessible_editor::AccessibleEditor,
     controller::Host,
     document_view::{ConnectionPhase, TabInfo},
-    redis_model::{self, Console, Entry, Keyspace, Pending, Tone, TreeRow},
+    redis_model::{self, Console, Entry, Keyspace, Pending, Tone, TreeRow, search},
     style, ui,
 };
 use dbunk_lib::backend::{
@@ -26,7 +26,7 @@ use gpui::{
     SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
     svg, uniform_list,
 };
-use std::{future::Future, rc::Rc, sync::Arc};
+use std::{collections::BTreeMap, future::Future, rc::Rc, sync::Arc};
 
 /// Width of the field/index column in a key inspector row.
 const KEY_LABEL_WIDTH: f32 = 160.;
@@ -82,6 +82,7 @@ pub struct RedisWorkspace {
     keyspace: Keyspace,
     console: Console,
     rows: Rc<[(SharedString, Tone)]>,
+    search_actions: BTreeMap<usize, search::Action>,
     input: Entity<Editor>,
     input_field: Entity<AccessibleEditor>,
     keys: Vec<KeyTab>,
@@ -139,6 +140,7 @@ impl RedisWorkspace {
             keyspace: Keyspace::default(),
             console: Console::default(),
             rows: Rc::from(Vec::new()),
+            search_actions: BTreeMap::new(),
             input,
             input_field,
             keys: Vec::new(),
@@ -278,6 +280,7 @@ impl RedisWorkspace {
         for job in self.jobs.drain(..) {
             job.abort();
         }
+        self.search_actions.clear();
         let session = self.session.take();
         self.policy = None;
         self.keyspace = Keyspace::default();
@@ -426,6 +429,7 @@ impl RedisWorkspace {
 
     /// Flattens the newest entries into at most `CONSOLE_ROWS` lines.
     fn rebuild_rows(&mut self) {
+        self.search_actions.clear();
         let mut rows = Vec::new();
         for entry in self.console.entries.iter().rev() {
             if rows.len() >= redis_model::CONSOLE_ROWS {
@@ -506,6 +510,7 @@ impl RedisWorkspace {
                     tone,
                     elapsed_ms,
                 };
+                let mut actions = BTreeMap::new();
                 match result {
                     Ok(RedisConsoleOutcome::Reply {
                         value,
@@ -513,7 +518,13 @@ impl RedisWorkspace {
                         elapsed_ms,
                         db: now,
                     }) => {
-                        let mut lines = redis_model::reply_lines(&value);
+                        let mut lines =
+                            if let Some(reply) = search::format(&retry, &value, truncated) {
+                                actions = reply.actions;
+                                reply.lines
+                            } else {
+                                redis_model::reply_lines(&value)
+                            };
                         if truncated {
                             lines.push("(reply cut to the console's size limit)".into());
                         }
@@ -551,6 +562,16 @@ impl RedisWorkspace {
                     }
                 }
                 this.rebuild_rows();
+                // The last reply is followed by one latency line.
+                if !actions.is_empty()
+                    && let Some(last) = this.console.entries.back()
+                {
+                    let first = this.rows.len().saturating_sub(last.lines.len() + 1);
+                    this.search_actions = actions
+                        .into_iter()
+                        .map(|(line, action)| (first + line, action))
+                        .collect();
+                }
             },
         );
         if started {
@@ -1037,6 +1058,33 @@ impl RedisWorkspace {
         }
     }
 
+    fn search_action(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_none() || self.console.running || self.console.pending.is_some() {
+            return;
+        }
+        let Some(action) = self.search_actions.get(&index).cloned() else {
+            return;
+        };
+        match action {
+            search::Action::Run(tokens) => self.run(search::command(&tokens), tokens, false, cx),
+            search::Action::Edit(text) => {
+                if self.input.read(cx).text(cx).is_empty() {
+                    self.input
+                        .update(cx, |editor, cx| editor.set_text(text, window, cx));
+                }
+                window.focus(&self.input.focus_handle(cx), cx);
+                cx.notify();
+            }
+            search::Action::Inspect(key) => {
+                if std::str::from_utf8(&key).is_err() && !self.input.read(cx).text(cx).is_empty() {
+                    window.focus(&self.input.focus_handle(cx), cx);
+                    return;
+                }
+                self.inspect(self.console.db, &key, window, cx);
+            }
+        }
+    }
+
     fn console_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.rows.clone();
         let count = rows.len();
@@ -1056,6 +1104,27 @@ impl RedisWorkspace {
             })
             .child(ui::grow())
             .when(self.console.running, |bar| bar.child("Running…"))
+            .when(
+                connected && !self.console.running && self.console.pending.is_none(),
+                |bar| {
+                    bar.child(
+                        ui::tool_button("redis-search-indexes", "Indexes", None, true, false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.session.is_some()
+                                    && !this.console.running
+                                    && this.console.pending.is_none()
+                                {
+                                    this.run(
+                                        "FT._LIST".into(),
+                                        vec![b"FT._LIST".to_vec()],
+                                        false,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                },
+            )
             .when(count > 0, |bar| {
                 bar.child(
                     ui::tool_button("redis-console-clear", "Clear", None, true, false).on_click(
@@ -1073,10 +1142,13 @@ impl RedisWorkspace {
                 uniform_list(
                     "redis-console-rows",
                     count,
-                    cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                         range
                             .map(|index| {
                                 let (text, tone) = rows[index].clone();
+                                let linked = !this.console.running
+                                    && this.console.pending.is_none()
+                                    && this.search_actions.contains_key(&index);
                                 div()
                                     .id(("redis-console-row", index))
                                     .h(px(style::GRID_ROW))
@@ -1091,6 +1163,19 @@ impl RedisWorkspace {
                                         Tone::Reply => style::text(),
                                         Tone::Error => style::bad(),
                                         Tone::Note => style::dim(),
+                                    })
+                                    .when(linked, |row| {
+                                        let snapshot = rows.clone();
+                                        row.role(Role::Button)
+                                            .aria_label(text.to_string())
+                                            .cursor_pointer()
+                                            .text_color(style::accent())
+                                            .hover(|s| s.bg(style::hover()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if Rc::ptr_eq(&snapshot, &this.rows) {
+                                                    this.search_action(index, window, cx);
+                                                }
+                                            }))
                                     })
                                     .child(text)
                             })

@@ -28,6 +28,8 @@ mod module_edit;
 pub use module_edit::{RedisModuleEdit, RedisModuleReview};
 #[path = "redis_session_scatter.rs"]
 mod scatter;
+#[path = "redis_session_search.rs"]
+mod search;
 #[path = "redis_session_sentinel.rs"]
 mod sentinel_session;
 use crate::redis::value::SerializedValue;
@@ -808,7 +810,12 @@ pub(crate) fn admit(
     if let Some(cli::RunCommandResult::Rejected { reason }) = &guarded {
         return refused(reason.replace("Pub/Sub tab", "a Pub/Sub tool"));
     }
-    let class = console_policy::classify(&words);
+    let class = match search::parse(tokens) {
+        Err(reason) => return refused(reason.into()),
+        Ok(Some(_)) if in_multi => return refused("Run Redis Search outside MULTI".into()),
+        Ok(Some(_)) => console_policy::ConsoleCommand::Read,
+        Ok(None) => console_policy::classify(&words),
+    };
     match &class {
         console_policy::ConsoleCommand::Refused(reason) => return refused(reason.clone()),
         console_policy::ConsoleCommand::Write if policy.read_only => {
