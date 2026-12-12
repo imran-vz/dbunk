@@ -51,6 +51,14 @@ pub struct RowsReview {
     pub(super) plan: Reviewed,
 }
 
+impl RowsReview {
+    pub(in crate::backend) fn same_shape(&self, other: &Self) -> bool {
+        self.plan.shape == other.plan.shape
+            && self.plan.database == other.plan.database
+            && self.plan.table == other.plan.table
+    }
+}
+
 pub(super) struct Reviewed {
     token: Review,
     table: String,

@@ -262,6 +262,50 @@ impl Input<'_> {
     }
 }
 
+/// Stream logical records through a bounded consumer. Always validate the
+/// tail and gzip trailer, even when only a range will be staged.
+pub(in crate::backend) fn visit_import(
+    path: &Path,
+    tab: bool,
+    range: Option<std::ops::RangeInclusive<u64>>,
+    cancel: &Cancellation,
+    mut visit: impl FnMut(&[String], u64, Vec<Option<String>>) -> Result<(), String>,
+) -> Result<u64, String> {
+    check(cancel)?;
+    let file = Source::open(path)?;
+    let options = CsvOptions {
+        delimiter: if tab { "\t" } else { "," }.into(),
+        ..Default::default()
+    };
+    let mut input = file.input(&options, cancel)?;
+    let columns = input.header()?;
+    let mut total = 0;
+    while let Some(record) = input.record()? {
+        total += 1;
+        if total > MAX_ROWS {
+            return Err("Choose a file with at most 50 million data rows".into());
+        }
+        if record.len() != columns.len() {
+            return Err(format!("Data row {total} does not match the header width"));
+        }
+        if range.as_ref().is_none_or(|r| r.contains(&total)) {
+            let row = record
+                .into_iter()
+                .map(|c| (!c.is_null(&options)).then_some(c.value))
+                .collect();
+            visit(&columns, total, row)?;
+        }
+    }
+    file.verify()?;
+    if total == 0 || range.is_some_and(|r| *r.end() > total) {
+        return Err(format!(
+            "The file contains {total} data rows. Choose a range within the file"
+        ));
+    }
+    check(cancel)?;
+    Ok(total)
+}
+
 /// Validate the entire file, including late syntax errors and gzip trailers,
 /// but retain only the requested inclusive, one-based data record range.
 pub(in crate::backend) fn review_rows(
@@ -272,51 +316,27 @@ pub(in crate::backend) fn review_rows(
 ) -> Result<(super::Dataset, u64), String> {
     use crate::backend::delimited::{LIMIT, MAX_BYTES};
     use crate::backend::grid_changes::{IMPORT_CELLS, IMPORT_ROWS};
-    check(cancel)?;
-    let file = Source::open(path)?;
-    let options = CsvOptions {
-        delimiter: if tab { "\t" } else { "," }.into(),
-        ..Default::default()
-    };
-    let mut input = file.input(&options, cancel)?;
-    let columns = input.header()?;
-    let mut bytes = columns.iter().map(|c| c.len() + 1).sum::<usize>();
+    let mut columns = Vec::new();
     let mut rows = Vec::new();
-    let mut total = 0;
-    while let Some(record) = input.record()? {
-        total += 1;
-        if total > MAX_ROWS {
-            return Err("Choose a file with at most 50 million data rows".into());
+    let mut bytes = 0;
+    let total = visit_import(path, tab, range, cancel, |names, _, record| {
+        if columns.is_empty() {
+            columns = names.to_vec();
+            bytes = names.iter().map(|v| v.len() + 1).sum::<usize>();
         }
-        if columns.len() != record.len() {
-            return Err(format!("Data row {total} does not match the header width"));
-        }
-        if range.as_ref().is_some_and(|r| !r.contains(&total)) {
-            continue;
-        }
-        bytes += record.iter().map(|c| c.value.len() + 1).sum::<usize>();
+        bytes += record
+            .iter()
+            .map(|v| v.as_ref().map_or(2, String::len) + 1)
+            .sum::<usize>();
         if bytes > MAX_BYTES
             || rows.len() >= IMPORT_ROWS
             || (rows.len() + 1) * columns.len() > IMPORT_CELLS
         {
             return Err(LIMIT.into());
         }
-        rows.push(
-            record
-                .into_iter()
-                .map(|c| (!c.is_null(&options)).then_some(c.value))
-                .collect(),
-        );
-    }
-    file.verify()?;
-    if range.is_some_and(|r| *r.end() > total) {
-        return Err(format!(
-            "The file contains {total} data rows. Choose a range within the file"
-        ));
-    }
-    if rows.is_empty() {
-        return Err("Include column names and at least one data row".into());
-    }
+        rows.push(record);
+        Ok(())
+    })?;
     Ok((
         super::Dataset {
             columns,

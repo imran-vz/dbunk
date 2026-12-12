@@ -18,9 +18,9 @@ use gpui::{
 use std::{rc::Rc, sync::Arc};
 use uuid::Uuid;
 
-mod driver;
-use driver::Approved;
-pub(crate) use driver::Driver;
+mod file_import;
+pub(crate) use dbunk_lib::backend::grid_changes::Driver;
+use file_import::{Approval, StopImport};
 
 pub(crate) struct Reload;
 pub(crate) struct GridChanges {
@@ -32,6 +32,7 @@ pub(crate) struct GridChanges {
     session: Option<Driver>,
     edit: Option<CellEditor>,
     run: Option<Task<()>>,
+    importing: Option<StopImport>,
     status: String,
     error: Option<String>,
     _events: Subscription,
@@ -73,6 +74,7 @@ impl GridChanges {
             session: None,
             edit: None,
             run: None,
+            importing: None,
             status: String::new(),
             error: None,
             _events: events,
@@ -83,6 +85,7 @@ impl GridChanges {
     }
     pub fn detach(&mut self, cx: &mut Context<Self>) {
         self.run = None;
+        self.importing = None;
         self.discard_edit(cx);
         self.session = None;
         self.columns.clear();
@@ -123,6 +126,24 @@ impl Render for GridChanges {
             .flex()
             .flex_none()
             .flex_col()
+            .when(self.importing.is_some(), |root| {
+                root.child(
+                    ui::tool_button(
+                        "stop-file-import",
+                        "Stop after current batch",
+                        None,
+                        true,
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(token) = &this.importing {
+                            token.0.cancel();
+                            this.status = "Stopping after the current batch…".into();
+                            cx.notify();
+                        }
+                    })),
+                )
+            })
             .children(self.batch_bar(cx))
             .children(self.edit_panel(cx))
             .when_some(self.error.clone(), |root, error| {
@@ -141,7 +162,7 @@ struct CellEditor {
     range: Option<Entity<Field>>,
     loading: Option<Cancellation>,
     null: bool,
-    review: Option<(Approved, gpui::SharedString)>,
+    review: Option<(Approval, gpui::SharedString)>,
 }
 
 impl Drop for CellEditor {
@@ -518,7 +539,7 @@ impl GridChanges {
                             )
                         };
                         let sql = gpui::SharedString::from(review.sql().to_owned());
-                        edit.review = Some((review, sql));
+                        edit.review = Some((Approval::Rows(review), sql));
                         this.grid.update(cx, |grid, cx| {
                             grid.set_inline_editor(None, cx);
                             grid.set_overlay(Rc::new(overlay), cx);
@@ -539,7 +560,7 @@ impl GridChanges {
     }
 
     fn apply_cell(&mut self, cx: &mut Context<Self>) {
-        if self.run.is_some() {
+        if self.run.is_some() || self.edit.as_ref().is_some_and(|e| e.loading.is_some()) {
             return;
         }
         let Some(session) = self.session.clone() else {
@@ -549,17 +570,74 @@ impl GridChanges {
             return;
         };
         self.discard_edit(cx);
-        self.status = format!("Applying {} changes…", review.count());
-        let work = self
-            .host
-            .runtime
-            .spawn(async move { session.apply(review).await });
+        let mut progress = None;
+        let work = match review {
+            Approval::Rows(rows) => {
+                self.status = format!("Applying {} changes…", rows.count());
+                self.host
+                    .runtime
+                    .spawn(async move { session.apply(rows).await })
+            }
+            Approval::File { review, .. } => {
+                let cancel = Cancellation::default();
+                self.status = format!(
+                    "Importing {} rows in {} batches…",
+                    review.rows(),
+                    review.batches()
+                );
+                let (tx, rx) = tokio::sync::watch::channel(0usize);
+                progress = Some((review.rows(), rx));
+                let job =
+                    match self
+                        .host
+                        .files
+                        .start(&self.host.runtime, cancel.clone(), move |token| {
+                            review.apply_with_progress(token, |rows| {
+                                tx.send_replace(rows);
+                            })
+                        }) {
+                        Ok(job) => job,
+                        Err(e) => return self.edit_error(e.into(), cx),
+                    };
+                self.importing = Some(StopImport(cancel));
+                self.host.runtime.spawn(async move {
+                    let result = job.finish().await?;
+                    Ok(dbunk_lib::backend::grid_changes::Outcome {
+                        applied: result.applied,
+                        total: result.total,
+                        error: result.error.clone(),
+                        uncertain: result.uncertain,
+                    })
+                })
+            }
+        };
         let task = cx.spawn(async move |this, cx| {
+            if let Some((total, mut rx)) = progress {
+                while rx.changed().await.is_ok() {
+                    let count = *rx.borrow_and_update();
+                    if this
+                        .update(cx, |this, cx| {
+                            if this
+                                .importing
+                                .as_ref()
+                                .is_some_and(|stop| !stop.0.is_cancelled())
+                            {
+                                this.status = format!("{count} of {total} rows confirmed");
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
             let result = work.await.unwrap_or_else(|_| {
                 Err("Update interrupted. Check the outcome before retrying.".into())
             });
             this.update(cx, |this, cx| {
                 this.run = None;
+                this.importing = None;
                 this.session = None;
                 match result {
                     Ok(outcome) => {
@@ -769,7 +847,7 @@ impl GridChanges {
                         .child("1-500 or blank for all")
                 })
                 .child(
-                    ui::tool_button("bulk-load", "Open file…", None, idle, false).on_click(
+                    ui::tool_button("bulk-load", "Load to edit…", None, idle, false).on_click(
                         cx.listener(|this, _, window, cx| this.load_rows(false, window, cx)),
                     ),
                 )
@@ -779,6 +857,13 @@ impl GridChanges {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.load_rows(true, window, cx)),
                             ),
+                    )
+                })
+                .when(edit.kind == Edit::Insert, |bar| {
+                    bar.child(
+                        ui::tool_button("review-file", "Review file…", None, idle, false).on_click(
+                            cx.listener(|this, _, window, cx| this.review_file(window, cx)),
+                        ),
                     )
                 })
                 .child("Header required · unquoted \\N means NULL");
@@ -798,15 +883,41 @@ impl GridChanges {
                 }
             })),
         );
+        let from_file = if let Some((Approval::File { review, index }, _)) = &edit.review {
+            let page = *index;
+            bar = bar
+                .child(
+                    ui::tool_button("file-prev", "Previous", None, idle && page > 0, false)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.import_page(page.saturating_sub(1), cx)
+                        })),
+                )
+                .child(format!("Batch {} of {}", page + 1, review.batches()))
+                .child(
+                    ui::tool_button(
+                        "file-next",
+                        "Next",
+                        None,
+                        idle && page + 1 < review.batches(),
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.import_page(page + 1, cx))),
+                );
+            Some(format!("Import {} rows", review.rows()))
+        } else {
+            None
+        };
         bar = if edit.review.is_some() {
             bar.child(
                 ui::tool_button_accent(
                     "remote-apply",
-                    if edit.kind == Edit::Delete {
-                        "Apply deletion"
-                    } else {
-                        "Apply changes"
-                    },
+                    from_file.unwrap_or_else(|| {
+                        if edit.kind == Edit::Delete {
+                            "Apply deletion".to_owned()
+                        } else {
+                            "Apply changes".to_owned()
+                        }
+                    }),
                     None,
                     idle,
                 )

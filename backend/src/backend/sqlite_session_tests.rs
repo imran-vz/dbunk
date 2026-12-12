@@ -1421,3 +1421,79 @@ async fn table_stream_refuses_invalid_utf8_and_oversize_binary_without_silent_cl
         assert!(input.recv().await.is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamed_import_is_snapshot_bound_and_reports_only_committed_batches() {
+    use crate::backend::{
+        grid_changes::{Driver, FileImport},
+        result_files::Cancellation,
+    };
+    use std::io::Write;
+    let session = std::sync::Arc::new(open(":memory:").await);
+    completed(
+        run(
+            &session,
+            "CREATE TABLE staged (id INTEGER PRIMARY KEY, note TEXT)",
+        )
+        .await,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entries.csv");
+    let mut output = std::fs::File::create(&path).unwrap();
+    writeln!(output, "id,note").unwrap();
+    for i in 1..=1001 {
+        writeln!(output, "{i},original").unwrap();
+    }
+    writeln!(output, "1,duplicate").unwrap();
+    output.flush().unwrap();
+    let review = |range: &str| {
+        tokio::task::block_in_place(|| {
+            FileImport::review(
+                Driver::SQLite(session.clone()),
+                "main".into(),
+                "staged".into(),
+                &path,
+                false,
+                range,
+                &Cancellation::default(),
+            )
+        })
+    };
+    let apply =
+        |plan: &FileImport, token: &Cancellation| tokio::task::block_in_place(|| plan.apply(token));
+    grid_change(&session, "staged", Action::Insert).await;
+    let cancelled = review("1-2").unwrap();
+    let token = Cancellation::default();
+    token.cancel();
+    assert_eq!(apply(&cancelled, &token).unwrap().applied, 0);
+    let plan = review("").unwrap();
+    assert_eq!(plan.batches(), 2);
+    assert_eq!(plan.page(1).unwrap().first, 1001);
+    assert!(plan.page(1).unwrap().sql.contains("duplicate"));
+    std::fs::write(&path, "id,note\n5000,edited\n").unwrap();
+    let result = apply(&plan, &Cancellation::default()).unwrap();
+    assert_eq!(
+        (result.applied, result.total, result.uncertain),
+        (1000, 1002, false)
+    );
+    assert!(result.error.unwrap().contains("1001"));
+    assert!(apply(&plan, &Cancellation::default()).is_err());
+    let (sets, _) = completed(run(&session, "SELECT COUNT(*),MAX(id),MIN(note) FROM staged").await);
+    assert_eq!(
+        sets[0].rows[0],
+        [
+            Some("1000".into()),
+            Some("1000".into()),
+            Some("original".into())
+        ]
+    );
+    grid_change(&session, "staged", Action::Insert).await;
+    let stale = review("").unwrap();
+    completed(run(&session, "ALTER TABLE staged ADD COLUMN extra INT").await);
+    grid_change(&session, "staged", Action::Insert).await;
+    let result = apply(&stale, &Cancellation::default()).unwrap();
+    assert_eq!(result.applied, 0);
+    assert!(result.error.is_some());
+    std::fs::write(&path, "id,note\n1,test\n2,\"unterminated").unwrap();
+    assert!(review("1").is_err());
+}

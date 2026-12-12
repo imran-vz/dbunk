@@ -18,14 +18,10 @@ pub struct ReviewedInput {
     pub total: u64,
 }
 
-/// The row selector counts CSV records, not physical lines. Empty means
-/// all records, so the default never silently imports just the first batch.
-pub fn read_range(
-    path: &Path,
-    tab: bool,
+pub(super) fn record_range(
     selection: &str,
-    cancel: &Cancellation,
-) -> Result<ReviewedInput, String> {
+    max: u64,
+) -> Result<Option<std::ops::RangeInclusive<u64>>, String> {
     let selection = selection.trim();
     let range = if selection.is_empty() {
         None
@@ -40,11 +36,23 @@ pub fn read_range(
         };
         let first = parse(start)?;
         let last = parse(end)?;
-        if first > last || last - first >= IMPORT_ROWS as u64 {
-            return Err("Choose 1 to 10,000 consecutive data rows".into());
+        if first > last || last - first >= max {
+            return Err(format!("Choose 1 to {max} consecutive data rows"));
         }
         Some(first..=last)
     };
+    Ok(range)
+}
+
+/// The row selector counts CSV records, not physical lines. Empty means
+/// all records, so the default never silently imports just the first batch.
+pub fn read_range(
+    path: &Path,
+    tab: bool,
+    selection: &str,
+    cancel: &Cancellation,
+) -> Result<ReviewedInput, String> {
+    let range = record_range(selection, IMPORT_ROWS as u64)?;
     let first = range.as_ref().map_or(1, |r| *r.start());
     let (data, total) = dataset::review_rows(path, tab, range, cancel)?;
     let last = first + data.rows.len() as u64 - 1;

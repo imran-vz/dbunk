@@ -308,7 +308,7 @@ pub(super) async fn apply(
     if !page.as_ref().is_some_and(|p| review.matches(p.epoch)) {
         return Err(STALE.into());
     }
-    let original = page.take().ok_or(STALE)?;
+    let mut original = page.take().ok_or(STALE)?;
     let total = review.count();
     // Never join, commit or roll back a transaction owned by the SQL editor.
     // A nested BEGIN fails without disturbing the user's transaction.
@@ -337,6 +337,13 @@ pub(super) async fn apply(
             }
         }
     };
+    // A committed insert leaves the same checked destination available for
+    // another batch. No original row or prior review stays valid.
+    if outcome.error.is_none() && matches!(review.change().action, Action::Insert) {
+        original.epoch = Uuid::new_v4();
+        original.rows.clear();
+        *page = Some(original);
+    }
     if (outcome.applied > 0 || outcome.uncertain) && audit == AuditDisposition::RequiredAfterSuccess
     {
         if let Some(pool) = &config.audit {
