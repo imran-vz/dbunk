@@ -59,15 +59,15 @@ fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), 
     if !endpoint.tls
         || !endpoint.verify
         || endpoint.sql_kerberos
-        || endpoint.aad_token
-        || endpoint.sql_azure_cli
-        || endpoint.sql_managed_identity
         || endpoint.sql_azure_redirect
         || instance.is_some()
     {
         return Err(
-            "Always Encrypted requires direct SQL login with a fixed port and verified TLS".into(),
+            "Always Encrypted requires direct SQL or Entra login with a fixed port and verified TLS, without redirection".into(),
         );
+    }
+    if endpoint.aad_token && !endpoint.user.is_empty() {
+        return Err("Clear the SQL username when using an Entra access token".into());
     }
     let Some(path) = &endpoint.sql_keystore else {
         return Ok(());
@@ -159,6 +159,24 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
     Ok(target)
 }
 
+/// Both TDS and JDBC obtain one token only after endpoint validation. Keep
+/// managed identity client IDs out of the database login's username field.
+async fn access_token(endpoint: &Endpoint) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    let token = if endpoint.sql_managed_identity {
+        managed::token(endpoint).await?
+    } else if endpoint.sql_azure_cli {
+        azure::token().await?
+    } else if endpoint.aad_token {
+        if endpoint.password.trim().is_empty() {
+            return Err("Microsoft Entra access token is required".into());
+        }
+        endpoint.password.clone()
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(zeroize::Zeroizing::new(token)))
+}
+
 async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
     let mut config = Config::new();
     // The socket can be a local SSH forward. TDS login and TLS verification
@@ -193,15 +211,8 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
         config.authentication(AuthMethod::Integrated);
         #[cfg(not(target_os = "macos"))]
         return Err("SQL Server Kerberos requires macOS".into());
-    } else if endpoint.sql_managed_identity {
-        config.authentication(AuthMethod::aad_token(managed::token(endpoint).await?));
-    } else if endpoint.sql_azure_cli {
-        config.authentication(AuthMethod::aad_token(azure::token().await?));
-    } else if endpoint.aad_token {
-        if endpoint.password.trim().is_empty() {
-            return Err("Microsoft Entra access token is required".into());
-        }
-        config.authentication(AuthMethod::aad_token(&endpoint.password));
+    } else if let Some(token) = access_token(endpoint).await? {
+        config.authentication(AuthMethod::aad_token(token.as_str()));
     } else {
         config.authentication(AuthMethod::sql_server(&endpoint.user, &endpoint.password));
     }
@@ -210,10 +221,10 @@ async fn config(endpoint: &Endpoint, host: &str) -> Result<Config, String> {
 
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        let (host, instance) = validated_target(endpoint)?;
         let mut session = if endpoint.sql_keystore.is_some() || endpoint.sql_vault_key.is_some() {
             Self::Encrypted(Some(Box::new(ae::Client::connect(endpoint).await?)))
         } else {
+            let (host, instance) = validated_target(endpoint)?;
             let mut config = config(endpoint, host).await?;
             let tcp = match instance {
                 Some(instance) => {

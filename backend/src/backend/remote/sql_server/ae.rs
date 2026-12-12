@@ -33,12 +33,7 @@ impl Drop for Client {
 
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        let (host, instance) = super::browser::target(&endpoint.host, endpoint.port)?;
-        if instance.is_some() || !endpoint.tls || !endpoint.verify {
-            return Err(
-                "Always Encrypted requires verified TLS and an explicit TCP endpoint".into(),
-            );
-        }
+        let (host, _) = super::validated_target(endpoint)?;
         let vault = vault::validate(endpoint)?;
         let alias = if let Some(target) = &vault {
             target.key()
@@ -54,6 +49,9 @@ impl Client {
         };
         let mut command = process::launcher().await?;
         let workspace = process::Workspace::prepare(endpoint).await?;
+        // Resolve the grant only after validating the destination and
+        // snapshotting the pinned key. Never add credentials to a launch argument.
+        let token = super::access_token(endpoint).await?;
         let mut child = command
             .current_dir(workspace.directory.path())
             .spawn()
@@ -61,12 +59,16 @@ impl Client {
         let mut input = child.stdin.take().ok_or(process::JDK)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(process::JDK)?);
         let port = endpoint.port.to_string();
+        let (method, user, credential) = match token.as_ref() {
+            Some(value) => ("token", "", value.as_str()),
+            None => ("sql", endpoint.user.as_str(), endpoint.password.as_str()),
+        };
         let fields = [
             host,
             &port,
             &endpoint.database,
-            &endpoint.user,
-            &endpoint.password,
+            user,
+            credential,
             endpoint.server_name.as_deref().unwrap_or(""),
             workspace.ca,
             workspace.keystore,
@@ -80,6 +82,7 @@ impl Client {
                 "ReadWrite"
             },
             endpoint.sql_enclave_hgs.as_deref().unwrap_or(""),
+            method,
         ];
         wire::login(&mut input, &mut output, fields).await?;
         Ok(Self {

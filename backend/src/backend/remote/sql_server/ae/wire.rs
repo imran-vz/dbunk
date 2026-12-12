@@ -26,17 +26,27 @@ async fn send(out: &mut (impl AsyncWrite + Unpin), value: Option<&str>) -> std::
 pub(super) async fn login(
     out: &mut (impl AsyncWrite + Unpin),
     input: &mut (impl AsyncRead + Unpin),
-    fields: [&str; 14],
+    fields: [&str; 15],
 ) -> Result<(), String> {
     // Mirror the source helper's individual byte bounds before forwarding
     // any credentials. A malformed early field must not block a pipe write.
-    const CAPS: [usize; 14] = [
-        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16, 512,
+    const CAPS: [usize; 15] = [
+        1024, 5, 1024, 1024, 65536, 1024, 65536, 65536, 65536, 4096, 1, 1024, 16, 512, 5,
     ];
-    if fields
-        .iter()
-        .zip(CAPS)
-        .any(|(s, limit)| s.len() > limit || s.contains('\0'))
+    let valid_login = match fields[14] {
+        "sql" => !fields[3].trim().is_empty(),
+        "token" => {
+            fields[3].is_empty()
+                && !fields[4].is_empty()
+                && fields[4].bytes().all(|b| b.is_ascii_graphic())
+        }
+        _ => false,
+    };
+    if !valid_login
+        || fields
+            .iter()
+            .zip(CAPS)
+            .any(|(s, limit)| s.len() > limit || s.contains('\0'))
     {
         return Err("Invalid Always Encrypted connection field".into());
     }

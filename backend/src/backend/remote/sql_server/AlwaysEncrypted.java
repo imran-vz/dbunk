@@ -85,11 +85,11 @@ public final class AlwaysEncrypted {
     }
 
     private static Properties settings(String host, int port, String database, String user,
-                                       String password, String name, String strict, String app,
-                                       String intent) throws IOException {
+                                       String credential, String name, String strict, String app,
+                                       String intent, String method) throws IOException {
         failure = "CONFIG";
         check(!host.isBlank() && host.indexOf('\\') < 0 && host.indexOf(';') < 0);
-        check(port > 0 && port <= 65535 && !user.isBlank());
+        check(port > 0 && port <= 65535);
         check(!name.isBlank() && !name.contains("*") && !name.contains("\\"));
         check(strict.equals("1") || strict.equals("0"));
         check(intent.equals("ReadOnly") || intent.equals("ReadWrite"));
@@ -100,8 +100,17 @@ public final class AlwaysEncrypted {
         p.setProperty("serverName", host);
         p.setProperty("portNumber", Integer.toString(port));
         if (!database.isEmpty()) p.setProperty("databaseName", database);
-        p.setProperty("user", user);
-        p.setProperty("password", password);
+        if (method.equals("token")) {
+            // JDBC accessToken is a properties-only grant. Never combine it
+            // with a SQL login or ask JDBC to select a credential provider.
+            check(user.isEmpty() && !credential.isEmpty()
+                    && credential.chars().allMatch(c -> c >= 33 && c <= 126));
+            p.setProperty("accessToken", credential);
+        } else {
+            check(method.equals("sql") && !user.isBlank());
+            p.setProperty("user", user);
+            p.setProperty("password", credential);
+        }
         p.setProperty("applicationName", app.isEmpty() ? "dbunk" : app);
         p.setProperty("applicationIntent", intent);
         p.setProperty("encrypt", strict.equals("1") ? "strict" : "true");
@@ -220,13 +229,13 @@ public final class AlwaysEncrypted {
     private static Connection connect(DriverLoader loader) throws Exception {
         String host = field(1024);
         int port = Integer.parseInt(field(5));
-        String database = field(1024), user = field(1024), password = field(65536);
+        String database = field(1024), user = field(1024), credential = field(65536);
         String name = field(1024), ca = field(65536), store = field(65536);
         char[] secret = field(65536).toCharArray();
         String alias = field(4096), strict = field(1), app = field(1024), intent = field(16);
-        String hgs = field(512);
-        Properties props = settings(host, port, database, user, password,
-                                    name.isEmpty() ? host : name, strict, app, intent);
+        String hgs = field(512), method = field(5);
+        Properties props = settings(host, port, database, user, credential,
+                                    name.isEmpty() ? host : name, strict, app, intent, method);
         Path roots = null;
         try {
             configureEnclave(props, hgs);

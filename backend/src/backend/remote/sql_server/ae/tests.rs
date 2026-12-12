@@ -198,6 +198,7 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
         "dbunk",
         "ReadWrite",
         "",
+        "sql",
     ];
     let mut sent = Vec::new();
     wire::login(&mut sent, &mut &b"K"[..], fields)
@@ -220,13 +221,114 @@ async fn login_requires_acknowledgement_and_only_accepts_known_safe_error_codes(
 }
 
 #[tokio::test]
+async fn token_login_is_explicit_and_malformed_combinations_write_nothing() {
+    let mut fields = [""; 15];
+    fields[0] = "sales.database.windows.net";
+    fields[1] = "1433";
+    fields[4] = "example.fake.access-token";
+    fields[14] = "token";
+    let mut sent = Vec::new();
+    wire::login(&mut sent, &mut &b"K"[..], fields)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for field in fields {
+        string(&mut expected, field);
+    }
+    assert_eq!(sent, expected);
+    let oversized = "t".repeat(65_537);
+    for (index, value) in [
+        (3, "client-id"),
+        (4, ""),
+        (4, "secret\nother"),
+        (4, oversized.as_str()),
+        (14, "sql"),
+        (14, "other"),
+    ] {
+        let mut invalid = fields;
+        invalid[index] = value;
+        sent.clear();
+        let error = wire::login(&mut sent, &mut &b"K"[..], invalid)
+            .await
+            .unwrap_err();
+        assert!(sent.is_empty());
+        assert!(!error.contains("secret") && !error.contains("access-token"));
+    }
+}
+
+#[tokio::test]
+async fn encrypted_token_authentication_keeps_endpoint_and_key_trust_checks() {
+    use super::super::{access_token, tests::azure_endpoint, validate};
+    let mut endpoint = azure_endpoint();
+    endpoint.sql_azure_redirect = false;
+    endpoint.sql_keystore = Some("/tmp/sample.jks".into());
+    endpoint.sql_keystore_sha256 = Some("ab".repeat(32));
+    endpoint.sql_key_alias = Some("sample".into());
+    endpoint.sql_keystore_password = "test-only".into();
+    endpoint.aad_token = true;
+    // Validation accepts a saved profile before hydration. Login must not
+    // substitute the key password when the database credential is absent.
+    validate(&endpoint).unwrap();
+    assert!(access_token(&endpoint).await.is_err());
+    endpoint.password = "t".repeat(2048);
+    validate(&endpoint).unwrap();
+    assert_eq!(
+        access_token(&endpoint).await.unwrap().unwrap().as_str(),
+        endpoint.password.as_str()
+    );
+    endpoint.user = "reader".into();
+    assert!(validate(&endpoint).is_err());
+    endpoint.user.clear();
+    endpoint.sql_azure_redirect = true;
+    assert!(validate(&endpoint).is_err());
+    endpoint.sql_azure_redirect = false;
+    endpoint.verify = false;
+    assert!(validate(&endpoint).is_err());
+    endpoint.verify = true;
+    endpoint.sql_keystore_sha256 = None;
+    assert!(validate(&endpoint).is_err());
+}
+
+#[test]
+fn encrypted_cloud_login_uses_only_a_verified_direct_public_azure_endpoint() {
+    use super::super::{tests::azure_endpoint, validate};
+    for managed in [false, true] {
+        let mut endpoint = azure_endpoint();
+        endpoint.sql_azure_redirect = false;
+        endpoint.sql_azure_cli = !managed;
+        endpoint.sql_managed_identity = managed;
+        if managed {
+            endpoint.user = uuid::Uuid::new_v4().to_string();
+        }
+        endpoint.sql_vault_key = Some(
+            "https://db-test.vault.azure.net/keys/Orders/abcde12345abcde12345abcde12345ff".into(),
+        );
+        endpoint.sql_vault_tenant = Some(uuid::Uuid::new_v4().to_string());
+        validate(&endpoint).unwrap();
+        endpoint.aad_token = true;
+        assert!(validate(&endpoint).is_err());
+        endpoint.aad_token = false;
+        endpoint.sql_azure_redirect = true;
+        assert!(validate(&endpoint).is_err());
+        endpoint.sql_azure_redirect = false;
+        endpoint.ca_path = Some("custom.pem".into());
+        assert!(validate(&endpoint).is_err());
+        endpoint.ca_path = None;
+        endpoint.host = "sales.database.windows.net.invalid".into();
+        assert!(validate(&endpoint).is_err());
+    }
+}
+
+#[tokio::test]
 async fn local_keystores_cannot_start_a_vault_exchange() {
     let mut unsolicited = &b"VU\0\0\0\x01xD"[..];
     assert!(wire::collect(&mut unsolicited, limits(), None)
         .await
         .is_err());
-    let mut fields = [""; 14];
+    let mut fields = [""; 15];
+    fields[3] = "reader";
     fields[7] = "AZURE_KEY_VAULT";
+    fields[14] = "sql";
     let mut fake = &b"VU\0\0\0\x01xK"[..];
     assert!(wire::login(&mut Vec::new(), &mut fake, fields)
         .await
