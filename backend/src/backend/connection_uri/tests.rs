@@ -1036,3 +1036,53 @@ fn direct_tls_requires_encryption_and_survives_import_and_export() {
         parse_postgres_connection("host=db sslmode=verify-full sslnegotiation=unknown").is_err()
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gss_encryption_round_trips_and_does_not_enable_unprotected_uri_import() {
+    let mut pg = input();
+    pg.tls.mode = DevelopmentTlsMode::Disable;
+    pg.driver_options.gss_encryption = true;
+    pg.driver_options.kerberos_service = Some("reports".into());
+    let uri = build_postgres_uri(&pg).unwrap().uri;
+    assert!(uri.contains("gssencmode=require"));
+    assert!(uri.contains("require_auth=gss"));
+    assert!(parse_postgres_uri(&uri).is_err());
+    let parsed = imported(&uri);
+    assert_eq!(
+        parsed.driver_options.kerberos_service.as_deref(),
+        Some("reports")
+    );
+    assert!(parsed.driver_options.gss_encryption);
+    assert_eq!(parsed.tls.mode, DevelopmentTlsMode::Disable);
+    let required = imported("host=db.test user=ops gssencmode=require");
+    assert_eq!(
+        required.driver_options.kerberos_service.as_deref(),
+        Some("postgres")
+    );
+    assert!(required.driver_options.gss_encryption);
+    let request = ServiceRequest::new("example".into()).unwrap();
+    let service = "[example]\nhost=db.test\nuser=ops\ngssencmode=require";
+    assert!(
+        request
+            .resolve(service)
+            .unwrap()
+            .driver_options
+            .gss_encryption
+    );
+    for option in [
+        "password=SECRET",
+        "sslmode=verify-full",
+        "passfile=/SECRET",
+        "require_auth=scram-sha-256",
+        "channel_binding=require",
+        "hostaddr=192.0.2.1",
+        "gssdelegation=1",
+    ] {
+        assert!(!parse_postgres_connection(&format!(
+            "host=db.test user=ops gssencmode=require {option}"
+        ))
+        .unwrap_err()
+        .contains("SECRET"));
+    }
+}

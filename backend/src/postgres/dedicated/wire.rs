@@ -219,6 +219,12 @@ impl<S> Observed<S> {
         }
     }
 
+    /// GSS negotiation happens before the driver sees the socket.
+    pub(super) fn gss(inner: S, state: Arc<WireState>) -> Self {
+        state.encrypted.store(true, Ordering::SeqCst);
+        Self::decrypted(inner, state)
+    }
+
     /// The decrypted stream: it carries only framed backend messages.
     fn decrypted(inner: S, state: Arc<WireState>) -> Self {
         Self {

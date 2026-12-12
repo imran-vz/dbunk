@@ -126,9 +126,15 @@ impl<'a> Routes<'a> {
                 return Err("Choose either a PostgreSQL password file or Kerberos".into());
             }
         }
-        if options.kerberos_service.is_some() {
+        if options.kerberos_service.is_some() || options.gss_encryption {
             super::kerberos::validate_options(options)?;
-            super::kerberos::validate_target(&spec.tls, &spec.host, &spec.user, &spec.password)?;
+            super::kerberos::validate_target(
+                &spec.tls,
+                options.gss_encryption,
+                &spec.host,
+                &spec.user,
+                &spec.password,
+            )?;
         }
         let target = validate_routing(
             options.target_session_attrs.as_deref(),

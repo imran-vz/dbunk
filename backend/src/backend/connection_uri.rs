@@ -219,6 +219,10 @@ pub fn parse_postgres_uri(input: &str) -> Result<ParsedPostgresUri, UriError> {
             continue;
         }
         match name.as_ref() {
+            // Only the extended importer can represent an explicit ticket.
+            "gssencmode" | "require_auth" | "krbsrvname" => {
+                return Err(UriError::InvalidDriverOption)
+            }
             "user" => {
                 set_unique(&mut user, value.into_owned())?;
                 continue;
@@ -492,6 +496,37 @@ pub fn build_postgres_uri(
     if tls.mode != DevelopmentTlsMode::Prefer {
         option("sslmode", tls_name(tls.mode));
     }
+    if options.gss_encryption && options.kerberos_service.is_none() {
+        return Err(UriError::InvalidDriverOption);
+    }
+    if let Some(service) = options.kerberos_service.as_deref() {
+        let expected = if options.gss_encryption {
+            DevelopmentTlsMode::Disable
+        } else {
+            DevelopmentTlsMode::VerifyFull
+        };
+        if tls.mode != expected
+            || host.starts_with('/')
+            || !host.contains('.')
+            || input.ssh_tunnel.is_some()
+            || options.alternate_hosts.is_some()
+            || options.passfile.is_some()
+            || service.is_empty()
+        {
+            return Err(UriError::InvalidDriverOption);
+        }
+        option(
+            "gssencmode",
+            if options.gss_encryption {
+                "require"
+            } else {
+                "disable"
+            },
+        );
+        option("require_auth", "gss");
+        option("krbsrvname", service);
+        option("gssdelegation", "0");
+    }
     crate::postgres::connect_spec::validate_routing(
         options.target_session_attrs.as_deref(),
         options.load_balance_hosts.as_deref(),
@@ -553,7 +588,6 @@ pub fn build_postgres_uri(
                 .as_ref()
                 .is_some_and(|name| !name.is_empty()),
             driver_options: options.passfile.is_some()
-                || options.kerberos_service.is_some()
                 || options.time_zone.is_some()
                 || options.lock_timeout_ms.is_some()
                 || options.statement_timeout_ms.is_some()

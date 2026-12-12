@@ -91,10 +91,15 @@ impl Parameters {
         // password, client certificate or ticket or weaken verification.
         let local_identity = base.contains_key("passfile")
             || base.get("require_auth") == Some(&"gss")
+            || base.get("gssencmode") == Some(&"require")
             || base.contains_key("krbsrvname");
         let bound_login = local_identity
             || (!base.is_empty()
                 && (self.values.contains_key("passfile")
+                    || self
+                        .values
+                        .get("gssencmode")
+                        .is_some_and(|v| v == "require")
                     || self.values.get("require_auth").is_some_and(|v| v == "gss")));
         let has_identity = local_identity
             || base.contains_key("password")

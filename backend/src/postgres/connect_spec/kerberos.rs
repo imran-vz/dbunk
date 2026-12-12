@@ -1,10 +1,20 @@
 //! A saved service is permission to use a system ticket with one specific
-//! TLS-authenticated host. Never reinterpret an IP, tunnel or SNI alias as
+//! host authenticated by verified TLS or mutual GSS encryption. Never reinterpret an IP, tunnel or SNI alias as
 //! a service principal.
 use super::{PgDriverOptions, ResolvedTls};
 use crate::PgTlsMode;
 
 pub(super) fn validate_options(options: &PgDriverOptions) -> Result<(), String> {
+    if options.gss_encryption
+        && (options.kerberos_service.is_none()
+            || options.ssl_negotiation.as_deref() == Some("direct")
+            || options.tls_name_override
+            || options.passfile.is_some())
+    {
+        return Err(
+            "GSS encryption needs Kerberos without a password file, TLS alias or direct TLS".into(),
+        );
+    }
     let Some(service) = options.kerberos_service.as_deref() else {
         return Ok(());
     };
@@ -32,11 +42,19 @@ pub(super) fn validate_options(options: &PgDriverOptions) -> Result<(), String> 
 
 pub(super) fn validate_target(
     tls: &ResolvedTls,
+    encrypted: bool,
     host: &str,
     user: &str,
     password: &str,
 ) -> Result<(), String> {
-    if tls.mode != PgTlsMode::VerifyFull || tls.server_name_differs_from(host) {
+    if encrypted {
+        if tls.mode != PgTlsMode::Disable
+            || tls.root_cert_path.is_some()
+            || tls.server_name_differs_from(host)
+        {
+            return Err("GSS encryption replaces TLS. Disable TLS and remove TLS settings".into());
+        }
+    } else if tls.mode != PgTlsMode::VerifyFull || tls.server_name_differs_from(host) {
         return Err(
             "PostgreSQL Kerberos requires Verify Full with the original server name".into(),
         );

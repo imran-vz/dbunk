@@ -654,28 +654,33 @@ async fn diagnose_postgres(pg: &crate::PgStoredConnection, report: &mut Report) 
             return;
         }
     };
-    // The server's own account of this session's transport. Missing view
-    // (very old servers) leaves the handshake-derived values in place.
-    if let Ok(row) = client
-        .query_one(
-            "SELECT ssl, version, cipher, client_dn IS NOT NULL FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
-            &[],
-        )
-        .await
-    {
-        let ssl: bool = row.get(0);
-        let protocol: Option<String> = row.get(1);
-        let cipher: Option<String> = row.get(2);
-        let client_cert: bool = row.get(3);
-        if let Some(DiagnosisStage {
-            result: StageResult::Passed { detail, .. },
-            ..
-        }) = report
-            .stages
-            .iter_mut()
-            .find(|s| s.stage == DiagnosisStageKind::Tls)
-        {
-            *detail = Some(tls_detail(ssl, protocol, cipher, client_cert, mode, pool_hostname_verification));
+    // pg_stat_ssl only describes TLS, never GSS encryption.
+    if !spec.driver_options.gss_encryption {
+        // Leave the handshake-derived values in place on old servers.
+        const SSL_INFO: &str = "SELECT ssl, version, cipher, client_dn IS NOT NULL \
+             FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+        if let Ok(row) = client.query_one(SSL_INFO, &[]).await {
+            let ssl: bool = row.get(0);
+            let protocol: Option<String> = row.get(1);
+            let cipher: Option<String> = row.get(2);
+            let client_cert: bool = row.get(3);
+            if let Some(DiagnosisStage {
+                result: StageResult::Passed { detail, .. },
+                ..
+            }) = report
+                .stages
+                .iter_mut()
+                .find(|s| s.stage == DiagnosisStageKind::Tls)
+            {
+                *detail = Some(tls_detail(
+                    ssl,
+                    protocol,
+                    cipher,
+                    client_cert,
+                    mode,
+                    pool_hostname_verification,
+                ));
+            }
         }
     }
     report.latency_ms = elapsed_ms(overall);
@@ -816,6 +821,42 @@ async fn diagnose_startup(
     // those belong to this stage, with the handshake's own timing.
     let mut handshake: Option<(u64, StageDetail)> = None;
     let startup = match tls_config {
+        None if spec.driver_options.gss_encryption => {
+            let result = tokio::time::timeout(connect_timeout, async {
+                let target = kerberos::transport::target(spec)?;
+                kerberos::transport::protect(stream, target).await
+            })
+            .await;
+            let protected = match result {
+                Ok(Ok(stream)) => stream,
+                other => {
+                    let kind = if other.is_err() {
+                        FailureKind::TimedOut
+                    } else {
+                        FailureKind::HandshakeFailed
+                    };
+                    report.fail(
+                        DiagnosisStageKind::Tls,
+                        tls_started,
+                        kind,
+                        kerberos::transport::FAILURE.into(),
+                    );
+                    return None;
+                }
+            };
+            handshake = Some((
+                elapsed_ms(tls_started),
+                tls_detail(
+                    true,
+                    Some("GSSAPI".into()),
+                    None,
+                    false,
+                    mode,
+                    pool_hostname_verification,
+                ),
+            ));
+            connect_startup(&config, protected, NoTls, connect_timeout).await
+        }
         None => {
             report.skip(DiagnosisStageKind::Tls, SkipReason::TlsDisabled);
             connect_startup(&config, stream, NoTls, connect_timeout).await

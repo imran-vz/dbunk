@@ -51,21 +51,22 @@ fn delete_ctx(mut ctx: gss_ctx_id_t) {
     }
 }
 
-unsafe fn wrap(ctx: gss_ctx_id_t, encrypt: bool, msg: &[u8]) -> Result<Buf, Error> {
+unsafe fn wrap(ctx: gss_ctx_id_t, encrypt: bool, msg: &[u8]) -> Result<(Buf, bool), Error> {
     let mut minor = GSS_S_COMPLETE;
     let mut msg = BufRef::from(msg);
     let mut enc_msg = Buf::empty();
+    let mut confidential = 0;
     let major = gss_wrap(
         &mut minor as *mut OM_uint32,
         ctx,
         if encrypt { 1 } else { 0 },
         GSS_C_QOP_DEFAULT,
         msg.to_c(),
-        ptr::null_mut(),
+        &mut confidential,
         enc_msg.to_c(),
     );
     if major == GSS_S_COMPLETE {
-        Ok(enc_msg)
+        Ok((enc_msg, confidential != 0))
     } else {
         Err(Error {
             major: MajorFlags::from_bits_unchecked(major),
@@ -126,20 +127,21 @@ unsafe fn wrap_iov_length(
     }
 }
 
-unsafe fn unwrap(ctx: gss_ctx_id_t, msg: &[u8]) -> Result<Buf, Error> {
+unsafe fn unwrap(ctx: gss_ctx_id_t, msg: &[u8]) -> Result<(Buf, bool), Error> {
     let mut minor = GSS_S_COMPLETE;
     let mut msg = BufRef::from(msg);
     let mut out = Buf::empty();
+    let mut confidential = 0;
     let major = gss_unwrap(
         &mut minor as *mut OM_uint32,
         ctx,
         msg.to_c(),
         out.to_c(),
-        ptr::null_mut::<i32>(),
+        &mut confidential,
         ptr::null_mut::<OM_uint32>(),
     );
     if major == GSS_S_COMPLETE {
-        Ok(out)
+        Ok((out, confidential != 0))
     } else {
         Err(Error {
             major: MajorFlags::from_bits_unchecked(major),
@@ -584,7 +586,7 @@ impl ServerCtx {
 impl SecurityContext for ServerCtx {
     fn wrap(&self, encrypt: bool, msg: &[u8]) -> Result<Buf, Error> {
         let inner = self.0.lock();
-        unsafe { wrap(inner.ctx, encrypt, msg) }
+        unsafe { wrap(inner.ctx, encrypt, msg) }.map(|(buf, _)| buf)
     }
 
     #[cfg(feature = "iov")]
@@ -605,7 +607,7 @@ impl SecurityContext for ServerCtx {
 
     fn unwrap(&self, msg: &[u8]) -> Result<Buf, Error> {
         let inner = self.0.lock();
-        unsafe { unwrap(inner.ctx, msg) }
+        unsafe { unwrap(inner.ctx, msg) }.map(|(buf, _)| buf)
     }
 
     #[cfg(feature = "iov")]
@@ -689,6 +691,35 @@ unsafe impl Sync for ClientCtxInner {}
 pub struct ClientCtx(Arc<Mutex<ClientCtxInner>>);
 
 impl ClientCtx {
+    /// Largest input which can fit in a confidential token of this size.
+    pub fn confidential_size_limit(&self, output: u32) -> Result<u32, Error> {
+        let inner = self.0.lock();
+        let mut minor = GSS_S_COMPLETE;
+        let mut input = 0;
+        let major = unsafe {
+            libgssapi_sys::gss_wrap_size_limit(
+                &mut minor, inner.ctx, 1, GSS_C_QOP_DEFAULT, output, &mut input,
+            )
+        };
+        if major == GSS_S_COMPLETE {
+            Ok(input)
+        } else {
+            Err(Error { major: unsafe { MajorFlags::from_bits_unchecked(major) }, minor })
+        }
+    }
+
+    /// Returns the wrapped token and the actual per-message confidentiality state.
+    pub fn wrap_with_confidentiality(&self, msg: &[u8]) -> Result<(Buf, bool), Error> {
+        let inner = self.0.lock();
+        unsafe { wrap(inner.ctx, true, msg) }
+    }
+
+    /// Returns the unwrapped message and whether this token was encrypted.
+    pub fn unwrap_with_confidentiality(&self, msg: &[u8]) -> Result<(Buf, bool), Error> {
+        let inner = self.0.lock();
+        unsafe { unwrap(inner.ctx, msg) }
+    }
+
     /// Create a new uninitialized client security context using the
     /// specified credentials, targeting the service named by target,
     /// and optionally using a specific mechanism (otherwise gssapi
@@ -776,7 +807,7 @@ impl ClientCtx {
 impl SecurityContext for ClientCtx {
     fn wrap(&self, encrypt: bool, msg: &[u8]) -> Result<Buf, Error> {
         let inner = self.0.lock();
-        unsafe { wrap(inner.ctx, encrypt, msg) }
+        unsafe { wrap(inner.ctx, encrypt, msg) }.map(|(buf, _)| buf)
     }
 
     #[cfg(feature = "iov")]
@@ -797,7 +828,7 @@ impl SecurityContext for ClientCtx {
 
     fn unwrap(&self, msg: &[u8]) -> Result<Buf, Error> {
         let inner = self.0.lock();
-        unsafe { unwrap(inner.ctx, msg) }
+        unsafe { unwrap(inner.ctx, msg) }.map(|(buf, _)| buf)
     }
 
     #[cfg(feature = "iov")]

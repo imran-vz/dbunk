@@ -179,6 +179,7 @@ pub(crate) fn validate_connection(pg: &PgStoredConnection) -> Result<(), String>
             }
             kerberos::validate_target(
                 &ResolvedTls::from_postgres(pg),
+                options.gss_encryption,
                 &pg.host,
                 &pg.user,
                 &pg.password,
@@ -693,6 +694,42 @@ mod tests {
         assert!(validate_sqlx(&pg).is_err());
         pg.ssh_tunnel.enabled = true;
         assert!(validate_connection(&pg).is_err());
+    }
+
+    #[test]
+    fn gss_transport_must_be_explicit_and_can_never_open_a_plain_or_pooled_session() {
+        let mut pg = connection(Some(PgDriverOptions {
+            kerberos_service: Some("postgres".into()),
+            gss_encryption: true,
+            ..Default::default()
+        }));
+        pg.host = "db.example.test".into();
+        pg.tls_options = Some(PgTlsOptions {
+            mode: PgTlsMode::Disable,
+            ..Default::default()
+        });
+        assert_eq!(validate_connection(&pg).is_ok(), cfg!(target_os = "macos"));
+        assert!(validate_sqlx(&pg).is_err());
+        let edits: [fn(&mut PgStoredConnection); 9] = [
+            |pg| pg.driver_options.as_mut().unwrap().kerberos_service = None,
+            |pg| pg.driver_options.as_mut().unwrap().passfile = Some("/no/read".into()),
+            |pg| pg.driver_options.as_mut().unwrap().channel_binding = Some("require".into()),
+            |pg| pg.tls_options.as_mut().unwrap().mode = PgTlsMode::VerifyFull,
+            |pg| pg.tls_options.as_mut().unwrap().root_cert_path = Some("root.pem".into()),
+            |pg| pg.tls_options.as_mut().unwrap().client_key_path = Some("key.pem".into()),
+            |pg| pg.password = "secret".into(),
+            |pg| pg.host = "127.0.0.1".into(),
+            |pg| pg.ssh_tunnel.enabled = true,
+        ];
+        for edit in edits {
+            let mut bad = pg.clone();
+            edit(&mut bad);
+            assert!(validate_connection(&bad).is_err());
+            if !bad.ssh_tunnel.enabled {
+                let spec = ResolvedPostgresConnectSpec::from_postgres(&bad);
+                assert!(Routes::new(&spec).is_err());
+            }
+        }
     }
 
     #[test]

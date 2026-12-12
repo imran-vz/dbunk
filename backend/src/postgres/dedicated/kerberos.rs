@@ -15,6 +15,7 @@ use tokio_postgres::tls::{ChannelBinding, TlsConnect, TlsStream};
 mod system;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transport;
 
 const MAX_TOKEN: usize = 1024 * 1024;
 const MAX_STEPS: usize = 8;
@@ -231,8 +232,22 @@ mod system {
     use super::*;
     pub(crate) struct Ticket;
     impl Ticket {
+        pub(super) fn encrypted(_: String) -> Self {
+            Self
+        }
         pub(super) fn new(_: String) -> Self {
             Self
+        }
+    }
+    impl super::transport::Protection for Ticket {
+        fn limit(&self, _: u32) -> io::Result<usize> {
+            Err(denied())
+        }
+        fn wrap(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+            Err(denied())
+        }
+        fn unwrap(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+            Err(denied())
         }
     }
     impl Mechanism for Ticket {

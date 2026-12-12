@@ -143,7 +143,7 @@ pub(super) fn check_option(key: &str, value: &str) -> Result<(), &'static str> {
         // These settings already match the native driver.
         ("sslnegotiation", "postgres" | "direct")
         | ("sslsni", "1")
-        | ("gssencmode", "disable")
+        | ("gssencmode", "disable" | "require")
         | ("gssdelegation", "0")
         | ("gsslib", "gssapi")
         | ("sslcompression", "0")
@@ -198,6 +198,7 @@ fn transport(values: &HashMap<&str, &str>) -> Result<DevelopmentTlsOptions, Stri
     };
     let mut mode = match values.get("sslmode") {
         Some(name) => parse_tls(name).ok_or("Unsupported PostgreSQL sslmode")?,
+        None if values.get("gssencmode") == Some(&"require") => Disable,
         None if root == Some("system") => VerifyFull,
         None => legacy.unwrap_or(Prefer),
     };
@@ -299,7 +300,14 @@ fn authentication(
     values: &HashMap<&str, &str>,
 ) -> Result<Option<String>, String> {
     let service = values.get("krbsrvname").copied();
-    let required = values.get("require_auth").copied();
+    let encrypted = parsed.driver_options.gss_encryption;
+    let required = values
+        .get("require_auth")
+        .copied()
+        .or(encrypted.then_some("gss"));
+    if encrypted && required != Some("gss") {
+        return Err("GSS encryption cannot be combined with another authentication method".into());
+    }
     if service.is_some() && required != Some("gss") {
         return Err("Specify require_auth=gss to import a Kerberos service name".into());
     }
@@ -319,13 +327,19 @@ fn authentication(
     let service = service.unwrap_or("postgres").to_owned();
     crate::postgres::connect_spec::validate_driver_options(&crate::PgDriverOptions {
         kerberos_service: Some(service.clone()),
+        gss_encryption: encrypted,
         passfile: parsed.driver_options.passfile.clone(),
         alternate_hosts: parsed.driver_options.alternate_hosts.clone(),
         channel_binding: parsed.driver_options.channel_binding.clone(),
         ..Default::default()
     })?;
     let host = parsed.host.as_str();
-    if parsed.tls.mode != DevelopmentTlsMode::VerifyFull
+    let expected = if encrypted {
+        DevelopmentTlsMode::Disable
+    } else {
+        DevelopmentTlsMode::VerifyFull
+    };
+    if parsed.tls.mode != expected
         || values.contains_key("hostaddr")
         || !host.contains('.')
         || host.ends_with('.')
@@ -335,7 +349,7 @@ fn authentication(
             Ok(rustls_pki_types::ServerName::DnsName(_))
         )
     {
-        return Err("PostgreSQL Kerberos needs verify-full and one fully qualified DNS name without hostaddr".into());
+        return Err("Kerberos needs one fully qualified DNS name without hostaddr. Use verify-full for TLS or disable TLS for GSS encryption".into());
     }
     if parsed.user.trim().is_empty()
         || parsed.password.is_some()
@@ -459,6 +473,7 @@ pub(super) fn parse_options(values: &HashMap<&str, &str>) -> Result<ParsedPostgr
         read_only: false,
         driver_options: DevelopmentDriverOptions {
             passfile: passfile.map(str::to_owned),
+            gss_encryption: get("gssencmode") == Some("require"),
             alternate_hosts,
             target_session_attrs: target_session_attrs.map(str::to_owned),
             load_balance_hosts: load_balance_hosts.map(str::to_owned),

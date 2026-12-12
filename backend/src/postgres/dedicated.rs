@@ -99,6 +99,7 @@ pub(crate) struct CancelHandle {
     token: tokio_postgres::CancelToken,
     peer: Peer,
     server_name: String,
+    gss_target: Option<String>,
 }
 
 type DriverJoin = Shared<BoxFuture<'static, ()>>;
@@ -461,7 +462,12 @@ async fn authenticate_once(
         mode => mode,
     };
     config.ssl_mode(tls::tokio_ssl_mode(mode));
-    let socket = Observed::socket(socket, wire.clone());
+    let gss_target = selected
+        .driver_options
+        .gss_encryption
+        .then(|| kerberos::transport::target(selected))
+        .transpose()
+        .map_err(|_| selection_error(kerberos::transport::FAILURE))?;
     let startup_error = |error: tokio_postgres::Error| {
         let mut failure = classify(&error, client_cert);
         if selected.driver_options.passfile.is_some() {
@@ -477,8 +483,20 @@ async fn authenticate_once(
         }
         failure
     };
-    let (client, driver) = match &tls_config {
-        Some(tls_config) => {
+    let (client, driver) = match (&tls_config, &gss_target) {
+        (Some(_), Some(_)) => return Err(selection_error(kerberos::transport::FAILURE)),
+        (None, Some(target)) => {
+            let socket = kerberos::transport::protect(socket, target.clone())
+                .await
+                .map_err(|_| selection_error(kerberos::transport::FAILURE))?;
+            let (client, connection) = config
+                .connect_raw(Observed::gss(socket, wire.clone()), NoTls)
+                .await
+                .map_err(startup_error)?;
+            (client, spawn_driver(connection, notices, reported.clone()))
+        }
+        (Some(tls_config), None) => {
+            let socket = Observed::socket(socket, wire.clone());
             let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(tls_config));
             let Ok(connector) = MakeTlsConnect::<Observed<Socket>>::make_tls_connect(
                 &mut make,
@@ -491,9 +509,9 @@ async fn authenticate_once(
                 .map_err(startup_error)?;
             (client, spawn_driver(connection, notices, reported.clone()))
         }
-        None => {
+        (None, None) => {
             let (client, connection) = config
-                .connect_raw(socket, NoTls)
+                .connect_raw(Observed::socket(socket, wire.clone()), NoTls)
                 .await
                 .map_err(startup_error)?;
             (client, spawn_driver(connection, notices, reported.clone()))
@@ -504,6 +522,7 @@ async fn authenticate_once(
         token: client.cancel_token(),
         peer,
         server_name: selected.tls.server_name.clone(),
+        gss_target,
     };
     Ok(DedicatedConnection {
         client: Arc::new(client),
@@ -710,13 +729,20 @@ pub(crate) async fn cancel(cancel: CancelHandle, tls: TlsConfig) -> bool {
             Peer::Tcp(addr) => TcpStream::connect(addr).await.ok()?,
             #[cfg(unix)]
             Peer::Unix(peer) => {
-                if tls.is_some() {
+                if tls.is_some() || cancel.gss_target.is_some() {
                     return None;
                 }
                 let stream = peer.reconnect().await.ok()?;
                 return cancel.token.cancel_query_raw(stream, NoTls).await.ok();
             }
         };
+        if let Some(target) = cancel.gss_target {
+            if tls.is_some() {
+                return None;
+            }
+            let protected = kerberos::transport::protect(socket, target).await.ok()?;
+            return cancel.token.cancel_query_raw(protected, NoTls).await.ok();
+        }
         match tls {
             Some(config) => {
                 let mut make = MakeRustlsConnect::new(rustls::ClientConfig::clone(&config));
