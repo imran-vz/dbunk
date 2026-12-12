@@ -1,11 +1,14 @@
-//! JSON and sample edits use the same bounded field, review and apply controls as
+//! JSON and module edits use the same bounded field, review and apply controls as
 //! grid changes. Keep replacement data out of the console and its history.
 use super::*;
 use crate::bounded_field::Field;
-use dbunk_lib::backend::{RedisJsonDocument, RedisJsonReview, RedisSampleReview};
+use dbunk_lib::backend::{
+    RedisJsonDocument, RedisJsonReview, RedisModuleEdit, RedisModuleReview, RedisSampleReview,
+};
 
 enum Target {
     Json,
+    Module(RedisModuleEdit),
     Sample {
         index: usize,
         timestamp: i64,
@@ -15,6 +18,7 @@ enum Target {
 
 enum Review {
     Json(RedisJsonReview),
+    Module(RedisModuleReview),
     Sample(RedisSampleReview),
 }
 
@@ -23,19 +27,121 @@ impl Review {
         match self {
             Self::Json(review) => review.replacement().to_owned(),
             Self::Sample(review) => review.command(),
+            Self::Module(review) => review.command(),
         }
     }
 }
 
 pub(super) struct Draft {
     input: Entity<Field>,
+    extra: Option<(&'static str, Entity<Field>)>,
     target: Target,
     review: Option<Review>,
     busy: bool,
     error: Option<String>,
 }
 
+pub(super) fn module_action(kind: RedisModuleEdit) -> &'static str {
+    match kind {
+        RedisModuleEdit::Bloom | RedisModuleEdit::Cuckoo => "Add item",
+        RedisModuleEdit::CountMin => "Increment count",
+        RedisModuleEdit::TopK => "Increment ranked item",
+        RedisModuleEdit::TDigest => "Add observation",
+        RedisModuleEdit::TimeSeries => "Append sample",
+    }
+}
+
+enum ModuleInput {
+    Item { value: String, amount: Option<u32> },
+    Append { value: String, timestamp: i64 },
+}
+
+impl Draft {
+    fn set_readonly(&self, readonly: bool, cx: &mut Context<RedisWorkspace>) {
+        self.input.update(cx, |f, cx| f.set_readonly(readonly, cx));
+        if let Some((_, field)) = &self.extra {
+            field.update(cx, |f, cx| f.set_readonly(readonly, cx));
+        }
+    }
+
+    fn module_values(&self, kind: RedisModuleEdit, cx: &App) -> Result<ModuleInput, &'static str> {
+        let value = self.input.read(cx).value(cx)?;
+        let extra = self
+            .extra
+            .as_ref()
+            .map(|(_, f)| f.read(cx).value(cx))
+            .transpose()?;
+        match kind {
+            RedisModuleEdit::CountMin => {
+                let amount = extra
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("Enter a positive increment")?;
+                Ok(ModuleInput::Item {
+                    value,
+                    amount: Some(amount),
+                })
+            }
+            RedisModuleEdit::TimeSeries => {
+                let timestamp = extra
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("Enter a timestamp in milliseconds")?;
+                Ok(ModuleInput::Append { value, timestamp })
+            }
+            _ => Ok(ModuleInput::Item {
+                value,
+                amount: None,
+            }),
+        }
+    }
+}
+
 impl RedisWorkspace {
+    pub(super) fn edit_module(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        if tab.edit.is_some()
+            || tab.generation != self.generation
+            || self.policy.is_none_or(|policy| policy.read_only)
+        {
+            return;
+        }
+        let KeyState::Loaded(inspection) = &tab.state else {
+            return;
+        };
+        let Some(kind) = inspection.module_edit() else {
+            return;
+        };
+        let (label, limit) = match kind {
+            RedisModuleEdit::TimeSeries => ("Sample value", 128),
+            RedisModuleEdit::TDigest => ("Observation", 128),
+            RedisModuleEdit::TopK => ("Ranked item", 4096),
+            _ => ("Item", 4096),
+        };
+        let input = cx.new(|cx| Field::new(label, limit, false, String::new(), window, cx));
+        let extra = match kind {
+            RedisModuleEdit::CountMin => Some(("Increment", "1", 7)),
+            RedisModuleEdit::TimeSeries => Some(("Timestamp (ms)", "", 16)),
+            _ => None,
+        }
+        .map(|(label, initial, limit)| {
+            (
+                label,
+                cx.new(|cx| Field::new(label, limit, false, initial.into(), window, cx)),
+            )
+        });
+        window.focus(&input.focus_handle(cx), cx);
+        tab.edit = Some(Draft {
+            target: Target::Module(kind),
+            input,
+            extra,
+            review: None,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
     pub(super) fn edit_json(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.keys.iter_mut().find(|tab| tab.id == id) else {
             return;
@@ -70,6 +176,7 @@ impl RedisWorkspace {
         tab.edit = Some(Draft {
             target: Target::Json,
             input,
+            extra: None,
             review: None,
             busy: false,
             error: None,
@@ -113,6 +220,7 @@ impl RedisWorkspace {
                 original: original.to_owned(),
             },
             input,
+            extra: None,
             review: None,
             busy: false,
             error: None,
@@ -141,7 +249,58 @@ impl RedisWorkspace {
             || edit
                 .input
                 .update(cx, |field, cx| field.composing(window, cx))
+            || edit
+                .extra
+                .as_ref()
+                .is_some_and(|(_, f)| f.update(cx, |field, cx| field.composing(window, cx)))
         {
+            return;
+        }
+        if let Target::Module(kind) = &edit.target {
+            let input = match edit.module_values(*kind, cx) {
+                Ok(values) => values,
+                Err(reason) => {
+                    edit.error = Some(reason.into());
+                    cx.notify();
+                    return;
+                }
+            };
+            edit.set_readonly(true, cx);
+            edit.busy = true;
+            edit.error = None;
+            let inspection = inspection.clone();
+            self.spawn(
+                cx,
+                move |session| async move {
+                    match input {
+                        ModuleInput::Append { value, timestamp } => {
+                            session.review_append(&inspection, timestamp, value).await
+                        }
+                        ModuleInput::Item { value, amount } => {
+                            session.review_module(&inspection, value, amount).await
+                        }
+                    }
+                },
+                move |this, result, cx| {
+                    let Some(edit) = this
+                        .keys
+                        .iter_mut()
+                        .find(|tab| tab.id == id)
+                        .and_then(|tab| tab.edit.as_mut())
+                    else {
+                        return;
+                    };
+                    edit.busy = false;
+                    match result {
+                        Ok(review) => edit.review = Some(Review::Module(review)),
+                        Err(error) => {
+                            edit.set_readonly(false, cx);
+                            edit.error = Some(error.to_string());
+                        }
+                    }
+                },
+            );
+            cx.notify();
             return;
         }
         let result = edit
@@ -163,8 +322,7 @@ impl RedisWorkspace {
             });
         match result {
             Ok(review) => {
-                edit.input
-                    .update(cx, |field, cx| field.set_readonly(true, cx));
+                edit.set_readonly(true, cx);
                 edit.review = Some(review);
                 edit.error = None;
             }
@@ -195,6 +353,7 @@ impl RedisWorkspace {
             move |session| async move {
                 match review {
                     Review::Json(review) => session.apply_json(review).await,
+                    Review::Module(review) => session.apply_module(review).await,
                     Review::Sample(review) => session.apply_sample(review).await,
                 }
             },
@@ -220,8 +379,7 @@ impl RedisWorkspace {
                         if let Some(edit) = &mut tab.edit {
                             edit.busy = false;
                             edit.error = Some(error.to_string());
-                            edit.input
-                                .update(cx, |field, cx| field.set_readonly(false, cx));
+                            edit.set_readonly(false, cx);
                         }
                     }
                 }
@@ -232,6 +390,27 @@ impl RedisWorkspace {
 
     pub(super) fn edit_controls(&self, id: u64, edit: &Draft, cx: &Context<Self>) -> gpui::Div {
         let (title, review_label, height) = match &edit.target {
+            Target::Module(kind) => {
+                let title = if edit.busy {
+                    "Working…".to_owned()
+                } else if let Some(Review::Module(review)) = &edit.review {
+                    match review.count() {
+                        Some(count) => format!("Current estimate {count} · Keep expiry"),
+                        None => "Keep current expiry".to_owned(),
+                    }
+                } else {
+                    match kind {
+                        RedisModuleEdit::Bloom | RedisModuleEdit::Cuckoo => "New item",
+                        RedisModuleEdit::CountMin => "Item",
+                        RedisModuleEdit::TopK => "Ranked item",
+                        RedisModuleEdit::TDigest => "Observation",
+                        RedisModuleEdit::TimeSeries => "Sample value",
+                    }
+                    .to_owned()
+                };
+                (title, "Review change", style::FIELD)
+            }
+
             Target::Json => (
                 if edit.busy {
                     "Applying JSON.SET…"
@@ -288,8 +467,7 @@ impl RedisWorkspace {
                                 && !edit.busy
                             {
                                 edit.review = None;
-                                edit.input
-                                    .update(cx, |field, cx| field.set_readonly(false, cx));
+                                edit.set_readonly(false, cx);
                                 window.focus(&edit.input.focus_handle(cx), cx);
                                 cx.notify();
                             }
@@ -324,6 +502,17 @@ impl RedisWorkspace {
                     .font_family(style::MONO)
                     .child(edit.input.clone()),
             );
+            if let Some((label, field)) = &edit.extra {
+                body = body.child(
+                    ui::toolbar().child(*label).child(
+                        ui::field()
+                            .h(px(style::FIELD))
+                            .flex_1()
+                            .font_family(style::MONO)
+                            .child(field.clone()),
+                    ),
+                );
+            }
         }
         body.child(bar)
             .when_some(edit.error.as_ref(), |body, error| {

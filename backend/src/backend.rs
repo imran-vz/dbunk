@@ -117,9 +117,9 @@ pub use development::{
 };
 pub use development::{
     RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
-    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisSampleReview,
-    RedisScanPage, RedisSession, RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS,
-    REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
+    RedisKeyInspection, RedisKeyValue, RedisModuleEdit, RedisModuleReview, RedisOverview,
+    RedisPolicy, RedisSampleReview, RedisScanPage, RedisSession, RedisSessionError, RedisValue,
+    REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
 };
 pub use development::{WorkspaceObjectDdl, WORKSPACE_OBJECT_DDL_MAX_BYTES};
 pub use development::{

@@ -39,6 +39,12 @@ async fn fixture(script: Vec<Exchange>) -> (RedisSession, tokio::task::JoinHandl
                 OK
             } else {
                 let (expected, reply) = script.next().expect("unexpected extra request");
+                if args
+                    .get(1)
+                    .is_some_and(|v| v == super::super::module_edit::GUARD)
+                {
+                    args[1] = "<guard>".into();
+                }
                 assert_eq!(args.join(" "), expected);
                 reply
             };
@@ -352,4 +358,116 @@ async fn sample_edits_cannot_bypass_policy_or_move_to_another_session() {
     drop(other);
     peer.await.unwrap();
     other_peer.await.unwrap();
+}
+
+const PREFLIGHT: &str = "*2\r\n$40\r\n0123456789012345678901234567890123456789\r\n:2\r\n";
+const CMS_PREFLIGHT: &str = "EVAL_RO <guard> 1 hits  2 CMS.INCRBY alice 3";
+const CMS_APPLY: &str =
+    "EVAL <guard> 1 hits 0123456789012345678901234567890123456789 2 CMS.INCRBY alice 3";
+
+fn cms_script() -> Vec<Exchange> {
+    vec![
+        ("TYPE hits", "+CMSk-TYPE\r\n"),
+        ("TTL hits", ":-1\r\n"),
+        ("OBJECT ENCODING hits", "+raw\r\n"),
+        ("CMS.INFO hits", "*2\r\n+count\r\n:2\r\n"),
+    ]
+}
+
+#[tokio::test]
+async fn module_writes_require_a_current_review_and_never_replay() {
+    for (reply, lost) in [
+        (":1\r\n", false),
+        (":0\r\n", false),
+        (":-9\r\n", true),
+        ("", true),
+    ] {
+        let mut script = cms_script();
+        script.extend([(CMS_PREFLIGHT, PREFLIGHT), (CMS_APPLY, reply)]);
+        let (session, peer) = fixture(script).await;
+        let mut inspection = session.inspect(0, "hits".into()).await.unwrap();
+        assert_eq!(inspection.module_edit(), Some(RedisModuleEdit::CountMin));
+        inspection.kind = "MBbloom--".into();
+        inspection.value = RedisKeyValue::Missing;
+        let review = session
+            .review_module(&inspection, "alice".into(), Some(3))
+            .await
+            .unwrap();
+        assert_eq!(review.command(), "CMS.INCRBY hits alice 3");
+        assert_eq!(review.count(), Some(2));
+        let result = session.apply_module(review).await;
+        assert_eq!(result.is_ok(), reply == ":1\r\n");
+        assert_eq!(matches!(result, Err(RedisSessionError::Lost(_))), lost);
+        drop(session);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn module_preflight_honors_epoch_policy_and_counter_bounds() {
+    let mut script = cms_script();
+    script.extend([(CMS_PREFLIGHT, ":-4\r\n"), (CMS_PREFLIGHT, PREFLIGHT)]);
+    let (mut session, peer) = fixture(script).await;
+    let inspected = session.inspect(0, "hits".into()).await.unwrap();
+    let (other, other_peer) = fixture(vec![]).await;
+    assert!(other
+        .review_module(&inspected, "alice".into(), Some(3))
+        .await
+        .is_err());
+    for (item, n) in [
+        ("", 1),
+        ("a\nb", 1),
+        ("alice", 0),
+        ("alice", 1_000_001),
+        ("alice", 3),
+    ] {
+        assert!(session
+            .review_module(&inspected, item.into(), Some(n))
+            .await
+            .is_err());
+    }
+    let review = session
+        .review_module(&inspected, "alice".into(), Some(3))
+        .await
+        .unwrap();
+    session.policy.read_only = true;
+    assert!(session
+        .review_module(&inspected, "alice".into(), Some(3))
+        .await
+        .is_err());
+    assert!(session.apply_module(review).await.is_err());
+    drop(other);
+    drop(session);
+    other_peer.await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn append_requires_an_explicit_later_time_and_eligible_series() {
+    let mut script = series_script();
+    let check = "EVAL_RO <guard> 1 metrics  11 TS.ADD 12 2.5 ON_DUPLICATE BLOCK";
+    script.extend([(check, ":-5\r\n"), (check, PREFLIGHT)]);
+    let (session, peer) = fixture(script).await;
+    let series = session.inspect(0, "metrics".into()).await.unwrap();
+    for time in [-1, 10, 11, i64::MAX] {
+        assert!(session
+            .review_append(&series, time, "3".into())
+            .await
+            .is_err());
+    }
+    assert!(session
+        .review_module(&series, "3".into(), None)
+        .await
+        .is_err());
+    assert!(session
+        .review_append(&series, 12, "2.5".into())
+        .await
+        .is_err());
+    let review = session
+        .review_append(&series, 12, "2.50".into())
+        .await
+        .unwrap();
+    assert_eq!(review.command(), "TS.ADD metrics 12 2.5 ON_DUPLICATE BLOCK");
+    drop(session);
+    peer.await.unwrap();
 }

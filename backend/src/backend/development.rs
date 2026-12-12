@@ -23,9 +23,9 @@ pub use connections::{
 };
 pub use connections::{
     RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
-    RedisKeyInspection, RedisKeyValue, RedisOverview, RedisPolicy, RedisSampleReview,
-    RedisScanPage, RedisSession, RedisSessionError, RedisValue, REDIS_INSPECT_ITEMS,
-    REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
+    RedisKeyInspection, RedisKeyValue, RedisModuleEdit, RedisModuleReview, RedisOverview,
+    RedisPolicy, RedisSampleReview, RedisScanPage, RedisSession, RedisSessionError, RedisValue,
+    REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
 };
 pub use settings::{DevelopmentCredentialState, DevelopmentSettings, DevelopmentStorageMode};
 pub(super) use workspace::encode_record as encode_workspace_record;

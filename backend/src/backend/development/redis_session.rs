@@ -23,6 +23,9 @@ pub use json::{RedisJsonDocument, RedisJsonReview};
 #[path = "redis_session_sample.rs"]
 mod sample;
 pub use sample::RedisSampleReview;
+#[path = "redis_session_module.rs"]
+mod module_edit;
+pub use module_edit::{RedisModuleEdit, RedisModuleReview};
 #[path = "redis_session_scatter.rs"]
 mod scatter;
 #[path = "redis_session_sentinel.rs"]
@@ -163,7 +166,7 @@ pub enum RedisKeyValue {
     Set(Vec<RedisValue>),
     SortedSet(Vec<(RedisValue, f64)>),
     Stream(Vec<(String, Vec<(RedisValue, RedisValue)>)>),
-    /// Read-only module statistics, or timestamp/value pairs newest first.
+    /// Module statistics, or timestamp/value pairs newest first.
     Module(Vec<(RedisValue, RedisValue)>),
     Json(RedisJsonDocument),
     Unsupported(String),
@@ -172,8 +175,9 @@ pub enum RedisKeyValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RedisKeyInspection {
     // The public rows are display values. Reviews bind only to this immutable
-    // database, epoch, key and sample snapshot captured on the browse lane.
+    // database, epoch, key and module snapshot captured on the browse lane.
     series: Option<std::sync::Arc<sample::Snapshot>>,
+    module: Option<std::sync::Arc<module_edit::Snapshot>>,
     pub kind: String,
     /// `-1` = no expiry, `-2` = missing.
     pub ttl_seconds: i64,
@@ -1149,6 +1153,7 @@ async fn inspect_on(
     let items = u64::from(REDIS_INSPECT_ITEMS);
     let mut budget = Budget::default();
     let mut series = None;
+    let mut module = None;
     let mut longer = metadata.element_count.is_some_and(|count| count > items);
     let value = match metadata.r#type.as_str() {
         "none" => RedisKeyValue::Missing,
@@ -1267,6 +1272,8 @@ async fn inspect_on(
                 Preview::Rows { rows, truncated } => {
                     longer = truncated;
                     let fields = bound_pairs(rows, &mut budget);
+                    module = module_edit::Snapshot::capture(epoch, db, &key, other, &fields)
+                        .map(std::sync::Arc::new);
                     if other == "TSDB-TYPE" {
                         series = sample::Snapshot::capture(epoch, db, key, &fields)
                             .map(std::sync::Arc::new);
@@ -1284,6 +1291,7 @@ async fn inspect_on(
     };
     Ok(RedisKeyInspection {
         series,
+        module,
         kind: metadata.r#type,
         ttl_seconds: metadata.ttl_seconds,
         encoding: metadata.encoding,

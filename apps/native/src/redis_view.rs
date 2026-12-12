@@ -1218,12 +1218,25 @@ impl RedisWorkspace {
                         Rc::new(redis_model::inspector_rows(inspection));
                     let count = rows.len();
                     let series = inspection.kind == "TSDB-TYPE";
-                    let editable = series
-                        && connected
+                    let can_edit = connected
                         && tab.generation == self.generation
                         && tab.edit.is_none()
                         && self.policy.is_some_and(|policy| !policy.read_only);
-                    let samples = editable.then(|| {
+                    if can_edit && let Some(kind) = inspection.module_edit() {
+                        toolbar = toolbar.child(
+                            ui::tool_button(
+                                "redis-module-add",
+                                json_edit::module_action(kind),
+                                None,
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| this.edit_module(id, window, cx),
+                            )),
+                        );
+                    }
+                    let samples = (series && can_edit).then(|| {
                         (0..count)
                             .map(|index| inspection.sample(index).map(|(time, _)| time))
                             .collect::<Vec<_>>()
