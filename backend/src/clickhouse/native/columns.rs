@@ -1,7 +1,7 @@
-//! Use klickhouse's native type grammar. Decode the wire values under an
+//! Use the server's declared native column layout. Decode the wire values under an
 //! explicit budget: readers which allocate directly from nested offsets or
 //! expand an entire low-cardinality dictionary can exceed the response cap.
-use super::{bytes, protocol, text, var, Error, Limits, Reader};
+use super::{bytes, layout::Layout, protocol, text, var, Error, Limits, Reader};
 use crate::clickhouse::bounded::{ClickHouseColumn, ClickHouseRows, ClickHouseTruncation};
 use futures_util::future::BoxFuture;
 use klickhouse::Type;
@@ -113,51 +113,93 @@ async fn scalar(input: &mut Reader<'_>, ty: &Type) -> Result<String, Error> {
     })
 }
 
-fn prefixes(ty: &Type) -> usize {
-    match ty {
-        Type::LowCardinality(_) => 1,
-        Type::Nullable(inner) | Type::Array(inner) => prefixes(inner),
-        Type::Map(key, value) => prefixes(key) + prefixes(value),
-        Type::Tuple(types) => types.iter().map(prefixes).sum(),
-        _ => 0,
+fn clock(raw: i64, scale: usize) -> String {
+    let magnitude = raw.unsigned_abs();
+    let units = 10u64.pow(scale as u32);
+    let seconds = (magnitude / units).min(3_599_999);
+    let sign = if raw < 0 { "-" } else { "" };
+    let mut out = format!(
+        "{sign}{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    );
+    if scale > 0 {
+        out.push('.');
+        out.push_str(&format!("{:0scale$}", magnitude % units));
     }
+    out
+}
+
+async fn leaf(input: &mut Reader<'_>, ty: &Layout) -> Result<String, Error> {
+    Ok(match ty {
+        Layout::Scalar(ty) => scalar(input, ty).await?,
+        Layout::Json => {
+            let len = var(input).await?;
+            // Keep the original numeric spelling, duplicate keys and order.
+            String::from_utf8(bytes(input, len).await?)
+                .map_err(|_| protocol("Invalid UTF-8 in ClickHouse JSON"))?
+        }
+        Layout::Bool => match input.read_u8().await? {
+            0 => "false".into(),
+            1 => "true".into(),
+            _ => return Err(protocol("Invalid ClickHouse Bool")),
+        },
+        Layout::Date32 => chrono::NaiveDate::from_epoch_days(input.read_i32_le().await?)
+            .ok_or_else(|| protocol("Invalid ClickHouse Date32"))?
+            .to_string(),
+        Layout::Time(None) => clock(i64::from(input.read_i32_le().await?), 0),
+        Layout::Time(Some(scale)) => clock(input.read_i64_le().await?, *scale),
+        _ => return Err(protocol("Expected a scalar ClickHouse column")),
+    })
 }
 
 fn column<'a>(
     input: &'a mut Reader<'_>,
-    ty: &'a Type,
+    ty: &'a Layout,
     count: usize,
     remaining: &'a mut usize,
+    nested: bool,
 ) -> BoxFuture<'a, Result<Cells, Error>> {
     Box::pin(async move {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if let Layout::Nullable(inner) = ty {
+            charge(remaining, count)?;
+            let nulls = bytes(input, count as u64).await?;
+            let mut cells = column(input, inner, count, remaining, nested).await?;
+            for (value, flag) in cells.iter_mut().zip(nulls) {
+                if flag != 0 {
+                    *value = None;
+                }
+            }
+            return Ok(cells);
+        }
         charge(
             remaining,
             count.saturating_mul(std::mem::size_of::<Option<String>>()),
         )?;
         let mut values = Vec::with_capacity(count);
-        if count == 0 {
-            return Ok(values);
-        }
         match ty {
-            Type::Nullable(inner) => {
-                let nulls = bytes(input, count as u64).await?;
-                let mut cells = column(input, inner, count, remaining).await?;
-                for (value, flag) in cells.iter_mut().zip(nulls) {
-                    if flag != 0 {
-                        *value = None;
-                    }
-                }
-                return Ok(cells);
+            Layout::Nothing => {
+                bytes(input, count as u64).await?;
+                values.resize(count, None);
             }
-            Type::LowCardinality(inner) => {
+            Layout::LowCardinality(inner) => {
+                let (dictionary_type, nullable) = match inner.as_ref() {
+                    Layout::Nullable(item) => (item.as_ref(), true),
+                    ty => (ty, false),
+                };
                 while values.len() < count {
                     let flags = input.read_u64_le().await?;
                     if flags & 0x100 != 0 || flags & 0x200 == 0 {
                         return Err(protocol("ClickHouse TCP requires a local dictionary"));
                     }
-                    let keys = input.read_u64_le().await?;
+                    let keys = usize::try_from(input.read_u64_le().await?)
+                        .map_err(|_| protocol("Oversized ClickHouse dictionary"))?;
                     let dictionary =
-                        column(input, inner.strip_null(), keys as usize, remaining).await?;
+                        column(input, dictionary_type, keys, remaining, nested).await?;
                     let indices = input.read_u64_le().await?;
                     if indices == 0 || indices > (count - values.len()) as u64 {
                         return Err(protocol("Invalid ClickHouse dictionary size"));
@@ -170,76 +212,141 @@ fn column<'a>(
                             3 => input.read_u64_le().await?,
                             _ => return Err(protocol("Invalid ClickHouse dictionary index type")),
                         };
-                        if inner.is_nullable() && index == 0 {
+                        if nullable && index == 0 {
                             values.push(None);
                             continue;
                         }
-                        let value = dictionary
-                            .get(index as usize)
+                        let value = usize::try_from(index)
+                            .ok()
+                            .and_then(|index| dictionary.get(index))
                             .ok_or_else(|| protocol("Invalid ClickHouse dictionary index"))?;
                         charge(remaining, value.as_ref().map_or(0, String::len))?;
                         values.push(value.clone());
                     }
                 }
             }
-            Type::Array(inner) | Type::Map(inner, _) => {
+            Layout::Array(inner) | Layout::Map(inner, _) => {
+                charge(
+                    remaining,
+                    count.saturating_mul(std::mem::size_of::<std::ops::Range<usize>>()),
+                )?;
                 let mut offsets = Vec::with_capacity(count);
                 let mut total = 0;
                 for _ in 0..count {
-                    let end = input.read_u64_le().await? as usize;
+                    let end = usize::try_from(input.read_u64_le().await?)
+                        .map_err(|_| protocol("Oversized ClickHouse array"))?;
                     if end < total {
                         return Err(protocol("Invalid ClickHouse array offsets"));
                     }
                     offsets.push(total..end);
                     total = end;
                 }
-                let items = column(input, inner, total, remaining).await?;
-                let mapped = if let Type::Map(_, value) = ty {
-                    Some(column(input, value, total, remaining).await?)
+                let items = column(input, inner, total, remaining, true).await?;
+                let mapped = if let Layout::Map(_, value) = ty {
+                    Some((
+                        value.quoted(),
+                        column(input, value, total, remaining, true).await?,
+                    ))
                 } else {
                     None
                 };
                 for range in offsets {
+                    charge(
+                        remaining,
+                        2 + range
+                            .len()
+                            .saturating_mul(if mapped.is_some() { 2 } else { 1 }),
+                    )?;
                     let mut text = String::from(if mapped.is_some() { "{" } else { "[" });
                     for (i, index) in range.enumerate() {
                         if i > 0 {
                             text.push(',');
                         }
-                        if let Some(mapped) = &mapped {
-                            append(&mut text, &items[index], &Type::String)?;
+                        if let Some((quote, fields)) = &mapped {
+                            append(&mut text, &items[index], true, remaining)?;
                             text.push(':');
-                            append(&mut text, &mapped[index], ty.unwrap_map().1)?;
+                            append(&mut text, &fields[index], *quote, remaining)?;
                         } else {
-                            append(&mut text, &items[index], inner)?;
+                            append(&mut text, &items[index], inner.quoted(), remaining)?;
                         }
                     }
                     text.push(if mapped.is_some() { '}' } else { ']' });
-                    charge(remaining, text.len())?;
                     values.push(Some(text));
                 }
             }
-            Type::Tuple(types) => {
-                let mut tuples = vec!["(".to_owned(); count];
-                for (index, ty) in types.iter().enumerate() {
-                    let fields = column(input, ty, count, remaining).await?;
-                    for (tuple, field) in tuples.iter_mut().zip(fields) {
+            Layout::Tuple(fields) => {
+                if fields.is_empty() {
+                    bytes(input, count as u64).await?;
+                }
+                let named = fields.first().is_some_and(|(name, _)| name.is_some());
+                charge(remaining, count.saturating_mul(2 + fields.len()))?;
+                values.resize_with(count, || Some(if named { "{" } else { "(" }.to_owned()));
+                for (index, (name, field)) in fields.iter().enumerate() {
+                    let key = name
+                        .as_deref()
+                        .map(|name| {
+                            serde_json::to_string(name)
+                                .map_err(|_| protocol("Invalid ClickHouse tuple key"))
+                        })
+                        .transpose()?;
+                    if let Some(key) = &key {
+                        charge(remaining, (key.len() + 1).saturating_mul(count))?;
+                    }
+                    let cells = column(input, field, count, remaining, true).await?;
+                    for (out, value) in values.iter_mut().flatten().zip(cells) {
                         if index > 0 {
-                            tuple.push(',');
+                            out.push(',');
                         }
-                        append(tuple, &field, ty)?;
+                        if let Some(key) = &key {
+                            out.push_str(key);
+                            out.push(':');
+                        }
+                        append(out, &value, field.quoted(), remaining)?;
                     }
                 }
-                for mut tuple in tuples {
-                    tuple.push(')');
-                    charge(remaining, tuple.len())?;
-                    values.push(Some(tuple));
+                for tuple in values.iter_mut().flatten() {
+                    tuple.push(if named { '}' } else { ')' });
+                }
+            }
+            Layout::Variant(types) => {
+                charge(remaining, count)?;
+                let tags = bytes(input, count as u64).await?;
+                let mut sizes = vec![0usize; types.len()];
+                for &tag in &tags {
+                    if tag != 255 {
+                        *sizes.get_mut(usize::from(tag)).ok_or_else(|| {
+                            protocol("ClickHouse variant discriminator out of range")
+                        })? += 1;
+                    }
+                }
+                // Each alternative is one dense, independently typed stream.
+                let mut streams = Vec::with_capacity(types.len());
+                for (item, n) in types.iter().zip(sizes) {
+                    streams.push(column(input, item, n, remaining, nested).await?.into_iter());
+                }
+                for tag in tags {
+                    if tag == 255 {
+                        values.push(None);
+                        continue;
+                    }
+                    let index = usize::from(tag);
+                    let item = streams[index]
+                        .next()
+                        .ok_or_else(|| protocol("Incomplete ClickHouse variant data"))?;
+                    if nested && types[index].quoted() {
+                        let mut quoted = String::new();
+                        append(&mut quoted, &item, true, remaining)?;
+                        values.push(Some(quoted));
+                    } else {
+                        values.push(item);
+                    }
                 }
             }
             _ => {
                 for _ in 0..count {
-                    let value = scalar(input, ty).await?;
-                    charge(remaining, value.len())?;
-                    values.push(Some(value));
+                    let text = leaf(input, ty).await?;
+                    charge(remaining, text.len())?;
+                    values.push(Some(text));
                 }
             }
         }
@@ -247,25 +354,33 @@ fn column<'a>(
     })
 }
 
-fn append(output: &mut String, value: &Option<String>, ty: &Type) -> Result<(), Error> {
+fn append(
+    out: &mut String,
+    value: &Option<String>,
+    quoted: bool,
+    remaining: &mut usize,
+) -> Result<(), Error> {
     let Some(value) = value else {
-        output.push_str("null");
+        charge(remaining, 4)?;
+        out.push_str("null");
         return Ok(());
     };
-    match ty.strip_low_cardinality().strip_null() {
-        Type::String
-        | Type::FixedString(_)
-        | Type::Enum8(_)
-        | Type::Enum16(_)
-        | Type::Date
-        | Type::DateTime(_)
-        | Type::DateTime64(_, _)
-        | Type::Uuid
-        | Type::Ipv4
-        | Type::Ipv6 => output.push_str(
+    if quoted {
+        // Account for JSON expansion before allocation, including controls.
+        let len = value.bytes().fold(2usize, |n, b| {
+            n + match b {
+                b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+                0..=31 => 6,
+                _ => 1,
+            }
+        });
+        charge(remaining, len)?;
+        out.push_str(
             &serde_json::to_string(value).map_err(|_| protocol("Invalid ClickHouse string"))?,
-        ),
-        _ => output.push_str(value),
+        );
+    } else {
+        charge(remaining, value.len())?;
+        out.push_str(value);
     }
     Ok(())
 }
@@ -275,6 +390,7 @@ pub(super) async fn read(
     rows: &mut ClickHouseRows,
     limits: Limits,
     remaining: &mut usize,
+    zone: Option<klickhouse::Tz>,
 ) -> Result<(), Error> {
     // BlockInfo is a terminated set of tagged fields at this revision.
     loop {
@@ -308,17 +424,7 @@ pub(super) async fn read(
     for index in 0..width {
         let name = text(input).await?;
         let type_name = text(input).await?;
-        if type_name.len() > 4096 || type_name.matches('(').count() > 64 {
-            return Err(protocol("Oversized ClickHouse type description"));
-        }
-        let date32 = type_name == "Date32";
-        let ty = if date32 {
-            Type::Int32
-        } else {
-            std::panic::catch_unwind(|| type_name.parse::<Type>())
-                .map_err(|_| protocol("Invalid ClickHouse type description"))?
-                .map_err(|_| protocol("Unsupported ClickHouse type. Cast to String or use HTTP"))?
-        };
+        let ty = Layout::parse(&type_name, zone)?;
         let spec = ClickHouseColumn { name, type_name };
         if initial {
             charge(
@@ -332,23 +438,19 @@ pub(super) async fn read(
         if count == 0 {
             continue;
         }
-        for _ in 0..prefixes(&ty) {
-            if input.read_u64_le().await? != 1 {
-                return Err(protocol("Invalid dictionary version"));
+        let mut prefixes = Vec::new();
+        ty.prefixes(&mut prefixes);
+        for expected in prefixes {
+            if input.read_u64_le().await? != expected {
+                return Err(protocol(if matches!(ty, Layout::Json) {
+                    "ClickHouse TCP JSON requires output_format_native_write_json_as_string = 1. Use HTTP for other JSON encodings"
+                } else {
+                    "Unsupported ClickHouse serialization prefix"
+                }));
             }
         }
-        let cells = column(input, &ty, count, remaining).await?;
-        for (row, mut value) in rows.rows[start..].iter_mut().zip(cells) {
-            if date32 {
-                value = Some(
-                    value
-                        .as_deref()
-                        .and_then(|n| n.parse().ok())
-                        .and_then(chrono::NaiveDate::from_epoch_days)
-                        .ok_or_else(|| protocol("Invalid ClickHouse date"))?
-                        .to_string(),
-                );
-            }
+        let cells = column(input, &ty, count, remaining, false).await?;
+        for (row, value) in rows.rows[start..].iter_mut().zip(cells) {
             row.push(value);
         }
     }

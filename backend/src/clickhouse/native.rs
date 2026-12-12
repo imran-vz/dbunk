@@ -4,6 +4,7 @@
 //! or distinguish EndOfStream from a dropped response channel.
 mod columns;
 mod insert;
+mod layout;
 
 use super::bounded::{
     ClickHouseError as Error, ClickHouseErrorKind as Kind, ClickHouseRows, Limits,
@@ -16,7 +17,10 @@ const REVISION: u64 = 54429;
 const MAX_FIELD: usize = 65536;
 trait Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Stream for T {}
-pub(super) struct Socket(BufReader<Box<dyn Stream>>);
+pub(super) struct Socket {
+    stream: BufReader<Box<dyn Stream>>,
+    zone: Option<klickhouse::Tz>,
+}
 type Reader<'a> = Take<&'a mut BufReader<Box<dyn Stream>>>;
 
 fn protocol(message: &str) -> Error {
@@ -136,7 +140,10 @@ pub(super) async fn connect(ch: &ClickHouseStoredConnection) -> Result<Socket, E
         ),
         None => Box::new(stream),
     };
-    let mut socket = Socket(BufReader::new(stream));
+    let mut socket = Socket {
+        stream: BufReader::new(stream),
+        zone: None,
+    };
     hello(&mut socket, ch).await?;
     Ok(socket)
 }
@@ -159,9 +166,9 @@ async fn hello(socket: &mut Socket, ch: &ClickHouseStoredConnection) -> Result<(
         },
     );
     put_text(&mut request, &ch.password);
-    socket.0.write_all(&request).await?;
-    socket.0.flush().await?;
-    let mut input = (&mut socket.0).take(256 * 1024);
+    socket.stream.write_all(&request).await?;
+    socket.stream.flush().await?;
+    let mut input = (&mut socket.stream).take(256 * 1024);
     match var(&mut input).await? {
         0 => {}
         2 => return Err(exception(&mut input).await?),
@@ -175,7 +182,7 @@ async fn hello(socket: &mut Socket, ch: &ClickHouseStoredConnection) -> Result<(
             "ClickHouse TCP requires protocol revision 54429 or newer",
         ));
     }
-    let _timezone = text(&mut input).await?;
+    socket.zone = text(&mut input).await?.parse().ok();
     let _display = text(&mut input).await?;
     let _patch = var(&mut input).await?;
     Ok(())
@@ -244,17 +251,27 @@ pub(super) async fn query(
     limits: Limits,
     user: bool,
 ) -> Result<ClickHouseRows, Error> {
+    let mut zone = socket.zone;
+    if user {
+        for (key, value) in super::settings::parse(ch.options.clickhouse_settings.as_deref())
+            .map_err(Error::refused)?
+        {
+            if key == "session_timezone" {
+                zone = value.parse().ok();
+            }
+        }
+    }
     let request = request(ch, sql, id.unwrap_or_default(), user)?;
-    socket.0.write_all(&request).await?;
-    socket.0.flush().await?;
-    let mut input = (&mut socket.0).take(limits.max_bytes as u64);
+    socket.stream.write_all(&request).await?;
+    socket.stream.flush().await?;
+    let mut input = (&mut socket.stream).take(limits.max_bytes as u64);
     let mut result = ClickHouseRows::default();
     let mut remaining = limits.max_bytes;
     loop {
         match var(&mut input).await? {
             1 => {
                 let _table = text(&mut input).await?;
-                columns::read(&mut input, &mut result, limits, &mut remaining).await?;
+                columns::read(&mut input, &mut result, limits, &mut remaining, zone).await?;
                 if result.truncated.is_some() {
                     return Ok(result);
                 }
@@ -267,6 +284,7 @@ pub(super) async fn query(
                     &mut ClickHouseRows::default(),
                     limits,
                     &mut remaining,
+                    zone,
                 )
                 .await?;
             }
@@ -327,7 +345,10 @@ mod tests {
 
     async fn response(mut reply: Vec<u8>) -> Result<ClickHouseRows, Error> {
         let (client, mut server) = tokio::io::duplex(4096);
-        let mut socket = Socket(BufReader::new(Box::new(client)));
+        let mut socket = Socket {
+            stream: BufReader::new(Box::new(client)),
+            zone: None,
+        };
         let mut greeting = vec![0];
         put_text(&mut greeting, "ClickHouse");
         greeting.extend([24, 3]);
@@ -399,6 +420,158 @@ mod tests {
         put_text(&mut reply, "Array(String)");
         reply.extend(u64::MAX.to_le_bytes());
         assert_eq!(response(reply).await.unwrap_err().kind, Kind::Protocol);
+    }
+
+    fn field(reply: &mut Vec<u8>, name: &str, ty: &str) {
+        put_text(reply, name);
+        put_text(reply, ty);
+    }
+
+    #[tokio::test]
+    async fn nested_aliases_and_named_tuple_columns_use_column_major_streams() {
+        let mut reply = vec![1, 0, 0, 5, 2];
+        field(
+            &mut reply,
+            "record",
+            "Tuple(id UInt8, \x60a,b\x60 Nullable(String), active Bool)",
+        );
+        reply.extend([1, 2, 0, 1]);
+        put_text(&mut reply, "雪");
+        put_text(&mut reply, "");
+        reply.extend([1, 0]);
+        field(&mut reply, "point", "Point");
+        for coordinate in [1.0f64, 3.0, 2.0, 4.0] {
+            reply.extend(coordinate.to_le_bytes());
+        }
+        field(
+            &mut reply,
+            "history",
+            "Nested(day Date32, n SimpleAggregateFunction(sum, UInt64))",
+        );
+        reply.extend(2u64.to_le_bytes());
+        reply.extend(2u64.to_le_bytes());
+        reply.extend((-1i32).to_le_bytes());
+        reply.extend(0i32.to_le_bytes());
+        reply.extend(1u64.to_le_bytes());
+        reply.extend(2u64.to_le_bytes());
+        field(&mut reply, "duration", "Time64(3)");
+        reply.extend((-1i64).to_le_bytes());
+        reply.extend(90_061_003i64.to_le_bytes());
+        field(&mut reply, "absent", "Nullable(Nothing)");
+        reply.extend([1, 1, b'0', b'0', 5]);
+        let result = response(reply).await.unwrap();
+        assert_eq!(
+            result.rows[0],
+            [
+                Some(r#"{"id":1,"a,b":"雪","active":true}"#.into()),
+                Some("(1,2)".into()),
+                Some(r#"[{"day":"1969-12-31","n":1},{"day":"1970-01-01","n":2}]"#.into()),
+                Some("-00:00:00.001".into()),
+                None,
+            ]
+        );
+        assert_eq!(
+            result.rows[1],
+            [
+                Some(r#"{"id":2,"a,b":null,"active":false}"#.into()),
+                Some("(3,4)".into()),
+                Some("[]".into()),
+                Some("25:01:01.003".into()),
+                None,
+            ]
+        );
+        assert_eq!(result.columns[1].type_name, "Point");
+    }
+
+    #[tokio::test]
+    async fn variant_streams_reassemble_by_tag_and_keep_nested_text_quoted() {
+        let mut reply = vec![1, 0, 0, 2, 3];
+        field(&mut reply, "value", "Variant(String, UInt64)");
+        reply.extend(0u64.to_le_bytes());
+        reply.extend([1, 0, 255]);
+        put_text(&mut reply, "hi");
+        reply.extend(u64::MAX.to_le_bytes());
+        field(&mut reply, "mixed", "Array(Variant(String, UInt8))");
+        reply.extend(0u64.to_le_bytes());
+        for end in [1u64, 1, 4] {
+            reply.extend(end.to_le_bytes());
+        }
+        reply.extend([0, 1, 255, 0]);
+        put_text(&mut reply, "red");
+        put_text(&mut reply, "blue");
+        reply.extend([7, 5]);
+        let rows = response(reply).await.unwrap().rows;
+        assert_eq!(
+            rows[0],
+            [Some(u64::MAX.to_string()), Some(r#"["red"]"#.into())]
+        );
+        assert_eq!(rows[1], [Some("hi".into()), Some("[]".into())]);
+        assert_eq!(rows[2], [None, Some(r#"[7,null,"blue"]"#.into())]);
+    }
+
+    #[tokio::test]
+    async fn invalid_variant_framing_and_ambiguous_type_names_fail_closed() {
+        for (ty, data) in [
+            ("Variant(String, UInt64)", [0, 0, 0, 0, 0, 0, 0, 0, 2]),
+            ("Variant(String, UInt64)", [1, 0, 0, 0, 0, 0, 0, 0, 1]),
+            ("Tuple(a String, a String)", [0; 9]),
+            ("Tuple(a UInt8, String)", [0; 9]),
+            ("Time64(10)", [0; 9]),
+            ("Bool", [2; 9]),
+        ] {
+            let mut reply = vec![1, 0, 0, 1, 1];
+            field(&mut reply, "bad", ty);
+            reply.extend(data);
+            reply.push(5);
+            assert_eq!(response(reply).await.unwrap_err().kind, Kind::Protocol);
+        }
+    }
+
+    #[tokio::test]
+    async fn expanding_names_and_escaped_cells_cannot_exceed_the_decode_budget() {
+        let mut reply = vec![1, 0, 0, 1, 10];
+        let ty = format!("Tuple({} UInt8)", "x".repeat(500));
+        field(&mut reply, "wide", &ty);
+        reply.extend([0; 10]);
+        reply.push(5);
+        assert_eq!(response(reply).await.unwrap_err().kind, Kind::Protocol);
+        let mut reply = vec![1, 0, 0, 1, 1];
+        field(&mut reply, "escaped", "Array(String)");
+        reply.extend(1u64.to_le_bytes());
+        put_text(&mut reply, &"\0".repeat(1000));
+        reply.push(5);
+        assert_eq!(response(reply).await.unwrap_err().kind, Kind::Protocol);
+    }
+
+    #[tokio::test]
+    async fn native_json_reads_only_the_explicit_string_encoding_and_keeps_exact_numbers() {
+        let mut reply = vec![1, 0, 0, 2, 1];
+        field(&mut reply, "document", "JSON");
+        reply.extend(1u64.to_le_bytes());
+        let document = r#"{"id":123456789012345678901234567890,"b":false,"nested":[1.200]}"#;
+        put_text(&mut reply, document);
+        field(&mut reply, "objects", "Array(JSON(a UInt64))");
+        reply.extend(1u64.to_le_bytes());
+        reply.extend(2u64.to_le_bytes());
+        put_text(&mut reply, r#"{"a":2}"#);
+        put_text(&mut reply, r#"{"a":4}"#);
+        reply.push(5);
+        let rows = response(reply).await.unwrap();
+        assert_eq!(
+            rows.rows[0],
+            [Some(document.into()), Some(r#"[{"a":2},{"a":4}]"#.into())]
+        );
+        for unsupported in [0u64, 2, 3, 4] {
+            let mut reply = vec![1, 0, 0, 1, 1];
+            field(&mut reply, "document", "JSON");
+            reply.extend(unsupported.to_le_bytes());
+            reply.push(5);
+            let error = response(reply).await.unwrap_err();
+            assert_eq!(error.kind, Kind::Protocol);
+            assert!(error
+                .message
+                .contains("output_format_native_write_json_as_string"));
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ enum Shape {
     Text,
     Number(Width),
     Array(Box<Shape>),
+    Map(Box<Shape>, Box<Shape>),
     Tuple(Vec<Shape>),
 }
 
@@ -25,6 +26,7 @@ enum Value<'a> {
     Text(&'a str),
     Number(String),
     Array(Vec<Self>),
+    Map(Vec<(Self, Self)>),
     Tuple(Vec<Self>),
 }
 
@@ -100,10 +102,46 @@ fn value<'a>(tokens: &mut &'a [Token], shape: &mut Shape, depth: usize) -> Parse
     if word(first, "null") {
         match shape {
             Shape::Unknown => *shape = Shape::Null,
-            Shape::Tuple(_) | Shape::Array(_) => return Err(SHAPE),
+            Shape::Tuple(_) | Shape::Array(_) | Shape::Map(..) => return Err(SHAPE),
             _ => {}
         }
         return Ok(Value::Null);
+    }
+    if matches!(first, Token::LBrace) || word(first, "map") {
+        let (separator, end) = if matches!(first, Token::LBrace) {
+            (Token::Colon, Token::RBrace)
+        } else if take(tokens, Token::LParen) {
+            (Token::Comma, Token::RParen)
+        } else {
+            return Err(UNSUPPORTED);
+        };
+        if matches!(shape, Shape::Unknown) {
+            *shape = Shape::Map(Box::default(), Box::default());
+        }
+        let Shape::Map(keys, values) = shape else {
+            return Err(SHAPE);
+        };
+        // Preserve ordering and duplicate keys. ClickHouse maps are ordered
+        // sequences of pairs, not dictionaries with a last-write-wins rule.
+        let mut pairs = Vec::new();
+        if tokens.first() != Some(&end) {
+            loop {
+                let key = value(tokens, keys, depth + 1)?;
+                if !matches!(key, Value::Text(_) | Value::Number(_) | Value::Bool(_))
+                    || !take(tokens, separator.clone())
+                {
+                    return Err(SHAPE);
+                }
+                pairs.push((key, value(tokens, values, depth + 1)?));
+                if !take(tokens, Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if !take(tokens, end) {
+            return Err(UNSUPPORTED);
+        }
+        return Ok(Value::Map(pairs));
     }
     if matches!(first, Token::LBracket) || word(first, "array") {
         let end = if matches!(first, Token::LBracket) {
@@ -221,6 +259,18 @@ fn render(out: &mut String, value: &Value<'_>, shape: &Shape) -> Parsed<()> {
                 render(out, item, element)?;
             }
             out.push(']');
+        }
+        (Value::Map(pairs), Shape::Map(keys, values)) => {
+            out.push_str("map(");
+            for (i, (key, value)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                render(out, key, keys)?;
+                out.push(',');
+                render(out, value, values)?;
+            }
+            out.push(')');
         }
         (Value::Tuple(fields), Shape::Tuple(columns)) => render_tuple(out, fields, columns)?,
         _ => return Err(SHAPE),

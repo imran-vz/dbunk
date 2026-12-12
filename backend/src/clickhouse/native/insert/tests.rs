@@ -95,3 +95,31 @@ fn refuses_excess_scale_across_values_and_limits_recursion_and_output_size() {
     assert!(sql.len() < MAX_BYTES);
     assert!(prepare(&sql).is_err());
 }
+
+#[test]
+fn map_literals_keep_key_order_and_exact_nested_values() {
+    let lowered =
+        prepare("INSERT INTO db.t VALUES (map('x',[1.2],'x',[2])),({'y':[0.004]}),({})").unwrap();
+    assert!(lowered.contains("map('x',[toDecimal32('1.2',3)],'x',[toDecimal32('2',3)])"));
+    assert!(lowered.contains("map('y',[toDecimal32('0.004',3)])"));
+    assert!(lowered.contains("tuple(map())"));
+    let nested = prepare("INSERT INTO t FORMAT Values\n([{'a':map(1,'hi')}])").unwrap();
+    assert!(nested.contains("[map('a',map(1,'hi'))]"));
+    for bad in [
+        "map('a')",
+        "map(NULL,1)",
+        "map('a',1,2,3)",
+        "map('a',now())",
+        "{'a':1,'b'}",
+        "{'a':1,'b':'x'}",
+        "{'a',1}",
+        "{1:1,}",
+        "map([1],2)",
+        "map('x',1); SELECT 1",
+    ] {
+        assert!(
+            prepare(&format!("INSERT INTO t VALUES ({bad})")).is_err(),
+            "{bad}"
+        );
+    }
+}
