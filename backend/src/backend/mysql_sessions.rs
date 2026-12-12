@@ -815,6 +815,11 @@ async fn connect_options(
         .no_engine_substitution(false)
         .statement_cache_capacity(32);
     use crate::dispatch::transport::{mysql_encoding, MySqlEncoding};
+    let min = connection.options.tls_min_version;
+    let max = connection.options.tls_max_version;
+    if min.is_some() || max.is_some() {
+        options = options.ssl_versions(crate::dispatch::transport::tls_versions(min, max)?);
+    }
     if let Some(path) = &connection.options.mysql_socket {
         options = options.socket(path);
     }
@@ -1022,5 +1027,74 @@ fn route_message(reason: &super::DevelopmentConnectionFailure) -> &'static str {
         }
         Failure::Timeout => "The SSH route timed out",
         _ => "The SSH route could not be established",
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn cloned_mysql_options_enforce_tls_versions_through_the_name_bridge() {
+    use crate::postgres::tls::testdata;
+    use crate::TlsVersion::{V12, V13};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use sqlx::ConnectOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cert = CertificateDer::from_pem_file(testdata("db-example.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(testdata("client-key.pem")).unwrap();
+    for (min, max, expected) in [
+        (None, Some(V12), Some(rustls::ProtocolVersion::TLSv1_2)),
+        (Some(V13), None, None),
+    ] {
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile: crate::MySqlStoredConnection = serde_json::from_value(serde_json::json!({
+            "id":"tls", "name":"test", "host":"127.0.0.1", "port":listen.local_addr().unwrap().port(),
+            "database":"", "user":"probe", "password":"", "role":"read/write"
+        })).unwrap();
+        profile.options.mysql_tls = Some(crate::MySqlTlsMode::VerifyIdentity);
+        profile.options.ca_path = Some(testdata("db-example.pem").to_string_lossy().into_owned());
+        profile.options.server_name = Some("db.example".into());
+        profile.options.tls_min_version = min;
+        profile.options.tls_max_version = max;
+        let prepared = routing::select(&profile, Duration::from_secs(3), None, |route| async {
+            Ok(Some(route))
+        })
+        .await
+        .unwrap();
+        let options = prepared.options.clone();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(if max.is_some() {
+            rustls::DEFAULT_VERSIONS
+        } else {
+            &[&rustls::version::TLS12]
+        })
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.clone_key())
+        .unwrap();
+        let peer = async {
+            // Send a protocol 10 greeting, then stop after the TLS handshake.
+            let (mut socket, _) = listen.accept().await.unwrap();
+            let greeting = b"\n8.0.36\0\x01\0\0\0abcdefgh\0\xff\xff\x2d\x02\0\xff\xc7\x15\0\0\0\0\0\0\0\0\0\0ijklmnopqrst\0caching_sha2_password\0";
+            socket
+                .write_all(&u32::try_from(greeting.len()).unwrap().to_le_bytes())
+                .await
+                .unwrap();
+            socket.write_all(greeting).await.unwrap();
+            let mut request = [0u8; 36];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[..4], [32, 0, 0, 1]);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let tls = acceptor.accept(socket).await.ok()?;
+            assert_eq!(tls.get_ref().1.server_name(), Some("db.example"));
+            tls.get_ref().1.protocol_version()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (negotiated, _) = tokio::join!(peer, options.connect());
+            assert_eq!(negotiated, expected);
+        })
+        .await
+        .unwrap();
     }
 }
