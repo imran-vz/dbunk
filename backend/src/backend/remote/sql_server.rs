@@ -1,0 +1,275 @@
+//! SQL Server over TDS. A connection is reusable only after a complete response.
+//! Cancellation, truncation or a partial stream must never leave unread tokens
+//! on a socket that might later run another statement.
+mod values;
+
+use std::{io::Write, panic::AssertUnwindSafe};
+
+use futures_util::{FutureExt, TryStreamExt};
+use rustls_pki_types::{pem::PemObject, CertificateDer};
+use tiberius::{error::Error, AuthMethod, ColumnData, Config, EncryptionLevel, QueryItem};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+use super::{Endpoint, Limits, Rows};
+
+const MAX_RESULT_SETS: usize = 64;
+
+type Socket = tiberius::Client<Compat<TcpStream>>;
+
+pub(super) struct Client(Option<Box<Socket>>);
+
+/// Tiberius reads only from a path and accepts a single custom root in place
+/// of the system roots. Give it a private snapshot of the checked certificate
+/// so a second open cannot follow a changed symlink or read an unbounded file.
+fn ca_snapshot(path: &str) -> Result<tempfile::NamedTempFile, String> {
+    let bytes = crate::dispatch::transport::read_pem(path)?;
+    let invalid = "SQL Server needs a single PEM or DER root certificate";
+    let der = if bytes.first() == Some(&0x30) {
+        CertificateDer::from(bytes)
+    } else {
+        let mut certs = CertificateDer::pem_slice_iter(&bytes);
+        let cert = certs.next().ok_or(invalid)?.map_err(|_| invalid)?;
+        if certs.next().is_some() {
+            return Err(invalid.into());
+        }
+        cert
+    };
+    rustls::RootCertStore::empty()
+        .add(CertificateDer::from(der.as_ref()))
+        .map_err(|_| invalid)?;
+    let mut file = tempfile::Builder::new()
+        .suffix(".der")
+        .tempfile()
+        .map_err(|_| "Could not create SQL Server certificate snapshot")?;
+    file.write_all(der.as_ref())
+        .map_err(|_| "Could not write SQL Server certificate snapshot")?;
+    Ok(file)
+}
+
+pub(super) fn validate(endpoint: &Endpoint) -> Result<(), String> {
+    if endpoint.ca_path.is_some() && !(endpoint.tls && endpoint.verify) {
+        return Err("SQL Server requires verified TLS to use a CA certificate".into());
+    }
+    let server = endpoint.server_name.as_deref().unwrap_or(&endpoint.host);
+    if server.trim().is_empty() || server == "." {
+        return Err("A SQL Server hostname is required".into());
+    }
+    // LOGIN7 lengths count UTF-16 code units. Entra tokens travel in a
+    // separate extension, so the SQL password field limit does not apply.
+    if server.encode_utf16().count() > 128 || endpoint.database.encode_utf16().count() > 128 {
+        return Err("SQL Server host and database names must each fit in 128 UTF-16 units".into());
+    }
+    if endpoint.aad_token {
+        if !endpoint.tls || !endpoint.verify {
+            return Err("Microsoft Entra authentication requires verified TLS".into());
+        }
+    } else if endpoint.user.trim().is_empty() || endpoint.user.encode_utf16().count() > 128 {
+        return Err("SQL Server login must contain 1 to 128 UTF-16 units".into());
+    } else if endpoint.password.encode_utf16().count() > 128 {
+        return Err("SQL Server password exceeds 128 UTF-16 units".into());
+    }
+    Ok(())
+}
+
+fn config(endpoint: &Endpoint) -> Result<Config, String> {
+    validate(endpoint)?;
+    let mut config = Config::new();
+    // The socket can be a local SSH forward. TDS login and TLS verification
+    // must still use the logical server name.
+    config.host(endpoint.server_name.as_deref().unwrap_or(&endpoint.host));
+    config.port(endpoint.port);
+    config.application_name("dbunk");
+    // ApplicationIntent is a routing hint. The session policy enforces read-only.
+    config.readonly(endpoint.read_only);
+    if !endpoint.database.is_empty() {
+        config.database(&endpoint.database);
+    }
+    if endpoint.tls {
+        config.encryption(EncryptionLevel::Required);
+        if !endpoint.verify {
+            config.trust_cert();
+        }
+    } else {
+        // EncryptionLevel::Off still negotiates TLS for the login packet.
+        config.encryption(EncryptionLevel::NotSupported);
+    }
+    if endpoint.aad_token {
+        if endpoint.password.trim().is_empty() {
+            return Err("Microsoft Entra access token is required".into());
+        }
+        config.authentication(AuthMethod::aad_token(&endpoint.password));
+    } else {
+        config.authentication(AuthMethod::sql_server(&endpoint.user, &endpoint.password));
+    }
+    Ok(config)
+}
+
+impl Client {
+    pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
+        let mut config = config(endpoint)?;
+        let snapshot = match endpoint.ca_path.clone() {
+            Some(path) => Some(
+                tokio::task::spawn_blocking(move || ca_snapshot(&path))
+                    .await
+                    .map_err(|_| "Could not load SQL Server certificate")??,
+            ),
+            None => None,
+        };
+        if let Some(file) = &snapshot {
+            config.trust_cert_ca(
+                file.path()
+                    .to_str()
+                    .ok_or("Invalid temporary certificate path")?,
+            );
+        }
+        let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|error| format!("SQL Server TCP connection failed: {error}"))?;
+        tcp.set_nodelay(true).map_err(|error| error.to_string())?;
+
+        // The driver's native trust-store loader can panic on an empty store.
+        // Fail closed, without retrying or including credentials in errors.
+        let client = AssertUnwindSafe(tiberius::Client::connect(config, tcp.compat_write()))
+            .catch_unwind()
+            .await
+            .map_err(|_| "SQL Server driver failed during connection setup")?
+            .map_err(connection_error)?;
+        Ok(Self(Some(Box::new(client))))
+    }
+
+    pub(super) async fn query(&mut self, sql: &str, limits: Limits) -> Result<Rows, String> {
+        let mut client = self
+            .0
+            .take()
+            .ok_or("SQL Server session closed. Reconnect to continue")?;
+        // Unsupported TDS tokens and a few value types can panic during decode.
+        // Keep the failure local and discard the interrupted connection.
+        let rows = AssertUnwindSafe(async {
+            let stream = client.simple_query(sql).await.map_err(query_error)?;
+            collect(stream, limits).await
+        })
+        .catch_unwind()
+        .await
+        .map_err(|_| "SQL Server response could not be decoded. Reconnect and try casting unsupported columns")??;
+        if !rows.truncated {
+            self.0 = Some(client);
+        }
+        Ok(rows)
+    }
+}
+
+fn connection_error(error: Error) -> String {
+    match error {
+        Error::Server(e) => format!("SQL Server login failed (error {})", e.code()),
+        Error::Routing { .. } => {
+            "SQL Server requested redirection. Connect to the target server directly".into()
+        }
+        Error::Tls(_) => {
+            "SQL Server TLS negotiation failed. Check the certificate and server name".into()
+        }
+        Error::Io { kind, .. } => format!("SQL Server login or TLS handshake failed ({kind})"),
+        _ => "SQL Server login failed. Check the server protocol and credentials".into(),
+    }
+}
+
+fn query_error(error: Error) -> String {
+    match error {
+        Error::Server(e) => format!(
+            "SQL Server error {} at line {}: {}",
+            e.code(),
+            e.line(),
+            e.message().chars().take(4096).collect::<String>()
+        ),
+        Error::Io { .. } => "SQL Server connection lost. The outcome may be unknown".into(),
+        _ => "Could not decode the SQL Server response".into(),
+    }
+}
+
+/// Share limits across all result sets, including empty results from procedures.
+/// Tiberius emits decoded rows, so the driver can still allocate one large LOB
+/// before we see it. Never copy such a value into a second, larger buffer.
+async fn collect(
+    mut stream: tiberius::QueryStream<'_>,
+    mut limits: Limits,
+) -> Result<Rows, String> {
+    let mut sets: Vec<Rows> = Vec::new();
+    let mut truncated = false;
+    while let Some(item) = stream.try_next().await.map_err(query_error)? {
+        match item {
+            QueryItem::Metadata(meta) => {
+                if sets.len() == MAX_RESULT_SETS {
+                    truncated = true;
+                    break;
+                }
+                if let Some(previous) = sets.last() {
+                    limits.max_rows = limits.max_rows.saturating_sub(previous.rows.len());
+                    limits.max_bytes = limits.max_bytes.saturating_sub(previous.bytes);
+                }
+                let mut columns = Vec::with_capacity(meta.columns().len());
+                for column in meta.columns() {
+                    let ty = values::type_name(column.column_type());
+                    if matches!(
+                        column.column_type(),
+                        tiberius::ColumnType::SSVariant | tiberius::ColumnType::Udt
+                    ) {
+                        return Err(format!(
+                            "Cast SQL Server {ty} columns to a supported type to view them"
+                        ));
+                    }
+                    columns.push((column.name().to_owned(), ty.to_owned()));
+                }
+                let result = Rows::new(columns);
+                if result.bytes > limits.max_bytes {
+                    truncated = true;
+                    break;
+                }
+                sets.push(result);
+            }
+            QueryItem::Row(row) => {
+                let set = sets
+                    .last_mut()
+                    .ok_or("SQL Server returned a row without columns")?;
+                if set.rows.len() >= limits.max_rows {
+                    set.truncated = true;
+                    truncated = true;
+                    break;
+                }
+                let mut available = limits.max_bytes.saturating_sub(set.bytes);
+                let mut cells = Vec::with_capacity(row.columns().len());
+                for value in row {
+                    if let ColumnData::Binary(Some(bytes)) = &value {
+                        if bytes.len().saturating_mul(2).saturating_add(2) > available {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    let cell = values::render(value)?;
+                    let len = cell.as_ref().map_or(0, String::len);
+                    if len > available {
+                        truncated = true;
+                        break;
+                    }
+                    available -= len;
+                    cells.push(cell);
+                }
+                if truncated || !set.push(cells, limits) {
+                    set.truncated = true;
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // QueryStream skips DONE counts. Keep affected unknown instead of issuing
+    // a second query or changing the user's batch to inject @@ROWCOUNT.
+    let mut sets = sets.into_iter();
+    let mut result = sets.next().unwrap_or_else(|| Rows::new(Vec::new()));
+    result.additional = sets.collect();
+    result.truncated |= truncated;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;
