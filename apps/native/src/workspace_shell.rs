@@ -32,8 +32,19 @@ const ROW_ACTIONS: f32 = 16. * 2. + style::S1 + style::S1;
 const STRIP: f32 = 22.;
 /// Narrowest shell menu.
 const MENU_MIN: f32 = 200.;
-/// Corner radius of the macOS window, so the environment frame follows it.
-const WINDOW_RADIUS: f32 = 10.;
+// GPUI paints inside the system window mask. A tighter radius cuts the
+// colored stroke off where it meets the larger macOS 26+ title bar corners.
+fn frame_radius(window: &Window) -> Pixels {
+    #[cfg(target_os = "macos")]
+    if !window.is_fullscreen() {
+        static RADIUS: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            let os = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+            if os.majorVersion >= 26 { 16. } else { 10. }
+        });
+        return px(*RADIUS);
+    }
+    px(0.)
+}
 /// Gap between a menu trigger and its panel.
 const MENU_GAP: f32 = 2.;
 
@@ -2376,10 +2387,8 @@ impl Workspace {
                 self.shell.tab_scroll_key = Some(key);
             }
         }
-        let env = self.env_color();
-        let production = self
-            .current_connection()
-            .is_some_and(|c| c.environment == DevelopmentEnvironment::Production);
+        let environment = self.current_environment();
+        let production = environment == Some(DevelopmentEnvironment::Production);
         let workspace_area = div()
             .flex_1()
             .min_w_0()
@@ -2563,17 +2572,17 @@ impl Workspace {
                     .child(workspace_area),
             )
             .child(self.status_bar(cx))
-            // The environment frame: 2 px in the environment colour, following
-            // the window's corners, never intercepting input. The wash lives on
-            // the chrome (sidebar, tab bar, status bar) only (D8).
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(WINDOW_RADIUS))
-                    .border_2()
-                    .border_color(style::with_alpha(env, 0xff)),
-            )
+            // Without an active connection, leave the native edge alone.
+            .when_some(environment, |root, env| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(frame_radius(window))
+                        .border_2()
+                        .border_color(style::with_alpha(style::env(Some(env)), 0xff)),
+                )
+            })
             .when_some(self.menu(cx), |root, menu| root.child(menu))
     }
 }

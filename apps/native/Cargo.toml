@@ -55,6 +55,9 @@ unicode-segmentation = "1"
 png = { version = "=0.18.0", default-features = false }
 resvg = { version = "=0.46.0", default-features = false, features = ["text"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSProcessInfo"] }
+
 # Zed's root manifest patches these for its own workspace. A Git dependency
 # does not inherit `[patch]`, so the ones its closure needs are repeated here
 # at the same revisions.
