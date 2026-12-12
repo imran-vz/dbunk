@@ -689,6 +689,7 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         epoch: uuid::Uuid::new_v4(),
         stale: AtomicBool::new(false),
         routes: Some(routes),
+        sentinel: None,
         console: tokio::sync::Mutex::new(cluster_session::Console::new(sockets)),
         browse: vec![
             tokio::sync::Mutex::new(lane(0, log.clone(), moved.clone()).await),
@@ -702,6 +703,7 @@ async fn cluster_scan_and_transactions_use_the_right_sockets_and_never_replay() 
         default_db: 0,
         _route: None,
         cluster_seed: Some(seed),
+        sentinel: false,
         active: tokio::sync::RwLock::new(active),
     };
     let first = session.scan(0, None, "*").await.unwrap();

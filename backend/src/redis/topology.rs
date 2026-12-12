@@ -1,6 +1,6 @@
-//! Sentinel discovery is an open-time operation. All lanes pin one address,
-//! verify its role independently, and retire together on connection loss.
-//! A new primary is discovered only when the user reconnects.
+//! Sentinel discovery pins both data lanes to one verified primary. A session
+//! keeps separate, bounded discovery sockets and rechecks the destination
+//! before operations. Only a verified replacement may supersede both lanes.
 pub(crate) mod cluster;
 
 use super::client::{Driver, VerifiedTls};
@@ -126,19 +126,27 @@ async fn discover(
     stored: &RedisStoredConnection,
     node: &Endpoint,
     service: &str,
+    cached: &mut Option<Socket>,
 ) -> Result<Endpoint, String> {
-    let probe = discovery_record(stored, node);
-    if !probe.user.is_empty() && probe.password.is_empty() {
-        return Err("Provide the password for the Redis Sentinel user".into());
-    }
-    let tls = VerifiedTls::prepare(&probe).await?;
-    let (mut conn, _driver) = connection::open_oneshot(&probe, tls.as_ref()).await?;
+    // Take the connection out while a response is outstanding. A cancelled
+    // or timed-out discovery must never leave an old reply for the next poll.
+    let mut socket = if let Some(socket) = cached.take() {
+        socket
+    } else {
+        let probe = discovery_record(stored, node);
+        if !probe.user.is_empty() && probe.password.is_empty() {
+            return Err("Provide the password for the Redis Sentinel user".into());
+        }
+        let tls = VerifiedTls::prepare(&probe).await?;
+        connection::open_oneshot(&probe, tls.as_ref()).await?
+    };
     let target: Option<(String, String)> = redis::cmd("SENTINEL")
         .arg("get-master-addr-by-name")
         .arg(service)
-        .query_async(&mut conn)
+        .query_async(&mut socket.0)
         .await
         .map_err(|_| "Redis Sentinel discovery failed. Check access to the Sentinel service")?;
+    *cached = Some(socket);
     let (host, port) = target.ok_or("Redis Sentinel does not know this service")?;
     Endpoint::new(
         &host,
@@ -185,6 +193,14 @@ fn is_primary(reply: &Value) -> bool {
         Some(Value::BulkString(name)) if name.as_slice() == b"master")
 }
 
+pub(crate) fn verified_primary(reply: &Value) -> bool {
+    is_primary(reply)
+        && matches!(
+            reply.as_sequence(),
+            Some([_, Value::Int(_), Value::Array(_)])
+        )
+}
+
 pub(crate) type Socket = (MultiplexedConnection, Option<Driver>);
 
 async fn connect<const N: usize>(
@@ -202,7 +218,7 @@ async fn connect<const N: usize>(
                 .map_err(|_| {
                     "Redis Sentinel primary verification failed. The user needs ROLE access"
                 })?;
-            if !is_primary(&role) {
+            if !verified_primary(&role) {
                 return Err("Redis Sentinel returned a node that is not the primary".to_string());
             }
         }
@@ -213,38 +229,111 @@ async fn connect<const N: usize>(
         .map_err(|_| "Redis session did not open every requested socket".into())
 }
 
-/// Open one socket for the health probe or both sockets for a session.
-/// Only discovery and connection setup can try another Sentinel.
+#[derive(PartialEq, Eq)]
+struct Primary {
+    host: String,
+    port: u16,
+    server_name: Option<String>,
+}
+
+impl From<&RedisStoredConnection> for Primary {
+    fn from(record: &RedisStoredConnection) -> Self {
+        Self {
+            host: record.host.clone(),
+            port: record.port,
+            server_name: record.options.server_name.clone(),
+        }
+    }
+}
+
+/// Holds original credentials only for the lifetime of the owning session.
+/// Discovery sockets authenticate exclusively with the Sentinel ACL.
+pub(crate) struct Sentinel {
+    seed: RedisStoredConnection,
+    nodes: Vec<Endpoint>,
+    monitors: Vec<Option<Socket>>,
+    current: Option<Primary>,
+}
+
+impl Sentinel {
+    async fn resolve(&mut self) -> Result<RedisStoredConnection, String> {
+        let seed = &self.seed;
+        let service = seed
+            .options
+            .redis_sentinel
+            .as_deref()
+            .ok_or("Missing Sentinel service")?;
+        // Poll the configured Sentinels in parallel under one deadline. Avoid
+        // selecting a stale master based on response order during failover.
+        let replies =
+            futures_util::future::join_all(self.nodes.iter().zip(&mut self.monitors).map(
+                |(node, cached)| {
+                    tokio::time::timeout(SENTINEL_TIMEOUT, discover(seed, node, service, cached))
+                },
+            ))
+            .await;
+        let mut last_error = "Redis Sentinel discovery timed out".to_owned();
+        let mut target: Option<Endpoint> = None;
+        for reply in replies {
+            match reply {
+                Ok(Ok(next)) => {
+                    if target.as_ref().is_some_and(|old| old != &next) {
+                        return Err("Redis Sentinels disagree about the primary. Wait for failover to settle and reconnect".into());
+                    }
+                    target = Some(next);
+                }
+                Ok(Err(reason)) => last_error = reason,
+                Err(_) => {}
+            }
+        }
+        let target = target.ok_or(last_error)?;
+        tokio::time::timeout(PRIMARY_TIMEOUT, primary_record(seed, &target, &self.nodes))
+            .await
+            .map_err(|_| "Redis primary address resolution timed out")?
+    }
+
+    pub(crate) async fn replacement(&mut self) -> Result<Option<RedisStoredConnection>, String> {
+        let primary = self.resolve().await?;
+        Ok((self.current.as_ref() != Some(&Primary::from(&primary))).then_some(primary))
+    }
+
+    /// No user command is queued on these sockets. The caller must install
+    /// both lanes synchronously after this returns.
+    pub(crate) async fn install<const N: usize>(
+        &mut self,
+        primary: &RedisStoredConnection,
+    ) -> Result<[Socket; N], String> {
+        let sockets = tokio::time::timeout(PRIMARY_TIMEOUT, connect(primary, true))
+            .await
+            .map_err(|_| "Redis primary connection timed out")??;
+        self.current = Some(Primary::from(primary));
+        Ok(sockets)
+    }
+}
+
+pub(crate) async fn open_session<const N: usize>(
+    stored: &RedisStoredConnection,
+) -> Result<([Socket; N], Option<Sentinel>), String> {
+    let nodes = sentinels(stored)?;
+    if nodes.is_empty() {
+        return Ok((connect(stored, false).await?, None));
+    }
+    let mut sentinel = Sentinel {
+        seed: stored.clone(),
+        monitors: (0..nodes.len()).map(|_| None).collect(),
+        nodes,
+        current: None,
+    };
+    let primary = sentinel.resolve().await?;
+    let sockets = sentinel.install(&primary).await?;
+    Ok((sockets, Some(sentinel)))
+}
+
+/// A health probe never retains a monitor or a copy of the credentials.
 pub(crate) async fn open<const N: usize>(
     stored: &RedisStoredConnection,
 ) -> Result<[Socket; N], String> {
-    let nodes = sentinels(stored)?;
-    let Some(service) = stored.options.redis_sentinel.as_deref() else {
-        return connect(stored, false).await;
-    };
-    let mut last_error = "Redis Sentinel discovery timed out".to_string();
-    for node in &nodes {
-        let target =
-            match tokio::time::timeout(SENTINEL_TIMEOUT, discover(stored, node, service)).await {
-                Ok(Ok(target)) => target,
-                Ok(Err(error)) => {
-                    last_error = error;
-                    continue;
-                }
-                Err(_) => continue,
-            };
-        match tokio::time::timeout(PRIMARY_TIMEOUT, async {
-            let primary = primary_record(stored, &target, &nodes).await?;
-            connect(&primary, true).await
-        })
-        .await
-        {
-            Ok(Ok(sockets)) => return Ok(sockets),
-            Ok(Err(error)) => last_error = error,
-            Err(_) => last_error = "Redis primary connection timed out".into(),
-        }
-    }
-    Err(last_error)
+    open_session(stored).await.map(|(sockets, _)| sockets)
 }
 
 #[cfg(test)]
@@ -337,10 +426,19 @@ mod tests {
             record.host = host.into();
             assert!(validate_topology(&record).is_err(), "{host}");
         }
-        let reply = |name: &str| Value::Array(vec![Value::BulkString(name.as_bytes().to_vec())]);
-        assert!(is_primary(&reply("master")));
-        assert!(!is_primary(&reply("slave")));
-        assert!(!is_primary(&reply("sentinel")));
-        assert!(!is_primary(&Value::Nil));
+        let reply = |name: &str| {
+            Value::Array(vec![
+                Value::BulkString(name.as_bytes().to_vec()),
+                Value::Int(123),
+                Value::Array(Vec::new()),
+            ])
+        };
+        assert!(verified_primary(&reply("master")));
+        assert!(!verified_primary(&Value::Array(vec![Value::BulkString(
+            b"master".to_vec()
+        )])));
+        assert!(!verified_primary(&reply("slave")));
+        assert!(!verified_primary(&reply("sentinel")));
+        assert!(!verified_primary(&Value::Nil));
     }
 }

@@ -81,11 +81,17 @@ impl Connections {
     pub(super) fn parse_cursor(&self, cursor: &str) -> Result<(usize, String), RedisSessionError> {
         let invalid =
             || RedisSessionError::Failed("Invalid Redis scan cursor. Restart with 0".into());
-        let (index, value) = if self.routes.is_some() && cursor != "0" {
+        let (index, value) = if (self.routes.is_some() || self.sentinel.is_some()) && cursor != "0"
+        {
             let (epoch, value) = cursor.split_once(':').ok_or_else(invalid)?;
             if epoch.parse::<uuid::Uuid>().ok() != Some(self.epoch) {
                 return Err(RedisSessionError::Failed(
-                    "Redis Cluster changed. Restart the scan with 0".into(),
+                    if self.sentinel.is_some() {
+                        "The Redis primary changed. Restart the scan with 0"
+                    } else {
+                        "Redis Cluster changed. Restart the scan with 0"
+                    }
+                    .into(),
                 ));
             }
             let (node, value) = value.split_once(':').ok_or_else(invalid)?;
@@ -109,6 +115,9 @@ impl Connections {
         let cursor = cursor.parse::<u64>().map_err(|_| {
             RedisSessionError::Failed("Redis returned an invalid scan cursor".into())
         })?;
+        if self.sentinel.is_some() {
+            return Ok((cursor != 0).then(|| format!("{}:0:{cursor}", self.epoch)));
+        }
         let Some(routes) = &self.routes else {
             return Ok((cursor != 0).then(|| cursor.to_string()));
         };
@@ -209,6 +218,8 @@ pub(super) struct Console {
     // keyed command selects it. No user command is buffered or replayed.
     pin: Option<u16>,
     must_discard: bool,
+    watching: bool,
+    client_state: bool,
 }
 
 type Outcome = Result<RedisConsoleOutcome, RedisSessionError>;
@@ -220,7 +231,16 @@ impl Console {
             in_multi: false,
             pin: None,
             must_discard: false,
+            watching: false,
+            client_state: false,
         }
+    }
+
+    pub(super) fn portable_db(&self) -> Result<u8, String> {
+        if self.in_multi || self.watching || self.client_state {
+            return Err("The primary changed with an active transaction, WATCH or connection-specific state. No commands were replayed".into());
+        }
+        Ok(self.lanes[0].db)
     }
 
     fn reject(&mut self, reason: impl Into<String>) -> RedisConsoleOutcome {
@@ -260,10 +280,13 @@ impl Console {
         let head = word(&tokens[0]);
         let mut node = 0;
         let mut slot = None;
+        if (session.routes.is_some() || session.sentinel.is_some())
+            && self.must_discard
+            && head != "DISCARD"
+        {
+            return Ok(self.reject("Use DISCARD after a rejected transaction command"));
+        }
         if let Some(routes) = &session.routes {
-            if self.must_discard && head != "DISCARD" {
-                return Ok(self.reject("Use DISCARD after a rejected transaction command"));
-            }
             let mut target = match routing::target(&head, tokens) {
                 Ok(target) => target,
                 Err(reason) => return Ok(self.reject(reason)),
@@ -365,6 +388,16 @@ impl Console {
         for token in tokens {
             command.arg(token.as_slice());
         }
+        if session.sentinel.is_some() {
+            // Never inject ROLE into the console's MULTI queue. Both lanes
+            // were authenticated against the exact same pinned socket address.
+            if self.in_multi {
+                let mut reads = session.browse[0].lock().await;
+                session.verify_primary(&mut reads).await?;
+            } else {
+                session.verify_primary(&mut self.lanes[node]).await?;
+            }
+        }
         let mut guard = InFlight(Some(session));
         let lane = &mut self.lanes[node];
         if session.routes.is_some() && self.in_multi && self.pin.is_none() {
@@ -389,15 +422,37 @@ impl Console {
         }
         match head.as_str() {
             "MULTI" if matches!(reply, Ok(redis::Value::Okay)) => self.in_multi = true,
-            "WATCH" if matches!(reply, Ok(redis::Value::Okay)) => self.pin = slot,
-            "UNWATCH" if !self.in_multi && reply.is_ok() => self.pin = None,
+            "WATCH" if matches!(reply, Ok(redis::Value::Okay)) => {
+                self.pin = slot;
+                self.watching = true;
+            }
+            "UNWATCH" if !self.in_multi && reply.is_ok() => {
+                self.pin = None;
+                self.watching = false;
+            }
             "EXEC" | "DISCARD" => {
-                if reply.is_err() && self.in_multi && session.routes.is_some() {
+                if reply.is_err()
+                    && ((self.in_multi && session.routes.is_some())
+                        || ((self.in_multi || self.watching) && session.sentinel.is_some()))
+                {
                     return Err(session.lose("Redis transaction ended with an error. Check its outcome before reconnecting".into()));
                 }
                 self.in_multi = false;
                 self.pin = None;
+                self.watching = false;
                 self.must_discard = false;
+            }
+            "AUTH" | "ASKING" | "READONLY" | "READWRITE" if reply.is_ok() => {
+                self.client_state = true;
+            }
+            "CLIENT"
+                if reply.is_ok()
+                    && !matches!(
+                        tokens.get(1).map(|arg| word(arg)).as_deref(),
+                        Some("ID" | "GETNAME" | "LIST" | "INFO" | "HELP")
+                    ) =>
+            {
+                self.client_state = true
             }
             "SELECT" if matches!(reply, Ok(redis::Value::Okay)) => {
                 if let Some(db) = tokens.get(1).and_then(|db| database_index(db)) {
@@ -595,6 +650,9 @@ impl Connections {
 
 impl RedisSession {
     pub async fn overview(&self) -> Result<RedisOverview, RedisSessionError> {
+        if self.sentinel {
+            return self.checked_sentinel(true).await?.overview().await;
+        }
         let Some(seed) = &self.cluster_seed else {
             return self.active.read().await.overview().await;
         };
@@ -613,6 +671,13 @@ impl RedisSession {
         cursor: Option<String>,
         pattern: &str,
     ) -> Result<RedisScanPage, RedisSessionError> {
+        if self.sentinel {
+            return self
+                .checked_sentinel(true)
+                .await?
+                .scan(db, cursor, pattern)
+                .await;
+        }
         let active = self.active.read().await;
         if active.stale.load(std::sync::atomic::Ordering::Acquire) {
             return Err(active.invalidate_scan());
@@ -622,6 +687,13 @@ impl RedisSession {
 
     pub async fn run(&self, tokens: Vec<Vec<u8>>, confirmed: bool) -> Outcome {
         let mut attempt = Attempt::default();
+        if self.sentinel {
+            return self
+                .checked_sentinel(false)
+                .await?
+                .run(&tokens, confirmed, &mut attempt)
+                .await;
+        }
         let Some(seed) = &self.cluster_seed else {
             return self
                 .active
@@ -651,6 +723,13 @@ impl RedisSession {
         key: String,
     ) -> Result<RedisKeyInspection, RedisSessionError> {
         let mut attempt = Attempt::default();
+        if self.sentinel {
+            return self
+                .checked_sentinel(true)
+                .await?
+                .inspect(db, &key, &mut attempt)
+                .await;
+        }
         let Some(seed) = &self.cluster_seed else {
             return self
                 .active

@@ -3,7 +3,7 @@
 //! A session owns two dedicated connections per primary under one deadline:
 //! a console lane that keeps the user's `SELECT`/`MULTI` state, and a browse
 //! lane for the keyspace tree and key inspector. Only verified cluster
-//! redirects can change routing. A lost connection or an unanswered command
+//! redirects or Sentinel discovery can change routing. An unanswered command
 //! latches the session as lost until the host opens another. Pages, replies
 //! and inspected values are bounded here, before they cross to the host.
 use super::*;
@@ -17,6 +17,8 @@ use crate::redis::topology::{
 };
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
+#[path = "redis_session_sentinel.rs"]
+mod sentinel_session;
 use crate::redis::value::SerializedValue;
 use crate::redis::{cli, connection as redis_connection, console_policy};
 use crate::RedisStoredConnection;
@@ -195,9 +197,10 @@ pub struct RedisSession {
     connection_id: String,
     policy: RedisPolicy,
     default_db: u8,
-    // Only explicit cluster connections need credentials after opening, to
-    // re-verify a promoted primary through the original configured seeds.
+    // Cluster discovery and Sentinel monitoring use separate credentials
+    // and verification paths. Direct sessions retain neither.
     cluster_seed: Option<RedisStoredConnection>,
+    sentinel: bool,
     active: tokio::sync::RwLock<Connections>,
     _route: Option<crate::backend::bastions::ProbeRoute>,
 }
@@ -209,6 +212,7 @@ struct Connections {
     epoch: uuid::Uuid,
     stale: std::sync::atomic::AtomicBool,
     routes: Option<cluster::Routes>,
+    sentinel: Option<topology::Sentinel>,
     console: tokio::sync::Mutex<Console>,
     browse: Vec<tokio::sync::Mutex<Lane>>,
     lost: std::sync::Mutex<Option<String>>,
@@ -287,21 +291,24 @@ impl RedisSession {
         let policy = crate::safety::policy::resolve_policy(
             StoredConnection::Redis(connection.clone()).policy(),
         );
-        let (routes, sockets) = if connection.options.redis_cluster {
+        let (routes, sockets, sentinel) = if connection.options.redis_cluster {
             let (routes, sockets) = cluster::open::<2>(&connection).await?;
-            (Some(routes), sockets)
+            (Some(routes), sockets, None)
         } else {
-            (None, vec![topology::open::<2>(&connection).await?])
+            let (sockets, sentinel) = topology::open_session::<2>(&connection).await?;
+            (None, vec![sockets], sentinel)
         };
         let policy = RedisPolicy {
             read_only: policy.read_only,
             confirm_writes: policy.level != crate::safety::policy::SafetyLevel::Disabled,
         };
-        let active = Connections::new(&connection, policy, routes, sockets);
+        let mut active = Connections::new(&connection, policy, routes, sockets);
+        active.sentinel = sentinel;
         Ok(Self {
             connection_id: connection.id.clone(),
             policy,
             default_db: connection.db_number,
+            sentinel: active.sentinel.is_some(),
             cluster_seed: connection.options.redis_cluster.then_some(connection),
             active: tokio::sync::RwLock::new(active),
             _route: route,
@@ -344,6 +351,7 @@ impl Connections {
             epoch: uuid::Uuid::new_v4(),
             stale: std::sync::atomic::AtomicBool::new(false),
             routes,
+            sentinel: None,
             console: tokio::sync::Mutex::new(Console::new(console)),
             browse,
             lost: std::sync::Mutex::new(None),
@@ -370,10 +378,22 @@ impl Connections {
         command: &redis::Cmd,
     ) -> Result<T, RedisSessionError> {
         match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, command.query_async(connection)).await {
+            Err(_) if self.sentinel.is_some() => Err(self.lose(
+                "The Redis primary did not answer. The command outcome is unknown. Reconnect through Sentinel before continuing".into(),
+            )),
             Err(_) => Err(self.lose(timeout_message())),
             Ok(Err(error)) if self.topology_changed(&error) => {
                 Err(self.lose(cluster::CHANGED.into()))
             }
+            Ok(Err(error)) if self.sentinel.is_some() && matches!(
+                error.kind(),
+                redis::ErrorKind::ReadOnly | redis::ErrorKind::MasterDown
+            ) => Err(self.lose(
+                "Redis reported a primary change during the command. Check its outcome and reconnect. Nothing was replayed".into(),
+            )),
+            Ok(Err(error)) if self.sentinel.is_some() && (error.is_io_error() || is_transport(&error)) => Err(self.lose(
+                "Lost the Redis primary during the command. Its outcome is unknown. Reconnect through Sentinel before continuing".into(),
+            )),
             Ok(Err(error)) if is_transport(&error) => {
                 Err(self.lose(redis_connection::redis_err(error)))
             }
