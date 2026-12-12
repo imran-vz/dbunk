@@ -3,14 +3,17 @@
 //! toDecimal* instead, accounting for the widest whole and fraction at
 //! each position across rows, tuples and arrays.
 use super::UNSUPPORTED;
+use num_bigint::BigUint;
 use std::fmt::Write;
 
-const PRECISION: &str = "ClickHouse native INSERT cannot preserve more than 76 decimal digits at one position. Use HTTP";
+const PRECISION: &str = "ClickHouse native INSERT needs a common exact type within Int256, UInt256 or Decimal(76). Use HTTP for other numeric literals";
 
 #[derive(Default)]
 pub(super) struct Width {
     whole: usize,
     scale: usize,
+    negative: bool,
+    unsigned: bool,
 }
 
 impl Width {
@@ -20,7 +23,7 @@ impl Width {
             // Move the decimal point in text. Parsing an intermediate f64
             // would lose significant digits before toDecimal sees them.
             let exponent = exponent.parse::<i32>().map_err(|_| PRECISION)?;
-            if !(-76..=76).contains(&exponent) || base.len() > 77 {
+            if !(-76..=77).contains(&exponent) || base.len() > 79 {
                 return Err(PRECISION);
             }
             let (whole, fraction) = base.split_once('.').unwrap_or((base, ""));
@@ -51,10 +54,29 @@ impl Width {
         let whole = whole.trim_start_matches('0');
         self.whole = self.whole.max(whole.len());
         self.scale = self.scale.max(fraction.len());
-        if self.whole + self.scale > 76 {
+        if self.whole > 78 || (self.scale > 0 && self.whole + self.scale > 76) {
             return Err(PRECISION);
         }
-        let sign = if negative { "-" } else { "" };
+        // Decimal has a 76-digit cap, but Int256 and UInt256 reach 77
+        // and 78 digits. Check the actual limits before ClickHouse casts,
+        // since integer conversion can silently wrap out-of-range inputs.
+        self.negative |= negative && !whole.is_empty();
+        if whole.len() > 76 {
+            let magnitude = whole.parse::<BigUint>().map_err(|_| PRECISION)?;
+            let signed_boundary = BigUint::from(1u8) << 255usize;
+            if negative && magnitude > signed_boundary || magnitude.bits() > 256 {
+                return Err(PRECISION);
+            }
+            self.unsigned |= !negative && magnitude >= signed_boundary;
+        }
+        if self.negative && self.unsigned {
+            return Err(PRECISION);
+        }
+        let sign = if negative && (!whole.is_empty() || !fraction.is_empty()) {
+            "-"
+        } else {
+            ""
+        };
         let whole = if whole.is_empty() { "0" } else { whole };
         let dot = if fraction.is_empty() { "" } else { "." };
         Ok(format!("{sign}{whole}{dot}{fraction}"))
@@ -69,6 +91,8 @@ impl Width {
                 _ => 256,
             };
             write!(out, "toDecimal{bits}('{text}',{})", self.scale).unwrap();
+        } else if self.unsigned {
+            write!(out, "toUInt256('{text}')").unwrap();
         } else if self.whole >= 10 {
             // A UInt64 mixed with a negative literal has no lossless
             // 64-bit common type. Use a signed type large enough for all rows.

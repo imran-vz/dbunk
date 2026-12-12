@@ -123,3 +123,63 @@ fn map_literals_keep_key_order_and_exact_nested_values() {
         );
     }
 }
+
+#[test]
+fn integer_columns_use_the_full_256_bit_domain_or_refuse_to_wrap() {
+    use num_bigint::BigUint;
+    let signed_limit = BigUint::from(1u8) << 255usize;
+    let unsigned_limit = BigUint::from(1u8) << 256usize;
+    let signed_max = &signed_limit - 1u8;
+    let unsigned_max = &unsigned_limit - 1u8;
+    let sql =
+        format!("INSERT INTO t VALUES ({unsigned_max},[-{signed_limit},{signed_max}]),(0,[-1])");
+    let prepared = prepare(&sql).unwrap();
+    assert!(prepared.contains(&format!("toUInt256('{unsigned_max}')")));
+    assert!(prepared.contains(&format!("toInt256('-{signed_limit}')")));
+    assert!(prepared.contains("toUInt256('0')"));
+    for impossible in [
+        format!("({unsigned_limit})"),
+        format!("(-{})", &signed_limit + 1u8),
+        format!("({unsigned_max}),(-1)"),
+        format!("([{unsigned_max},0.1])"),
+    ] {
+        assert!(prepare(&format!("INSERT INTO t VALUES {impossible}")).is_err());
+    }
+}
+
+#[test]
+fn typed_literals_are_validated_at_every_nested_position() {
+    let input = "INSERT INTO t VALUES (toDate32('1969-12-31'), [toDateTime64('1969-12-31 23:59:59.9999',4,'UTC')], toTime64('-25:01:00.000001',6), map(toIPv4('127.0.0.1'), toDecimal128('123456789012345678901.2300',4)))";
+    let sql = prepare(input).unwrap();
+    assert!(sql.contains("toDateTime64('1969-12-31 23:59:59.9999',4,'UTC')"));
+    assert!(sql.contains("map(toIPv4('127.0.0.1'),toDecimal128('123456789012345678901.2300',4))"));
+    assert!(sql.contains("toTime64('-25:01:00.000001',6)"));
+    let folded = prepare(
+        "INSERT INTO t VALUES (toDateTime64('2024-11-03T01:30:00.120-05:00',3,'America/New_York'))",
+    )
+    .unwrap();
+    assert!(folded.contains(
+        "toTimeZone(toDateTime64('2024-11-03 06:30:00.120',3,'UTC'),'America/New_York')"
+    ));
+    for invalid in [
+        "toDate('2024-02-31')",
+        "toDateTime64('2024-11-03 01:30:00',3,'America/New_York')",
+        "toDateTime64('2025-01-01 01:01:01.1234',3,'UTC')",
+        "toDateTime64('2025-01-01 01:01:01',10,'UTC')",
+        "toDateTime(now(),'UTC')",
+        "toDateTime('2025-01-02 12:00:00','UTC''; SELECT 1')",
+        "toTime64('10:66:00',3)",
+        "toDecimal32('12345678.01',2)",
+        "toDecimal64('1.234',2)",
+        "toDecimal64('1''+rand()',2)",
+        "toUUID('secret')",
+        "toIPv4('::1')",
+        "[toTime64('10:00:00',3),toTime64('10:00:00',6)]",
+        "arrayMap(x->x, [1])",
+    ] {
+        assert!(
+            prepare(&format!("INSERT INTO t VALUES ({invalid})")).is_err(),
+            "{invalid}"
+        );
+    }
+}

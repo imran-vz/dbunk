@@ -15,6 +15,7 @@ enum Shape {
     Bool,
     Text,
     Number(Width),
+    Typed(String),
     Array(Box<Shape>),
     Map(Box<Shape>, Box<Shape>),
     Tuple(Vec<Shape>),
@@ -25,6 +26,7 @@ enum Value<'a> {
     Bool(bool),
     Text(&'a str),
     Number(String),
+    Typed(String),
     Array(Vec<Self>),
     Map(Vec<(Self, Self)>),
     Tuple(Vec<Self>),
@@ -127,8 +129,10 @@ fn value<'a>(tokens: &mut &'a [Token], shape: &mut Shape, depth: usize) -> Parse
         if tokens.first() != Some(&end) {
             loop {
                 let key = value(tokens, keys, depth + 1)?;
-                if !matches!(key, Value::Text(_) | Value::Number(_) | Value::Bool(_))
-                    || !take(tokens, separator.clone())
+                if !matches!(
+                    key,
+                    Value::Text(_) | Value::Number(_) | Value::Bool(_) | Value::Typed(_)
+                ) || !take(tokens, separator.clone())
                 {
                     return Err(SHAPE);
                 }
@@ -203,6 +207,15 @@ fn value<'a>(tokens: &mut &'a [Token], shape: &mut Shape, depth: usize) -> Parse
             *shape = Shape::Bool;
             Ok(Value::Bool(word(token, "true")))
         }
+        Token::Word(function) if function.quote_style.is_none() => {
+            let (signature, expression) = super::typed::parse(&function.value, tokens)?;
+            match shape {
+                Shape::Unknown | Shape::Null => *shape = Shape::Typed(signature),
+                Shape::Typed(existing) if *existing == signature => {}
+                _ => return Err(SHAPE),
+            }
+            Ok(Value::Typed(expression))
+        }
         Token::Number(_, false) | Token::Minus | Token::Plus => {
             let number = if matches!(first, Token::Minus | Token::Plus) {
                 let (number, rest) = tokens.split_first().ok_or(UNSUPPORTED)?;
@@ -250,6 +263,7 @@ fn render(out: &mut String, value: &Value<'_>, shape: &Shape) -> Parsed<()> {
             out.push('\'');
         }
         (Value::Number(n), Shape::Number(width)) => width.render(n, out),
+        (Value::Typed(expression), Shape::Typed(_)) => out.push_str(expression),
         (Value::Array(items), Shape::Array(element)) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {

@@ -42,9 +42,24 @@ fn timestamp(raw: i64, scale: usize, zone: &klickhouse::Tz) -> Result<String, Er
     let units = 10_i64.pow(scale as u32);
     let seconds = raw.div_euclid(units);
     let nanos = (raw.rem_euclid(units) * (1_000_000_000 / units)) as u32;
-    chrono::DateTime::from_timestamp(seconds, nanos)
-        .map(|time| time.with_timezone(zone).to_rfc3339())
-        .ok_or_else(|| protocol("Invalid ClickHouse timestamp"))
+    use chrono::Offset;
+    let instant = chrono::DateTime::from_timestamp(seconds, nanos)
+        .ok_or_else(|| protocol("Invalid ClickHouse timestamp"))?;
+    let local = instant.with_timezone(zone);
+    // RFC 3339 cannot express historical offsets with sub-minute precision.
+    // Use UTC for those instants rather than rounding the zone's offset.
+    let time = if local.offset().fix().local_minus_utc() % 60 == 0 {
+        local.fixed_offset()
+    } else {
+        instant.fixed_offset()
+    };
+    let mut text = time.format("%Y-%m-%dT%H:%M:%S").to_string();
+    if scale > 0 {
+        text.push('.');
+        text.push_str(&format!("{:0scale$}", raw.rem_euclid(units)));
+    }
+    text.push_str(&time.format("%:z").to_string());
+    Ok(text)
 }
 
 async fn scalar(input: &mut Reader<'_>, ty: &Type) -> Result<String, Error> {
@@ -116,7 +131,9 @@ async fn scalar(input: &mut Reader<'_>, ty: &Type) -> Result<String, Error> {
 fn clock(raw: i64, scale: usize) -> String {
     let magnitude = raw.unsigned_abs();
     let units = 10u64.pow(scale as u32);
-    let seconds = (magnitude / units).min(3_599_999);
+    // The wire can carry durations wider than the server's HH:MM:SS
+    // formatter. Preserve the stored count even outside its display range.
+    let seconds = magnitude / units;
     let sign = if raw < 0 { "-" } else { "" };
     let mut out = format!(
         "{sign}{:02}:{:02}:{:02}",

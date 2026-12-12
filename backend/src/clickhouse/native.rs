@@ -4,6 +4,7 @@
 //! or distinguish EndOfStream from a dropped response channel.
 mod columns;
 mod insert;
+mod labels;
 mod layout;
 
 use super::bounded::{
@@ -524,6 +525,11 @@ mod tests {
             ("Tuple(a String, a String)", [0; 9]),
             ("Tuple(a UInt8, String)", [0; 9]),
             ("Time64(10)", [0; 9]),
+            ("DateTime64(10, 'UTC')", [0; 9]),
+            ("Decimal(3,4)", [0; 9]),
+            ("Decimal32(10)", [0; 9]),
+            ("Enum8('a'=1, 'b'=1)", [0; 9]),
+            ("Enum16('a'=1, 'a'=2)", [0; 9]),
             ("Bool", [2; 9]),
         ] {
             let mut reply = vec![1, 0, 0, 1, 1];
@@ -548,6 +554,57 @@ mod tests {
         put_text(&mut reply, &"\0".repeat(1000));
         reply.push(5);
         assert_eq!(response(reply).await.unwrap_err().kind, Kind::Protocol);
+    }
+
+    #[tokio::test]
+    async fn native_timestamp_precision_enum_labels_and_wide_durations_survive_decoding() {
+        let mut reply = vec![1, 0, 0, 5, 2];
+        field(&mut reply, "at", "DateTime64(4, 'UTC')");
+        reply.extend((-1i64).to_le_bytes());
+        reply.extend(1200i64.to_le_bytes());
+        field(&mut reply, "local", "DateTime64(6, 'Asia/Kolkata')");
+        reply.extend(0i64.to_le_bytes());
+        reply.extend(1i64.to_le_bytes());
+        field(&mut reply, "duration", "Time64(2)");
+        reply.extend(360000001i64.to_le_bytes());
+        reply.extend((-1i64).to_le_bytes());
+        field(
+            &mut reply,
+            "label",
+            r"Enum8(' spaced,= ' = -1, 'it\'s\n' = 1)",
+        );
+        reply.extend([255, 1]);
+        field(
+            &mut reply,
+            "labels",
+            r"Array(Enum16('雪' = 255, '\x41' = 1))",
+        );
+        reply.extend(2u64.to_le_bytes());
+        reply.extend(2u64.to_le_bytes());
+        reply.extend(255i16.to_le_bytes());
+        reply.extend(1i16.to_le_bytes());
+        reply.push(5);
+        let rows = response(reply).await.unwrap().rows;
+        assert_eq!(
+            rows[0],
+            [
+                Some("1969-12-31T23:59:59.9999+00:00".into()),
+                Some("1970-01-01T05:30:00.000000+05:30".into()),
+                Some("1000:00:00.01".into()),
+                Some(" spaced,= ".into()),
+                Some(r#"["雪","A"]"#.into()),
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            [
+                Some("1970-01-01T00:00:00.1200+00:00".into()),
+                Some("1970-01-01T05:30:00.000001+05:30".into()),
+                Some("-00:00:00.01".into()),
+                Some("it's\n".into()),
+                Some("[]".into()),
+            ]
+        );
     }
 
     #[tokio::test]

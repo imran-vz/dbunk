@@ -4,6 +4,7 @@
 //! Never retry an INSERT using another transport.
 mod literals;
 mod number;
+mod typed;
 
 use super::Error;
 use sqlparser::{

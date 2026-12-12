@@ -151,6 +151,22 @@ impl Layout {
         let boxed = |s: &str| child(s).map(Box::new);
         let ty = match (name, args.as_deref()) {
             ("Date32", None) => Self::Date32,
+            ("Enum8", Some(entries)) => Self::Scalar(Type::Enum8(super::labels::parse(entries)?)),
+            ("Enum16", Some(entries)) => Self::Scalar(Type::Enum16(super::labels::parse(entries)?)),
+            ("Decimal", Some([precision, scale])) => {
+                let precision = precision.parse::<usize>().map_err(|_| invalid())?;
+                let scale = scale.parse::<usize>().map_err(|_| invalid())?;
+                if scale > precision {
+                    return Err(invalid());
+                }
+                Self::Scalar(match precision {
+                    1..=9 => Type::Decimal32(scale),
+                    10..=18 => Type::Decimal64(scale),
+                    19..=38 => Type::Decimal128(scale),
+                    39..=76 => Type::Decimal256(scale),
+                    _ => return Err(invalid()),
+                })
+            }
             ("Bool", None) => Self::Bool,
             ("Time", None) => Self::Time(None),
             ("Time64", Some([scale])) => {
@@ -230,7 +246,12 @@ impl Layout {
                     .map_err(|_| invalid())?;
                 if matches!(
                     scalar,
-                    Type::Array(_)
+                    Type::Decimal32(10..)
+                        | Type::Decimal64(19..)
+                        | Type::Decimal128(39..)
+                        | Type::Decimal256(77..)
+                        | Type::DateTime64(10.., _)
+                        | Type::Array(_)
                         | Type::Map(..)
                         | Type::Tuple(_)
                         | Type::Nullable(_)
