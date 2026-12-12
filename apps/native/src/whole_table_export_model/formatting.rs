@@ -18,12 +18,6 @@ pub fn prepare(
     if route(options)? {
         return Err("CSV requires the streaming transfer tool".into());
     }
-    let columns = data
-        .columns
-        .iter()
-        .map(|column| column.name.as_str())
-        .collect::<Vec<_>>();
-    let rows = data.rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let scope = files::Source {
         completeness: files::Completeness::Complete,
         scope: files::Scope::CompleteResult,
@@ -34,6 +28,21 @@ pub fn prepare(
     } else {
         files::Compression::None
     };
+    if let Some(format) = stream_format(options.format) {
+        let columns = data
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        return files::prepare_table(format, &columns, &data.rows, compression, scope, cancel)
+            .map_err(|e| e.to_string());
+    }
+    let columns = data
+        .columns
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect::<Vec<_>>();
+    let rows = data.rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
     if options.format == ExportFormat::Xlsx {
         return files::prepare_xlsx(
             &files::XlsxTable {
@@ -115,7 +124,41 @@ mod tests {
         }
     }
     #[test]
-    fn complete_source_all_six_formats_and_exact_json_sql_values() {
+    fn portable_captures_preserve_explicit_nulls_and_exact_server_text() {
+        let data = data();
+        let token = files::Cancellation::default();
+        let encode = |format| {
+            prepare(
+                &data,
+                &ExportOptions {
+                    format,
+                    ..Default::default()
+                },
+                &token,
+            )
+        };
+        let jsonl = encode(ExportFormat::JsonLines).unwrap();
+        assert_eq!(
+            std::str::from_utf8(jsonl.bytes()).unwrap(),
+            concat!(
+                "{\"n\":\"9223372036854775807\"}\n",
+                "{\"n\":null}\n",
+                "{\"n\":\"NULL\"}\n",
+                "{\"n\":\"雪\"}\n"
+            )
+        );
+        let xml = encode(ExportFormat::Xml).unwrap();
+        let text = std::str::from_utf8(xml.bytes()).unwrap();
+        assert!(text.contains("<row><null/></row>"));
+        assert!(text.contains("<row><cell>NULL</cell></row>"));
+        let parquet = encode(ExportFormat::Parquet).unwrap();
+        assert!(parquet.bytes().starts_with(b"PAR1") && parquet.bytes().ends_with(b"PAR1"));
+        token.cancel();
+        assert!(encode(ExportFormat::Parquet).is_err());
+    }
+
+    #[test]
+    fn complete_source_formats_and_exact_json_sql_values() {
         let data = data();
         let cancel = files::Cancellation::default();
         for format in [

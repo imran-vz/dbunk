@@ -74,6 +74,7 @@ impl WholeTableExportView {
         // Loading a recipe is not an execution or permission token. Clear any
         // historical source so its next run necessarily captures fresh rows.
         self.capture = None;
-        self.status="Latest configuration loaded. Capture whole table or open CSV export explicitly; a new file picker is always required.".into();
+        self.status =
+            "Configuration loaded. Choose a fresh capture or stream to a new file.".into();
     }
 }

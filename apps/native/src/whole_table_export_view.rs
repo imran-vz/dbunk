@@ -1,5 +1,5 @@
-//! Options precede capture: scalable CSV uses the owned CSV transfer tool;
-//! other formats save a complete immutable capture through joined FileRuntime.
+//! CSV opens the dedicated transfer tool. JSON Lines, XML and Parquet
+//! can stream directly or use an existing complete, bounded capture.
 use crate::{
     bounded_field::Field,
     controller::Host,
@@ -19,11 +19,14 @@ use gpui::{
 use std::{cell::Cell, rc::Rc, sync::Arc};
 mod configurations;
 mod save;
+mod stream;
+pub use stream::StreamRequest;
 gpui::actions!(whole_table_export, [NextControl, PreviousControl]);
 pub enum WholeExportEvent {
     Back,
     Connect,
     Capture(TableExportRequest),
+    Stream(StreamRequest),
     Cancel,
     Csv(String),
     LoadConfigurations,
@@ -81,6 +84,8 @@ pub struct WholeTableExportView {
     can_cancel_read: bool,
     editable: bool,
     saving: bool,
+    streaming: bool,
+    stream_serial: u64,
     cancellation: Option<files::Cancellation>,
     status: String,
     root: FocusHandle,
@@ -114,7 +119,7 @@ impl WholeTableExportView {
         let events = cx.subscribe(&null, |_, _, _: &crate::bounded_field::Changed, cx| {
             cx.notify()
         });
-        Self{host,connection,schema,table,budget,_fields:lease,null,_null_events:events,capture:None,configurations:None,config_busy:false,format:0,encoding:ExportEncoding::Utf8,compression:ExportCompression::None,ready:false,reading:false,can_cancel_read:false,editable:true,saving:false,cancellation:None,status:"CSV uses the streaming transfer tool. Other formats require a complete bounded capture first.".into(),root:cx.focus_handle(),buttons:ACTIONS.iter().map(|_|cx.focus_handle()).collect()}
+        Self{host,connection,schema,table,budget,_fields:lease,null,_null_events:events,capture:None,configurations:None,config_busy:false,format:0,encoding:ExportEncoding::Utf8,compression:ExportCompression::None,ready:false,reading:false,can_cancel_read:false,editable:true,saving:false,streaming:false,stream_serial:0,cancellation:None,status:"CSV opens the transfer tool. JSON Lines, XML and Parquet can stream directly to a new file.".into(),root:cx.focus_handle(),buttons:ACTIONS.iter().map(|_|cx.focus_handle()).collect()}
     }
     pub fn focus(&self) -> FocusHandle {
         self.buttons[2].clone()
@@ -182,12 +187,27 @@ impl WholeTableExportView {
             self.capture.as_ref().map(|c| c.source.data().identity),
         )
     }
+    fn stream_format(&self) -> Option<dbunk_lib::backend::table_stream::Format> {
+        model::stream_format(FORMATS[self.format].0)
+    }
     fn raw_options(&self, cx: &gpui::App) -> Result<ExportOptions, &'static str> {
         let options = ExportOptions {
             format: FORMATS[self.format].0,
-            encoding: self.encoding,
-            compression: self.compression,
-            null_token: self.null.read(cx).value(cx)?,
+            encoding: if self.stream_format().is_some() {
+                ExportEncoding::Utf8
+            } else {
+                self.encoding
+            },
+            compression: if FORMATS[self.format].0 == ExportFormat::Parquet {
+                ExportCompression::None
+            } else {
+                self.compression
+            },
+            null_token: if self.stream_format().is_some() {
+                String::new()
+            } else {
+                self.null.read(cx).value(cx)?
+            },
         };
         options
             .validate()
@@ -222,7 +242,9 @@ impl WholeTableExportView {
                     && !self.reading
                     && !self.saving
                     && FORMATS[self.format].0 != ExportFormat::Xlsx
+                    && self.stream_format().is_none()
             }
+            Action::Compression if FORMATS[self.format].0 == ExportFormat::Parquet => false,
             Action::Connect => self.editable && !self.reading && !self.saving && !self.ready,
             Action::Capture => {
                 self.editable
@@ -298,6 +320,8 @@ impl WholeTableExportView {
                 Ok(options) => {
                     if options.format == ExportFormat::Csv {
                         cx.emit(WholeExportEvent::Csv(options.null_token));
+                    } else if let Some(format) = self.stream_format() {
+                        self.pick_stream(format, options, window, cx);
                     } else {
                         cx.emit(WholeExportEvent::Capture(self.request()));
                     }
@@ -324,7 +348,9 @@ impl WholeTableExportView {
             .filter(|(_, (action, _))| self.enabled(*action))
             .map(|(index, _)| self.buttons[index].clone())
             .collect::<Vec<_>>();
-        order.push(self.null.focus_handle(cx));
+        if self.stream_format().is_none() {
+            order.push(self.null.focus_handle(cx));
+        }
         let at = order
             .iter()
             .position(|focus| focus.contains_focused(window, cx));
@@ -382,7 +408,12 @@ impl WholeTableExportView {
             Action::Encoding if FORMATS[self.format].0 == ExportFormat::Xlsx => {
                 "Encoding: XLSX container".into()
             }
+            Action::Encoding if self.stream_format().is_some() => "UTF-8".into(),
             Action::Encoding => format!("Encoding: {:?}", self.encoding),
+            Action::Compression if FORMATS[self.format].0 == ExportFormat::Parquet => {
+                "Snappy".into()
+            }
+            Action::Capture if self.stream_format().is_some() => "Stream whole table".into(),
             Action::Compression => format!("Compression: {:?}", self.compression),
             Action::Capture if FORMATS[self.format].0 == ExportFormat::Csv => {
                 "Open CSV export".into()
@@ -419,8 +450,8 @@ impl Drop for WholeTableExportView {
 impl Render for WholeTableExportView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = format!("Whole table: {:?}.{:?}", self.schema, self.table);
-        let scope_disclosure = "Whole committed table only, including partition rows. No grid filters, projections or staged edits. CSV streams through its own review; other formats refuse oversized captures or output instead of truncating.";
-        let format_disclosure = "SQL, JSON and text values preserve captured server text. Dates and other output depend on the reader session. XLSX uses text cells; empty text appears blank. Existing files are never replaced.";
+        let scope_disclosure = "Whole committed table only, including partition rows. No grid filters, projections or staged edits. Stream whole table reads a fresh snapshot. Save captured table uses the existing bounded snapshot.";
+        let format_disclosure = "JSON Lines, XML and Parquet preserve server text and explicit nulls. Parquet uses Snappy. XLSX uses text cells. Existing files are never replaced.";
         div()
             .id("whole-table-export")
             .key_context("WholeTableExport")
@@ -480,11 +511,13 @@ impl Render for WholeTableExportView {
                                     .text_color(crate::style::dim()),
                             ),
                     )
-                    .child(crate::ui::labelled(
-                        "NULL token",
-                        crate::object_ddl_view::well(self.null.clone()),
-                        None,
-                    )),
+                    .when(self.stream_format().is_none(), |body| {
+                        body.child(crate::ui::labelled(
+                            "NULL token",
+                            crate::object_ddl_view::well(self.null.clone()),
+                            None,
+                        ))
+                    }),
             )
             .child(crate::ui::grow())
             .child(

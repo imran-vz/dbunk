@@ -7,6 +7,7 @@ const MAX_SQL_BYTES: usize = 512 * 1024;
 pub(super) fn capture(
     request: &TableExportRequest,
     columns: &[TableExportColumn],
+    streaming: bool,
 ) -> Result<String, CatalogError> {
     request.validate()?;
     // Bound every input before building scratch strings. The independent final
@@ -37,12 +38,15 @@ pub(super) fn capture(
     }
     write!(
         raw,
-        " FROM {}.{} AS t LIMIT {} OFFSET 0",
+        " FROM {}.{} AS t",
         crate::quote_double(&request.schema),
         crate::quote_double(&request.table),
-        bounds::row_limit(columns.len()) + 1
     )
     .unwrap();
+    if !streaming {
+        write!(raw, " LIMIT {}", bounds::row_limit(columns.len()) + 1).unwrap();
+    }
+    raw.push_str(" OFFSET 0");
     let guard = if columns.is_empty() {
         "FALSE".into()
     } else {

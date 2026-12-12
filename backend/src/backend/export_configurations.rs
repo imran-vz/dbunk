@@ -24,6 +24,9 @@ pub enum ExportFormat {
     Markdown,
     Txt,
     Xlsx,
+    JsonLines,
+    Xml,
+    Parquet,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +56,13 @@ impl ExportOptions {
             || self.null_token.capacity() > MAX_CONFIGURATION_HEAP_BYTES
         {
             Err(ExportConfigurationError::TooLarge)
+        } else if (matches!(
+            self.format,
+            ExportFormat::JsonLines | ExportFormat::Xml | ExportFormat::Parquet
+        ) && self.encoding != ExportEncoding::Utf8)
+            || (self.format == ExportFormat::Parquet && self.compression != ExportCompression::None)
+        {
+            Err(ExportConfigurationError::Invalid)
         } else {
             Ok(())
         }

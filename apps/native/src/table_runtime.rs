@@ -122,6 +122,7 @@ pub enum TableCommand {
     ServerDetails(u64),
     Overview(u64, dbunk_lib::backend::overview::RelationStatsRequest),
     WholeTableExport(u64, dbunk_lib::backend::table_export::TableExportRequest),
+    StreamWholeTable(u64, Box<crate::whole_table_export_view::StreamRequest>),
     DdlExport(u64, dbunk_lib::backend::ddl_export::DdlExportRequest),
     SchemaMap(u64, SchemaMapRequest),
     MapPreferencesLoad(u64, SchemaMapPreferenceScope),
@@ -157,6 +158,7 @@ pub enum TableMessage {
     TableDdlObserved(u64, DdlObserved),
     TableDdlReviewed(u64, DdlReviewed),
     TableDdlApplied(u64, DdlApplied),
+    StreamWholeTable(u64, Result<(u64, u64), String>),
     WholeTableExport(
         u64,
         DataResult<dbunk_lib::backend::table_export::TableExportCapture>,
@@ -475,6 +477,9 @@ fn message_bytes(message: &TableMessage) -> usize {
             .checked_heap_bytes()
             .unwrap_or(usize::MAX)
             .max(encoded_size(snapshot)),
+        TableMessage::StreamWholeTable(_, result) => {
+            result.as_ref().err().map_or(0, |error| error.capacity())
+        }
         TableMessage::WholeTableExport(_, Ok(capture)) => capture
             .checked_heap_bytes()
             .unwrap_or(usize::MAX)
@@ -952,6 +957,10 @@ impl TableBackend for Backend {
                     id,
                     self.overview(document, request).await.map_err(Arc::new),
                 ),
+                TableCommand::StreamWholeTable(id, request) => TableMessage::StreamWholeTable(
+                    id,
+                    (*request).run(self.clone(), document.clone()).await,
+                ),
                 TableCommand::WholeTableExport(id, request) => TableMessage::WholeTableExport(
                     id,
                     self.capture_table_export(document, request)
@@ -1250,7 +1259,8 @@ async fn run_request<B: TableBackend>(
     // lose delivery, which the exact durable journal must retain as unknown.
     if matches!(
         command,
-        TableCommand::TableDdlObserve(..)
+        TableCommand::StreamWholeTable(..)
+            | TableCommand::TableDdlObserve(..)
             | TableCommand::TableDdlReview(..)
             | TableCommand::TableDdlApply(..)
             | TableCommand::TableDdlConfirm(..)
@@ -1270,7 +1280,12 @@ async fn run_request<B: TableBackend>(
             .fail(TableError::Delivery(DeliveryFailure::Full));
         return false;
     }
+    let stream_cancel = match &command {
+        TableCommand::StreamWholeTable(_, request) => Some(request.cancel.clone()),
+        _ => None,
+    };
     let response_reservation = match &command {
+        TableCommand::StreamWholeTable(..) => Some(16 * 1024),
         TableCommand::TableDdlObserve(..)
         | TableCommand::TableDdlReview(..)
         | TableCommand::TableDdlApply(..)
@@ -1326,6 +1341,7 @@ async fn run_request<B: TableBackend>(
                         None => delivery.send(response),
                     };
                 }
+                if let Some(cancel)=&stream_cancel { cancel.cancel(); }
                 // Once dispatched, only the backend can settle apply outcome.
                 if !cancel_request(backend, document, delivery, stop).await { return false; }
             }
@@ -1466,6 +1482,10 @@ fn cancelled(command: TableCommand) -> TableMessage {
                 dbunk_lib::backend::objects::CatalogError::Cancelled,
             ))),
         ),
+        TableCommand::StreamWholeTable(id, request) => {
+            request.cancel.cancel();
+            TableMessage::StreamWholeTable(id, Err("Export cancelled".into()))
+        }
         TableCommand::WholeTableExport(id, _) => TableMessage::WholeTableExport(
             id,
             Err(Arc::new(DataError::Catalog(

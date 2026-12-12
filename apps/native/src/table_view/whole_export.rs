@@ -61,6 +61,9 @@ impl TableView {
                             this.request_whole_config(Some((options.clone(), revision.clone())), cx)
                         }
                         WholeExportEvent::Connect => this.begin_connect(cx),
+                        WholeExportEvent::Stream(request) => {
+                            this.stream_whole_export(request.clone(), cx)
+                        }
                         WholeExportEvent::Capture(request) => {
                             this.capture_whole_export(request.clone(), cx)
                         }
@@ -107,6 +110,74 @@ impl TableView {
         self.whole_export.events = None;
         cx.notify();
     }
+    fn stream_whole_export(
+        &mut self,
+        request: crate::whole_table_export_view::StreamRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| {
+            if !self.editable
+                || self.busy
+                || self.changes.read(cx).navigation_blocked()
+                || self.whole_export.view.is_none()
+                || request.cancel.is_cancelled()
+                || request.target.schema != self.state.schema
+                || request.target.table != self.state.table
+            {
+                return Err("Table unavailable or export cancelled");
+            }
+            let controls = self
+                .controls
+                .as_ref()
+                .ok_or("Connect before streaming the table")?;
+            let id = self.whole_export.read.begin()?;
+            if let Err(error) = controls.send(TableCommand::StreamWholeTable(id, Box::new(request)))
+            {
+                self.whole_export.read.clear();
+                return Err(error);
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.busy = true;
+                self.status = "Streaming whole table".into();
+            }
+            Err(message) => {
+                self.status = message.into();
+                if let Some(view) = &self.whole_export.view {
+                    view.update(cx, |view, cx| view.finish_stream(message.into(), cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn settle_whole_stream(
+        &mut self,
+        id: u64,
+        result: Result<(u64, u64), String>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.whole_export.read.busy() {
+            return;
+        }
+        self.whole_export.read.settle(id);
+        if self.whole_export.read.busy() {
+            return;
+        }
+        self.busy = false;
+        // A cancel racing publication may lose. Always show the actual receipt.
+        self.status = match result {
+            Ok((rows, bytes)) => format!("Saved {rows} committed rows · {bytes} bytes"),
+            Err(message) => format!("Table export stopped. {message}"),
+        };
+        if let Some(view) = &self.whole_export.view {
+            view.update(cx, |view, cx| view.finish_stream(self.status.clone(), cx));
+        }
+        cx.notify();
+    }
+
     fn capture_whole_export(&mut self, request: TableExportRequest, cx: &mut Context<Self>) {
         if !self.editable
             || self.busy

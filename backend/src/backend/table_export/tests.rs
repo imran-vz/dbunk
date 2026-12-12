@@ -23,6 +23,12 @@ async fn table_export_foreign_closed_and_invalid_documents_refuse_before_credent
         other.capture_table_export(&doc, request.clone()).await,
         Err(DataError::Document(_))
     ));
+    let (sink, mut input) = crate::backend::table_stream::channel(Default::default());
+    assert!(matches!(
+        other.stream_table_export(&doc, request.clone(), sink).await,
+        Err(DataError::Document(_))
+    ));
+    assert!(input.recv().await.is_none());
     let invalid = TableExportRequest {
         table: String::new(),
         ..request.clone()
@@ -34,6 +40,14 @@ async fn table_export_foreign_closed_and_invalid_documents_refuse_before_credent
         ))
     ));
     backend.close_data_document(&doc).await.unwrap();
+    let (sink, mut input) = crate::backend::table_stream::channel(Default::default());
+    assert!(matches!(
+        backend
+            .stream_table_export(&doc, request.clone(), sink)
+            .await,
+        Err(DataError::Document(_))
+    ));
+    assert!(input.recv().await.is_none());
     assert!(matches!(
         backend.capture_table_export(&doc, request).await,
         Err(DataError::Document(_))

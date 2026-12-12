@@ -619,7 +619,13 @@ impl TableView {
     pub fn mark_disconnected(&mut self, cx: &mut Context<Self>) {
         self.whole_export.read.clear();
         if let Some(view) = &self.whole_export.view {
-            view.update(cx, |view, cx| view.fail("Disconnected; retained export capture is historical. Reconnect to capture again".into(), cx));
+            view.update(cx, |view, cx| {
+                view.fail(
+                    "Disconnected. Reconnect to capture the table again.".into(),
+                    cx,
+                );
+                view.disconnect_stream(cx);
+            });
         }
         self.references = None;
         self.pending_reference = None;
@@ -1288,6 +1294,7 @@ impl TableView {
             return false;
         };
         match message.into_message() {
+            TableMessage::StreamWholeTable(id, result) => self.settle_whole_stream(id, result, cx),
             TableMessage::WholeTableExport(id, result) => self.settle_whole_export(id, result, cx),
             TableMessage::ForeignKeys(id, result)
                 if self

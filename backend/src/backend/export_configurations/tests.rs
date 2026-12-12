@@ -239,3 +239,26 @@ async fn encoded_escape_expansion_refuses_before_commit() {
     );
     backend.shutdown().await.unwrap();
 }
+
+#[test]
+fn portable_table_formats_round_trip_only_supported_encodings_and_compression() {
+    for format in [
+        ExportFormat::JsonLines,
+        ExportFormat::Xml,
+        ExportFormat::Parquet,
+    ] {
+        let mut options = ExportOptions {
+            format,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&options).unwrap();
+        let stored: ExportOptions = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stored, options);
+        stored.validate().unwrap();
+        options.encoding = ExportEncoding::Utf16Le;
+        assert_eq!(options.validate(), Err(ExportConfigurationError::Invalid));
+        options.encoding = ExportEncoding::Utf8;
+        options.compression = ExportCompression::Gzip;
+        assert_eq!(options.validate().is_ok(), format != ExportFormat::Parquet);
+    }
+}

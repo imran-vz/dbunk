@@ -10,7 +10,7 @@ pub use formatting::prepare;
 pub const SHARED_BYTES: usize = 128 * 1024 * 1024;
 pub const FIELD_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE_WORK_BYTES: usize = 36 * 1024 * 1024;
-pub const FORMATS: [(ExportFormat, &str); 7] = [
+pub const FORMATS: [(ExportFormat, &str); 10] = [
     (ExportFormat::Csv, "CSV"),
     (ExportFormat::Json, "JSON"),
     (ExportFormat::Sql, "SQL INSERT"),
@@ -18,7 +18,21 @@ pub const FORMATS: [(ExportFormat, &str); 7] = [
     (ExportFormat::Markdown, "Markdown"),
     (ExportFormat::Txt, "Text"),
     (ExportFormat::Xlsx, "XLSX"),
+    (ExportFormat::JsonLines, "JSON Lines"),
+    (ExportFormat::Xml, "XML"),
+    (ExportFormat::Parquet, "Parquet"),
 ];
+
+pub fn stream_format(format: ExportFormat) -> Option<dbunk_lib::backend::table_stream::Format> {
+    use dbunk_lib::backend::table_stream::Format;
+    match format {
+        ExportFormat::JsonLines => Some(Format::JsonLines),
+        ExportFormat::Xml => Some(Format::Xml),
+        ExportFormat::Parquet => Some(Format::Parquet),
+        _ => None,
+    }
+}
+
 pub struct Lease {
     budget: Rc<Cell<usize>>,
     bytes: usize,
@@ -117,6 +131,9 @@ pub fn extension(format: ExportFormat) -> &'static str {
         ExportFormat::Markdown => "md",
         ExportFormat::Txt => "txt",
         ExportFormat::Xlsx => "xlsx",
+        ExportFormat::JsonLines => "jsonl",
+        ExportFormat::Xml => "xml",
+        ExportFormat::Parquet => "parquet",
     }
 }
 #[derive(Default)]

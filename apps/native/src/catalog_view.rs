@@ -714,6 +714,7 @@ impl CatalogView {
                 }
             }
             TableMessage::Structure(..)
+            | TableMessage::StreamWholeTable(..)
             | TableMessage::WholeTableExport(..)
             | TableMessage::DdlExport(..)
             | TableMessage::Catalog(..)

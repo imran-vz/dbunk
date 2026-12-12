@@ -87,6 +87,19 @@ pub(super) async fn read(
     connection: String,
     request: TableExportRequest,
 ) -> Result<TableExportCapture, CatalogError> {
+    let data = read_into(client, timeout, connection, request, None).await?;
+    Ok(TableExportCapture(Arc::new(data)))
+}
+
+// Both paths hold the same relation lock and verify the row type and
+// catalog identity. Only the retained path applies aggregate result caps.
+pub(super) async fn read_into(
+    client: &Client,
+    timeout: Option<u32>,
+    connection: String,
+    request: TableExportRequest,
+    sink: Option<crate::backend::table_stream::Sink>,
+) -> Result<TableExportData, CatalogError> {
     let started = chrono::Utc::now().to_rfc3339();
     begin_snapshot(client, timeout).await?;
     client.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL DateStyle TO ISO; SET LOCAL TIME ZONE 'UTC'; SET LOCAL bytea_output='hex'; SET LOCAL client_encoding='UTF8'").await.map_err(db)?;
@@ -137,8 +150,27 @@ pub(super) async fn read(
     // AccessShare now fences relation-definition changes through completion.
     // All cells are read by one SELECT and therefore one coherent MVCC snapshot.
     let metadata_columns = columns(client, target.oid).await?;
+    let mut writer = match sink {
+        Some(sink) => {
+            let limit = timeout.filter(|ms| *ms > 0).unwrap_or(300_000).min(300_000);
+            client
+                .batch_execute(&format!("SET LOCAL statement_timeout = {limit}"))
+                .await
+                .map_err(db)?;
+            let names = metadata_columns.iter().map(|c| c.name.clone()).collect();
+            Some(
+                sink.start(names)
+                    .map_err(|_| CatalogError::TableExportLimit)?,
+            )
+        }
+        None => None,
+    };
     let statement = client
-        .prepare(&sql::capture(&request, &metadata_columns)?)
+        .prepare(&sql::capture(
+            &request,
+            &metadata_columns,
+            writer.is_some(),
+        )?)
         .await
         .map_err(db)?;
     let mut data = TableExportData {
@@ -179,7 +211,9 @@ pub(super) async fn read(
         if get::<Option<bool>>(&row, 1)?.is_none() {
             continue;
         }
-        if get::<bool>(&row, 2)? || data.rows.len() == bounds::row_limit(data.columns.len()) {
+        if get::<bool>(&row, 2)?
+            || (writer.is_none() && data.rows.len() == bounds::row_limit(data.columns.len()))
+        {
             return Err(CatalogError::TableExportLimit);
         }
         let cells = (0..data.columns.len())
@@ -190,6 +224,25 @@ pub(super) async fn read(
             .flatten()
             .try_fold(0usize, |n, s| n.checked_add(s.len()))
             .ok_or(CatalogError::TableExportLimit)?;
+        if let Some(writer) = &mut writer {
+            if row_text > MAX_TABLE_EXPORT_TEXT_BYTES
+                || cells
+                    .iter()
+                    .flatten()
+                    .any(|s| s.len() > MAX_TABLE_EXPORT_FIELD_BYTES)
+            {
+                return Err(CatalogError::TableExportLimit);
+            }
+            let values = cells
+                .into_iter()
+                .map(|value| value.map(str::to_owned))
+                .collect();
+            writer
+                .push(values)
+                .await
+                .map_err(|_| CatalogError::Cancelled)?;
+            continue;
+        }
         text = text
             .checked_add(row_text)
             .filter(|n| *n <= MAX_TABLE_EXPORT_TEXT_BYTES)
@@ -224,6 +277,9 @@ pub(super) async fn read(
                 .collect(),
         );
     }
+    if let Some(writer) = writer {
+        writer.finish().await.map_err(|_| CatalogError::Cancelled)?;
+    }
     if relation(client, &request).await? != target
         || columns(client, target.oid).await? != data.columns
     {
@@ -233,5 +289,5 @@ pub(super) async fn read(
     data.captured_end = chrono::Utc::now().to_rfc3339();
     data.checked_heap_bytes()
         .ok_or(CatalogError::TableExportLimit)?;
-    Ok(TableExportCapture(Arc::new(data)))
+    Ok(data)
 }
