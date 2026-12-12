@@ -2,6 +2,8 @@
 //! when the declared function, version and input type fix its wire format.
 //! A state is shown as a JSON object retaining its components. In particular,
 //! an average is still a sum and count, never a rounded quotient.
+mod arena;
+mod sequence;
 use super::{
     append, bytes, charge, protocol, render_string, scalar, var, Error, Layout, Reader, Type,
 };
@@ -17,7 +19,7 @@ enum Kind {
     Kahan,
     Average(Type),
     Single(&'static str, Type),
-    Group(Type, Option<u64>),
+    Sequence(sequence::Sequence),
 }
 
 pub(in crate::clickhouse::native) struct State {
@@ -51,16 +53,25 @@ fn plain_number(value: &Type) -> bool {
 impl State {
     pub(in crate::clickhouse::native) fn parse(
         name: &str,
-        value: Option<Layout>,
+        mut values: Vec<Layout>,
     ) -> Result<Self, Error> {
         // count(Nullable(T)) uses its own adapter with the same count state.
-        if name == "count" {
+        if name == "count" && values.len() <= 1 {
             return Ok(Self {
                 kind: Kind::Count,
                 nullable: false,
             });
         }
-        let (ty, nullable) = match value.ok_or_else(unsupported)? {
+        if let Some(sequence) = sequence::Sequence::parse(name, &mut values)? {
+            return Ok(Self {
+                kind: Kind::Sequence(sequence),
+                nullable: false,
+            });
+        }
+        if values.len() != 1 {
+            return Err(unsupported());
+        }
+        let (ty, nullable) = match values.pop().ok_or_else(unsupported)? {
             Layout::Nullable(inner) => (*inner, true),
             other => (other, false),
         };
@@ -84,26 +95,6 @@ impl State {
                     _ => "anyLast",
                 };
                 Kind::Single(label, ty)
-            }
-            _ if !nullable
-                && (plain_number(&ty)
-                    || matches!(
-                        ty,
-                        Type::String | Type::Date | Type::DateTime(_) | Type::Ipv4
-                    )) =>
-            {
-                let limit = if name == "groupArray" {
-                    None
-                } else {
-                    let limit = name
-                        .strip_prefix("groupArray(")
-                        .and_then(|s| s.strip_suffix(')'))
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|n| *n != 0)
-                        .ok_or_else(unsupported)?;
-                    Some(limit)
-                };
-                Kind::Group(ty, limit)
             }
             _ => return Err(unsupported()),
         };
@@ -166,21 +157,7 @@ impl State {
                 }
                 out.push('}');
             }
-            Kind::Group(ty, limit) => {
-                let count = var(input).await?;
-                if count > 1_000_000 || count > input.limit() || limit.is_some_and(|n| count > n) {
-                    return Err(protocol("Invalid or oversized ClickHouse groupArray state"));
-                }
-                charge(remaining, count as usize)?;
-                out.push_str("{\"groupArray\":[");
-                for i in 0..count {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item(&mut out, input, ty, remaining).await?;
-                }
-                out.push_str("]}");
-            }
+            Kind::Sequence(series) => series.read(input, &mut out, remaining).await?,
         }
         Ok(out)
     }
@@ -203,7 +180,13 @@ async fn item(
     let value = scalar(input, ty, true).await?;
     let quoted = matches!(
         ty,
-        Type::String | Type::Date | Type::DateTime(_) | Type::Ipv4
+        Type::String
+            | Type::Date
+            | Type::DateTime(_)
+            | Type::DateTime64(..)
+            | Type::Ipv4
+            | Type::Ipv6
+            | Type::Uuid
     ) || matches!(value.as_str(), "NaN" | "inf" | "-inf");
     append(out, &Some(value), quoted, remaining)
 }

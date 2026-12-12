@@ -115,13 +115,171 @@ async fn malformed_and_opaque_aggregate_states_are_never_skipped_or_guessed() {
         assert!(response(packet(&ty, 1, payload)).await.is_err(), "{name}");
     }
     for name in [
-        "uniqExact, UInt64",
+        "uniqHLL12, UInt64",
         "7, count",
-        "groupArraySample(100), String",
+        "groupArraySample(0), String",
         "avg, Array(UInt32)",
     ] {
         let ty = format!("AggregateFunction({name})");
         let err = response(packet(&ty, 1, b"x")).await.unwrap_err();
         assert!(err.message.contains("finalizeAggregation"), "{name}");
     }
+}
+
+#[tokio::test]
+async fn distinct_states_distinguish_original_numbers_and_irreversible_hashes() {
+    check(
+        "AggregateFunction(uniqExact, UInt16)",
+        &[2, 1, 0, 0, 2, 0],
+        &[r#"{"uniqExact":[1,512]}"#, r#"{"uniqExact":[]}"#],
+    )
+    .await;
+    for name in [
+        "uniqExact, String",
+        "uniqExact, IPv6",
+        "uniqExact, UInt64, String",
+        "uniqExact, Tuple(Int32, String)",
+    ] {
+        let mut raw = vec![1];
+        raw.extend(0..16);
+        check(
+            &format!("AggregateFunction({name})"),
+            &raw,
+            &[r#"{"uniqExactHashes":["0x000102030405060708090a0b0c0d0e0f"]}"#],
+        )
+        .await;
+    }
+    check(
+        "AggregateFunction(uniq, UInt64)",
+        &[2, 1, 4, 0, 0, 0],
+        &[r#"{"skipDegree":2,"hashes":[4]}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn exact_samples_and_tdigest_centroids_keep_state_instead_of_returning_a_percentile() {
+    let mut samples = vec![2];
+    samples.extend((-7_i32).to_le_bytes());
+    samples.extend(216_i32.to_le_bytes());
+    check(
+        "AggregateFunction(quantilesExact(0.5, 0.95), Decimal(9, 2))",
+        &samples,
+        &[r#"{"samples":[-0.07,2.16]}"#],
+    )
+    .await;
+    let mut centroids = vec![2];
+    for n in [1.25_f32, 2., 3., 5.] {
+        centroids.extend(n.to_le_bytes());
+    }
+    check(
+        "AggregateFunction(quantileTDigest(0.75), UInt64)",
+        &centroids,
+        &[r#"{"centroids":[[1.25,2],[3,5]]}"#],
+    )
+    .await;
+    let mut last = vec![2, 3, 2];
+    last.extend(3_u64.to_le_bytes());
+    check(
+        "AggregateFunction(groupArrayLast(2), UInt8)",
+        &last,
+        &[r#"{"groupArrayLast":[3,2],"totalValues":3}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn frame_boundaries_distinguish_contiguous_arrays_and_serialized_nested_groups() {
+    check(
+        "AggregateFunction(groupUniqArray, Array(UInt16))",
+        &[2, 4, 1, 0, 0, 2, 0],
+        &[r#"{"groupUniqArray":[[1,512],[]]}"#],
+    )
+    .await;
+    check(
+        "AggregateFunction(groupArray, Decimal(9, 2))",
+        &[1, 4, 202, 0, 0, 0],
+        &[r#"{"groupArray":[2.02]}"#],
+    )
+    .await;
+    let mut inner = vec![7];
+    inner.extend(2_u64.to_le_bytes());
+    inner.push(0);
+    inner.extend(3_u64.to_le_bytes());
+    inner.extend(b"Hi\0");
+    inner.push(1);
+    let mut group = vec![1, inner.len() as u8];
+    group.extend(inner);
+    let ty = "AggregateFunction(groupArray, Tuple(UInt8, Array(Nullable(String))))";
+    check(ty, &group, &[r#"{"groupArray":[[7,["Hi",null]]]}"#]).await;
+    for delta in [-1, 1] {
+        let mut bad = group.clone();
+        bad[1] = bad[1].checked_add_signed(delta).unwrap();
+        assert!(response(packet(ty, 1, &bad)).await.is_err());
+    }
+    check(
+        "AggregateFunction(groupUniqArray(3), String)",
+        b"\x02\x01a\x01b",
+        &[r#"{"groupUniqArray":["a","b"]}"#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn aggregate_counts_flags_and_declared_parameters_are_bounded() {
+    for (spec, payload) in [
+        ("uniq, String", &[33, 0][..]),
+        ("uniqExact, UInt32", &[0xff, 0xff, 0xff, 0x7f][..]),
+        (
+            "quantileTDigest(0.4), Float32",
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ),
+        ("quantileExact(1.1), UInt8", &[0][..]),
+        ("groupUniqArray(1), UInt8", &[2, 1, 2][..]),
+        (
+            "groupArrayLast(1), Int8",
+            &[1, 5, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ),
+        (
+            "groupArray, Array(Int32)",
+            &[1, 8, 255, 255, 255, 255, 255, 255, 255, 255][..],
+        ),
+    ] {
+        assert!(
+            response(packet(&format!("AggregateFunction({spec})"), 1, payload))
+                .await
+                .is_err(),
+            "{spec}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reservoir_and_sampled_arrays_place_sampling_metadata_on_opposite_sides() {
+    let mut reservoir = 2_u64.to_le_bytes().to_vec();
+    reservoir.extend(99_u64.to_le_bytes());
+    put_text(&mut reservoir, "2 3 5");
+    reservoir.extend([7, 11]);
+    check(
+        "AggregateFunction(quantile(0.5), UInt8)",
+        &reservoir,
+        &[r#"{"capacity":2,"totalValues":99,"rngState":"2 3 5","samples":[7,11]}"#],
+    )
+    .await;
+    let mut array = vec![1, 42, 0];
+    array.extend(4_u64.to_le_bytes());
+    put_text(&mut array, "2 3 5");
+    check(
+        "AggregateFunction(groupArraySample(1, 17), UInt16)",
+        &array,
+        &[r#"{"groupArraySample":[42],"totalValues":4,"rngState":"2 3 5"}"#],
+    )
+    .await;
+    reservoir.truncate(16);
+    put_var(&mut reservoir, 4097);
+    assert!(
+        response(packet("AggregateFunction(quantile, UInt8)", 1, &reservoir))
+            .await
+            .is_err()
+    );
 }

@@ -238,15 +238,15 @@ impl Layout {
             ("SimpleAggregateFunction", Some([_, value])) => child(value)?,
             ("AggregateFunction", Some(args)) => {
                 let args = args.strip_prefix(&["0"]).unwrap_or(args);
-                let (name, value) = match args {
-                    [name] => (*name, None),
-                    [name, value] => (
-                        *name,
-                        Some(child(value).map_err(|_| aggregate::unsupported())?),
-                    ),
-                    _ => return Err(aggregate::unsupported()),
-                };
-                Self::Aggregate(Box::new(aggregate::State::parse(name, value)?))
+                let (name, types) = args.split_first().ok_or_else(aggregate::unsupported)?;
+                if types.len() > 64 {
+                    return Err(aggregate::unsupported());
+                }
+                let decoded = types
+                    .iter()
+                    .map(|ty| child(ty).map_err(|_| aggregate::unsupported()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Self::Aggregate(Box::new(aggregate::State::parse(name, decoded)?))
             }
             ("Tuple" | "Nested", Some(fields)) => {
                 let mut names = HashSet::new();
