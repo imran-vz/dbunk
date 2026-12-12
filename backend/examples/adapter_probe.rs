@@ -262,6 +262,37 @@ async fn main() -> Result<(), String> {
         let copied = target.browse("main", "shape_target").await?;
         assert_eq!(copied.len(), 5);
         assert!(selected.rows.iter().all(|row| copied.contains(row)));
+        let workbook = root.path().join("rows.xlsx");
+        let expected = vec![Some("980001".to_owned()), Some("雪, A&B".to_owned())];
+        tokio::task::block_in_place(|| {
+            let sheet = result_files::XlsxTable {
+                columns: &["id", "label"],
+                rows: &[&expected],
+                source_columns: None,
+                sheet_name: "Export",
+                null_as: "\\N",
+                source: result_files::Source {
+                    completeness: result_files::Completeness::Complete,
+                    scope: result_files::Scope::RetainedRows,
+                    row_count: 1,
+                },
+            };
+            let token = result_files::Cancellation::default();
+            let data = result_files::prepare_xlsx(&sheet, result_files::Compression::None, &token)
+                .map_err(|e| e.to_string())?;
+            result_files::publish_new(data, &workbook, &token).map_err(|e| e.to_string())?;
+            verify_file_import(
+                grid_changes::Driver::SQLite(session.clone()),
+                "main",
+                "shape_target",
+                &workbook,
+                1,
+            )
+        })?;
+        assert!(target
+            .browse("main", "shape_target")
+            .await?
+            .contains(&expected));
         session
             .execute(session.ticket(), "DELETE FROM shape_target".into(), true)
             .await
@@ -351,14 +382,15 @@ async fn main() -> Result<(), String> {
             json!({"engine":"PostgreSQL","database":"postgres","tls":{"mode":"disable"},"driverOptions":{"applicationName":"dbunk_probe","lockTimeoutMs":1200}})
         }
         "mysql" | "mysql-socket" | "mysql-tls" | "mysql-verified" | "mariadb"
-        | "mysql-failover" | "mysql-route" => {
+        | "mysql-failover" | "mysql-route" | "mysql-legacy" | "mariadb-legacy" | "mysql-sjis"
+        | "mariadb-sjis" => {
             json!({"engine":"MySQL","database":"dbunk","ssl":kind=="mysql-tls","options":{"mysqlTls":if kind=="mysql-tls" {"required"} else {"disabled"}}})
         }
         "redis" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster" | "sentinel" => {
             json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":true,"redisCluster":kind=="redis-cluster"}})
         }
         "clickhouse" | "clickhouse-tcp" | "clickhouse-tls" | "clickhouse-tcp-tls" => {
-            json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192,join_algorithm='direct,hash',date_time_input_format=best_effort"}})
+            json!({"engine":"ClickHouse","database":"default","useHttps":kind.ends_with("-tls"),"urlPath":"","options":{"clickhouseNative":kind.contains("-tcp"),"clickhouseSession":!kind.contains("-tcp"),"clickhouseSettings":"max_block_size=8192,join_algorithm='direct,hash',date_time_input_format=best_effort,optimize_functions_to_subcolumns=true,prefer_column_name_to_alias=true,max_bytes_before_remerge_sort=65536"}})
         }
         "sqlserver" | "sqlserver-tls" | "sqlserver-verified" | "sqlserver-strict"
         | "sqlserver-ae" => {
@@ -449,7 +481,16 @@ async fn main() -> Result<(), String> {
     if kind.starts_with("sqlserver") {
         extra["options"] = json!({"sqlApplicationName":"dbunk-test","sqlLanguage":"us_english","sqlDateFormat":"ymd","sqlLockTimeoutMs":1500,"transactionIsolation":"READ COMMITTED"});
     }
-    if kind.starts_with("mysql") || kind == "mariadb" {
+    let legacy = match kind.as_str() {
+        "mysql-legacy" | "mariadb-legacy" => Some(("latin1", "latin1_swedish_ci", "café")),
+        "mysql-sjis" | "mariadb-sjis" => Some(("sjis", "sjis_japanese_ci", "表と雪")),
+        _ => None,
+    };
+    if let Some((charset, collation, _)) = legacy {
+        extra["options"]["mysqlCharset"] = json!(charset);
+        extra["options"]["mysqlCollation"] = json!(collation);
+    }
+    if kind.starts_with("mysql") || kind.starts_with("mariadb") {
         extra["options"]["mysqlSqlMode"] = json!("STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION");
         extra["options"]["mysqlLockWaitSecs"] = json!(13);
         extra["options"]["mysqlConnectTimeoutMs"] = json!(15500);
@@ -591,6 +632,23 @@ async fn main() -> Result<(), String> {
             return Err("Wrong TLS identity did not produce a failed connection".into());
         }
     }
+    if kind == "cassandra-tls" {
+        let mut wrong = form.clone();
+        wrong["options"]["cassandraPeers"] =
+            json!(format!("10.0.0.2=127.0.0.1:{port}@wrong-name.invalid"));
+        let wrong = serde_json::from_value(wrong).map_err(|e| e.to_string())?;
+        let rejected = backend
+            .test_engine_with_credentials(None, wrong, secret.clone(), String::new())
+            .await;
+        if !matches!(rejected, Ok(DevelopmentConnectionTest::Failed { .. })) {
+            return Err("Cassandra did not enforce the per-peer TLS identity".into());
+        }
+        form["options"]
+            .as_object_mut()
+            .unwrap()
+            .remove("serverName");
+        form["options"]["cassandraPeers"] = json!(format!("10.0.0.2=127.0.0.1:{port}@localhost"));
+    }
     let form: DevelopmentEngineConnection =
         serde_json::from_value(form).map_err(|e| e.to_string())?;
     let sentinel = if kind == "sqlserver-ae" {
@@ -635,6 +693,49 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| format!("{e:?}"))?;
             assert_eq!(rows.rows[0], [Some("42".into()), None, Some("13".into())]);
+            if let Some((charset, collation, value)) = legacy {
+                let table = format!("rows_{charset}");
+                let settings=session.query(format!("SELECT @@character_set_client,@@character_set_connection,@@character_set_results,@@collation_connection,'{value}'"),None,false,session.request_id()).await.map_err(|e|e.to_string())?;
+                assert_eq!(
+                    settings.rows[0],
+                    ["utf8mb4", charset, "utf8mb4", collation, value].map(|s| Some(s.to_owned()))
+                );
+                session.query(format!("CREATE TABLE {table}(id INT PRIMARY KEY, note VARCHAR(80) CHARACTER SET {charset} NOT NULL) ENGINE=InnoDB"),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
+                assert!(session
+                    .query(
+                        format!("INSERT INTO {table} VALUES(1, '🌧')"),
+                        None,
+                        true,
+                        session.request_id()
+                    )
+                    .await
+                    .is_err());
+                let insert = |text: &str| grid_changes::Change {
+                    namespace: "dbunk".into(),
+                    table: table.clone(),
+                    columns: vec!["id".into(), "note".into()],
+                    action: grid_changes::Action::Insert,
+                    rows: vec![vec![Some("2".into()), Some(text.into())]],
+                };
+                assert!(session
+                    .review_rows(session.request_id(), insert("🌧"))
+                    .await
+                    .is_err());
+                Grid::Mysql(&session).apply(insert(value)).await?;
+                let rows = session
+                    .query(
+                        format!("SELECT note FROM {table}"),
+                        None,
+                        false,
+                        session.request_id(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(rows.rows, vec![vec![Some(value.to_owned())]]);
+                session.close().await;
+                backend.shutdown().await?;
+                return Ok(());
+            }
             let timing = if kind == "mariadb" {
                 "ROUND(@@session.max_statement_time * 1000)"
             } else {
@@ -911,6 +1012,8 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| e.message)?;
             let _catalog = session.catalog().await.map_err(|e| e.message)?;
+            let ClickHouseQueryOutcome::Rows(settings) = session.query("SELECT toUInt8(getSetting('prefer_column_name_to_alias')),toUInt64(getSetting('max_bytes_before_remerge_sort'))", true, &id()).await.map_err(|e|e.message)? else {return Err("Expected ClickHouse settings".into())};
+            assert_eq!(settings.rows[0], [Some("1".into()), Some("65536".into())]);
             for sql in [
                 "CREATE TEMPORARY TABLE session_check (id UInt64)",
                 "INSERT INTO session_check SELECT toUInt64(42)",
@@ -1551,6 +1654,41 @@ async fn main() -> Result<(), String> {
                 );
                 assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
                 if kind == "postgres" {
+                    let path = root.path().canonicalize().unwrap().join("postgres.parquet");
+                    let output = tokio::task::block_in_place(|| {
+                        table_stream::export(
+                            &tokio::runtime::Handle::current(),
+                            &path,
+                            table_stream::Format::Parquet,
+                            false,
+                            &result_files::Cancellation::default(),
+                            |sink| async {
+                                backend
+                                    .stream_table_export(
+                                        &doc,
+                                        table_export::TableExportRequest {
+                                            schema: "public".into(),
+                                            table: "stream_source".into(),
+                                            expected: None,
+                                        },
+                                        sink,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("{e:?}"))
+                            },
+                        )
+                    })?;
+                    assert_eq!(output.rows, 50001);
+                    let batch = delimited::read_range(
+                        &path,
+                        false,
+                        "50001",
+                        &result_files::Cancellation::default(),
+                    )?;
+                    assert_eq!(
+                        delimited::parse(batch.text.as_bytes(), false)?.rows.len(),
+                        1
+                    );
                     let mut selected = Vec::new();
                     for schema in ["db_source", "db_target"] {
                         let mut side = structure_diff::Selection::new();
@@ -1583,6 +1721,16 @@ async fn main() -> Result<(), String> {
                     .close_data_document(&doc)
                     .await
                     .map_err(|e| format!("{e:?}"))?;
+            }
+            if kind == "postgres" {
+                let path = root.path().canonicalize().unwrap().join("postgres.parquet");
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(80),
+                    postgres_import(&backend, &id_conn, path),
+                )
+                .await
+                .map_err(|_| "PostgreSQL import timed out")?
+                .map_err(|e| e.to_string())?;
             }
             if matches!(
                 kind.as_str(),
@@ -1763,13 +1911,32 @@ fn import_generated(
     rows: usize,
 ) -> Result<(), String> {
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let path = root.path().join("stream.csv");
-    let mut csv = String::from("id,label\n");
-    for i in 0..rows {
-        csv.push_str(&format!("{},stream\n", i + 100_000));
-    }
-    std::fs::write(&path, csv).map_err(|e| e.to_string())?;
-    tokio::task::block_in_place(|| verify_file_import(driver, namespace, table, &path, rows))
+    let (format, name) = match &driver {
+        grid_changes::Driver::MySql(..) => (table_stream::Format::Parquet, "stream.parquet"),
+        grid_changes::Driver::ClickHouse(..) => (table_stream::Format::Xml, "stream.xml.gz"),
+        _ => (table_stream::Format::JsonLines, "stream.jsonl.gz"),
+    };
+    let path = root.path().join(name);
+    tokio::task::block_in_place(|| {
+        let published = table_stream::export(
+            &tokio::runtime::Handle::current(),
+            &path,
+            format,
+            name.ends_with(".gz"),
+            &result_files::Cancellation::default(),
+            |sink| async move {
+                let mut output = sink.start(vec!["id".into(), "label".into()])?;
+                for i in 0..rows {
+                    output
+                        .push(vec![Some((i + 100_000).to_string()), Some("stream".into())])
+                        .await?;
+                }
+                output.finish().await
+            },
+        )?;
+        assert_eq!(published.rows, rows as u64);
+        verify_file_import(driver, namespace, table, &path, rows)
+    })
 }
 
 fn migration(source: Snapshot, target: Snapshot) -> Result<String, String> {
@@ -1955,6 +2122,46 @@ async fn exercise_redis_json(session: &RedisSession) -> Result<(), String> {
         command(session, &["TDIGEST.MIN", "latencies"]).await?,
         RedisValue::Text("4.25".into())
     );
+    command(session, &["TOPK.RESERVE", "small", "1", "100", "5", "0.9"]).await?;
+    command(session, &["TOPK.ADD", "small", "old"]).await?;
+    command(session, &["EXPIRE", "small", "300"]).await?;
+    let deadline = command(session, &["PEXPIRETIME", "small"]).await?;
+    let view = session
+        .inspect(0, "small".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let review = session
+        .review_module(&view, "new".into(), Some(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(review.may_displace());
+    let stale = session
+        .review_module(&view, "new".into(), Some(10))
+        .await
+        .map_err(|e| e.to_string())?;
+    session
+        .apply_module(review)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(session.apply_module(stale).await.is_err());
+    assert_eq!(command(session, &["PEXPIRETIME", "small"]).await?, deadline);
+    assert_eq!(
+        command(session, &["TOPK.QUERY", "small", "new", "old"]).await?,
+        RedisValue::Array(vec![
+            RedisValue::Text("true".into()),
+            RedisValue::Text("false".into())
+        ])
+    );
+    let refreshed = session
+        .inspect(0, "small".into())
+        .await
+        .map_err(|e| e.to_string())?;
+    let changed_expiry = session
+        .review_module(&refreshed, "third".into(), Some(11))
+        .await
+        .map_err(|e| e.to_string())?;
+    command(session, &["EXPIRE", "small", "600"]).await?;
+    assert!(session.apply_module(changed_expiry).await.is_err());
     let filter = session
         .inspect(0, "seen".into())
         .await
@@ -2569,5 +2776,73 @@ async fn exercise_grid(grid: Grid<'_>, namespace: &str, table: &str) -> Result<(
         .collect();
     grid.apply(change(Action::Insert, batch)).await?;
     assert_eq!(grid.export(namespace, table)?.rows, 1001);
+    Ok(())
+}
+
+async fn postgres_import(
+    backend: &Backend,
+    connection: &str,
+    path: std::path::PathBuf,
+) -> Result<(), csv_transfers::CsvError> {
+    use csv_transfers::*;
+    let inspection_id = CsvInspectionId::new();
+    let intent = CsvInspectionIntent::import(
+        path,
+        CsvTarget {
+            schema: "public".into(),
+            table: "stream_target".into(),
+        },
+        CsvOptions::default(),
+    )?;
+    backend.begin_csv_inspection(inspection_id, connection.into(), intent)?;
+    loop {
+        let state = backend.get_csv_inspection(inspection_id)?;
+        match state.phase {
+            CsvInspectionPhase::Ready => break,
+            CsvInspectionPhase::Preparing => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await
+            }
+            _ => return Err(state.failure.unwrap_or(CsvError::Cancelled)),
+        }
+    }
+    let inspection = backend.csv_inspection(inspection_id)?;
+    assert_eq!(
+        inspection.data().file_name.as_deref(),
+        Some("postgres.parquet")
+    );
+    let mapping = ["id", "label"]
+        .iter()
+        .enumerate()
+        .map(|(source_index, name)| CsvMapping {
+            source_index,
+            target_column: (*name).into(),
+        })
+        .collect();
+    let review = backend.review_csv_import(inspection, mapping)?;
+    let job = CsvTransferAttemptId::new();
+    if let CsvTransferSubmission::NeedsConfirmation(token) =
+        backend.begin_csv_transfer(job, review)?
+    {
+        assert!(matches!(
+            backend.confirm_csv_transfer(*token)?,
+            CsvTransferSubmission::Accepted(_)
+        ));
+    }
+    loop {
+        let state = backend.get_csv_transfer(job)?;
+        if state.phase.terminal() && state.cleanup != CsvCleanup::Pending {
+            assert_eq!(
+                state.phase,
+                CsvTransferPhase::Completed,
+                "{:?}",
+                state.failure
+            );
+            assert_eq!(state.rows_committed, Some(50001));
+            assert_eq!(state.cleanup, CsvCleanup::Complete);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    backend.release_csv_transfer(job)?;
     Ok(())
 }
