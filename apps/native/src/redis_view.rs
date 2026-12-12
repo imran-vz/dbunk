@@ -1233,19 +1233,17 @@ impl RedisWorkspace {
         };
         let connected = self.session.is_some();
         let title = format!("{} · db{}", tab.label, tab.db);
-        let mut toolbar = ui::toolbar()
-            .child(
-                div()
-                    .font_family(style::MONO)
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(style::text())
-                    .child(title),
-            )
-            .child(ui::grow());
+        let mut toolbar = ui::toolbar().child(
+            div()
+                .font_family(style::MONO)
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(style::text())
+                .child(title),
+        );
         let body: AnyElement = match &tab.state {
             KeyState::Loading => div()
                 .p(px(style::INSET_CONTENT))
@@ -1312,6 +1310,15 @@ impl RedisWorkspace {
                             )),
                         );
                     }
+                    let entries = (can_edit && !series).then(|| {
+                        (0..count)
+                            .map(|i| inspection.entry(i).is_some())
+                            .collect::<Vec<_>>()
+                    });
+                    // A uniform list measures one row, including when only
+                    // some members have editable values.
+                    let tall_rows =
+                        series || entries.as_ref().is_some_and(|flags| flags.contains(&true));
                     let samples = (series && can_edit).then(|| {
                         (0..count)
                             .map(|index| inspection.sample(index).map(|(time, _)| time))
@@ -1369,11 +1376,13 @@ impl RedisWorkspace {
                                         .map(|index| {
                                             let (label, value) = rows[index].clone();
                                             let timestamp = samples.as_ref().and_then(|s| s[index]);
+                                            let editable =
+                                                entries.as_ref().is_some_and(|flags| flags[index]);
                                             div()
                                                 .id(("redis-key-row", index))
                                                 .role(Role::Row)
                                                 .aria_label(format!("{label} {value}"))
-                                                .h(px(if series {
+                                                .h(px(if tall_rows {
                                                     style::ROW
                                                 } else {
                                                     style::GRID_ROW
@@ -1404,6 +1413,28 @@ impl RedisWorkspace {
                                                         .text_color(style::text())
                                                         .child(value),
                                                 )
+                                                .when(editable, |row| {
+                                                    row.child(
+                                                        ui::tool_button(
+                                                            ("redis-value-edit", index),
+                                                            "Edit",
+                                                            None,
+                                                            true,
+                                                            false,
+                                                        )
+                                                        .aria_label(format!(
+                                                            "Edit value in row {}",
+                                                            index + 1
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.edit_entry(
+                                                                    id, index, window, cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                    )
+                                                })
                                                 .when_some(timestamp, |row, timestamp| {
                                                     row.child(
                                                         ui::tool_button(

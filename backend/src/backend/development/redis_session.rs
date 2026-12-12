@@ -17,6 +17,9 @@ use crate::redis::topology::{
 };
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
+#[path = "redis_session_entry.rs"]
+mod entry;
+pub use entry::RedisEntryReview;
 #[path = "redis_session_json.rs"]
 mod json;
 pub use json::{RedisJsonDocument, RedisJsonReview};
@@ -178,6 +181,7 @@ pub enum RedisKeyValue {
 pub struct RedisKeyInspection {
     // The public rows are display values. Reviews bind only to this immutable
     // database, epoch, key and module snapshot captured on the browse lane.
+    entries: Option<std::sync::Arc<entry::Snapshot>>,
     series: Option<std::sync::Arc<sample::Snapshot>>,
     module: Option<std::sync::Arc<module_edit::Snapshot>>,
     pub kind: String,
@@ -1207,7 +1211,7 @@ async fn inspect_on(
             }
         }
         "hash" => {
-            let reply = key_inspector::fetch_hash_on(
+            let mut reply = key_inspector::fetch_hash_on(
                 connection,
                 &FetchHashPayload {
                     connection_id: id(),
@@ -1219,7 +1223,8 @@ async fn inspect_on(
                 },
             )
             .await?;
-            longer |= reply.next_cursor.is_some();
+            longer |= reply.next_cursor.is_some() || reply.entries.len() > items as usize;
+            reply.entries.truncate(items as usize);
             RedisKeyValue::Hash(bound_pairs(reply.entries, &mut budget))
         }
         "list" => {
@@ -1237,7 +1242,7 @@ async fn inspect_on(
             RedisKeyValue::List(bound_all(reply.items, &mut budget))
         }
         "set" => {
-            let reply = key_inspector::fetch_set_on(
+            let mut reply = key_inspector::fetch_set_on(
                 connection,
                 &FetchSetPayload {
                     connection_id: id(),
@@ -1249,7 +1254,8 @@ async fn inspect_on(
                 },
             )
             .await?;
-            longer |= reply.next_cursor.is_some();
+            longer |= reply.next_cursor.is_some() || reply.members.len() > items as usize;
+            reply.members.truncate(items as usize);
             RedisKeyValue::Set(bound_all(reply.members, &mut budget))
         }
         "zset" => {
@@ -1330,7 +1336,15 @@ async fn inspect_on(
             }
         }
     };
+    // A collection can have more pages while the displayed elements are
+    // complete. A cut byte sequence, by contrast, must never reach a review.
+    let entries = if budget.truncated || (longer && metadata.r#type == "string") {
+        None
+    } else {
+        entry::Snapshot::capture(epoch, db, key, &value, metadata.element_count)
+    };
     Ok(RedisKeyInspection {
+        entries,
         series,
         module,
         kind: metadata.r#type,

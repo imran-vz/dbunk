@@ -572,7 +572,8 @@ async fn main() -> Result<(), String> {
         | "mariadb-sjis" => {
             json!({"engine":"MySQL","database":"dbunk","ssl":kind=="mysql-tls","options":{"mysqlTls":if kind=="mysql-tls" {"required"} else {"disabled"}}})
         }
-        "redis" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster" | "sentinel" => {
+        "redis" | "redis8" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster"
+        | "sentinel" => {
             json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":true,"redisCluster":kind=="redis-cluster"}})
         }
         "clickhouse"
@@ -2737,6 +2738,168 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
             matches!(page.value,RedisKeyValue::String{value:RedisValue::Text(v),..} if v==expected)
         );
         run(session, &[b"DEL", key]).await?;
+    }
+    // A binary key exercises exactly the same guarded path on cluster,
+    // Sentinel, verified TLS, TCP and Unix sockets. Leave no extra keys.
+    for (args, original, replacement) in [
+        (vec![&b"SET"[..], binary, b"\xff\x00"], "0xff00", "0x0012"),
+        (vec![b"HSET", binary, b"\x80", b"before"], "before", "after"),
+        (
+            vec![b"RPUSH", binary, b"first", b"second"],
+            "first",
+            "replaced",
+        ),
+        (vec![b"SADD", binary, b"old"], "old", "new"),
+        (vec![b"ZADD", binary, b"1.25", b"\x80"], "1.25", "-4.75"),
+    ] {
+        run(session, &args).await?;
+        run(session, &[b"PEXPIRE", binary, b"240000"]).await?;
+        let expiry = || session.run(vec![b"PEXPIRETIME".to_vec(), binary.to_vec()], false);
+        let before = expiry().await.map_err(|e| e.to_string())?;
+        let mut inspected = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(inspected.entry(0).unwrap().1, original);
+        // Public display rows cannot redirect or authorize the write.
+        inspected.value = RedisKeyValue::Missing;
+        let review = || {
+            session
+                .review_entry(&inspected, 0, replacement.into())
+                .map_err(|e| e.to_string())
+        };
+        let (first, stale) = (review()?, review()?);
+        assert!(first.command().contains(r#""item:\xff\x00""#));
+        session
+            .apply_entry(first)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            session.apply_entry(stale).await,
+            Err(RedisSessionError::Failed(_))
+        ));
+        let current = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(current.entry(0).unwrap().1, replacement);
+        let after = expiry().await.map_err(|e| e.to_string())?;
+        assert!(
+            matches!((before,after),(RedisConsoleOutcome::Reply{value:RedisValue::Int(a),..},RedisConsoleOutcome::Reply{value:RedisValue::Int(b),..}) if a>0 && a==b)
+        );
+        run(session, &[b"DEL", binary]).await?;
+    }
+    if kind == "redis" {
+        let mut list = vec![b"RPUSH".as_slice(), binary];
+        list.extend(std::iter::repeat_n(b"old".as_slice(), 225));
+        run(session, &list).await?;
+        let page = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(page.truncated);
+        let review = session
+            .review_entry(&page, 199, "new".into())
+            .map_err(|e| e.to_string())?;
+        session
+            .apply_entry(review)
+            .await
+            .map_err(|e| e.to_string())?;
+        let after = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(after.entry(199).unwrap().1, "new");
+        assert!(after.entry(200).is_none());
+        assert_eq!(after.length, Some(225));
+        run(session, &[b"DEL", binary]).await?;
+        // The original value still matches after the prepend. Length also
+        // has to match, or the edit could land on another occurrence.
+        for (initial, concurrent) in [
+            (
+                vec![&b"RPUSH"[..], binary, b"same"],
+                vec![&b"LPUSH"[..], binary, b"same"],
+            ),
+            (vec![b"SADD", binary, b"old"], vec![b"SADD", binary, b"new"]),
+            (vec![b"SET", binary, b"old"], vec![b"DEL", binary]),
+        ] {
+            run(session, &initial).await?;
+            let original = session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            let review = session
+                .review_entry(&original, 0, "new".into())
+                .map_err(|e| e.to_string())?;
+            run(session, &concurrent).await?;
+            let changed = session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert!(matches!(
+                session.apply_entry(review).await,
+                Err(RedisSessionError::Failed(_))
+            ));
+            let after = session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(after.value, changed.value);
+            run(session, &[b"DEL", binary]).await?;
+        }
+    }
+    if matches!(kind, "redis-json" | "redis8") {
+        run(session, &[b"HSET", binary, b"f", b"protected"]).await?;
+        let saved = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        let review = session
+            .review_entry(&saved, 0, "overwrite".into())
+            .map_err(|e| e.to_string())?;
+        // A concurrent writer adds an expiry after the review.
+        run(
+            session,
+            &[b"HEXPIRE", binary, b"240", b"FIELDS", b"1", b"f"],
+        )
+        .await?;
+        let deadline = || {
+            session.run(
+                [b"HPEXPIRETIME".as_slice(), binary, b"FIELDS", b"1", b"f"]
+                    .into_iter()
+                    .map(<[u8]>::to_vec)
+                    .collect(),
+                false,
+            )
+        };
+        let get_expiry = |reply| match reply {
+            Ok(RedisConsoleOutcome::Reply {
+                value: RedisValue::Array(items),
+                ..
+            }) => match items.as_slice() {
+                [RedisValue::Int(n)] if *n > 0 => Ok(*n),
+                _ => Err("Expected one field expiry"),
+            },
+            _ => Err("Could not read field expiry"),
+        };
+        let before = get_expiry(deadline().await)?;
+        let result = session.apply_entry(review).await;
+        let expected = if kind == "redis8" {
+            result.map_err(|e| e.to_string())?;
+            "overwrite"
+        } else {
+            assert!(
+                matches!(result,Err(RedisSessionError::Failed(reason)) if reason.contains("expiry"))
+            );
+            "protected"
+        };
+        let check = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(check.entry(0).unwrap().1, expected);
+        assert_eq!(get_expiry(deadline().await)?, before);
+        run(session, &[b"DEL", binary]).await?;
     }
     if kind == "redis-json" {
         run(session, &[b"JSON.SET", binary, b"$", br#"{"n":1}"#]).await?;

@@ -22,8 +22,8 @@ pub use connections::{
     DevelopmentTlsOptions,
 };
 pub use connections::{
-    RedisConsoleOutcome, RedisDatabase, RedisJsonDocument, RedisJsonReview, RedisKey,
-    RedisKeyInspection, RedisKeyValue, RedisModuleEdit, RedisModuleReview, RedisOverview,
+    RedisConsoleOutcome, RedisDatabase, RedisEntryReview, RedisJsonDocument, RedisJsonReview,
+    RedisKey, RedisKeyInspection, RedisKeyValue, RedisModuleEdit, RedisModuleReview, RedisOverview,
     RedisPolicy, RedisSampleReview, RedisScanPage, RedisSession, RedisSessionError, RedisValue,
     REDIS_INSPECT_ITEMS, REDIS_MAX_DATABASES, REDIS_PAGE_KEYS, REDIS_SCAN_COUNT,
 };

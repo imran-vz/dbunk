@@ -4,7 +4,7 @@
 
 The goal is to replace TablePlus and DBeaver for everyday work across seven engines. The [adapter inventory](docs/adapter-coverage.html) lists the current connection, security and workflow gaps for each engine. Verify managed services, failover, certificates and cancellation against disposable servers before treating an adapter as production ready.
 
-All six tabular engines support reviewed edits and whole-table export. The shared grid stages CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet Excel imports in encrypted batches. PostgreSQL uses its own review and mapping workflow. Whole tables stream to CSV, TSV, JSON, JSON Lines, XML, XLSX and Parquet, optionally split into a ZIP. Encrypted table pins support key comparisons, reviewed copies, selection of changed or missing rows, guarded updates from comparison results and offline CSV export. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for JSON, streams, time series, filters and sketches.
+All six tabular engines support reviewed edits and whole-table export. The shared grid stages CSV, TSV, JSON, JSON Lines, XML, Parquet and single-sheet Excel imports in encrypted batches. PostgreSQL uses its own review and mapping workflow. Whole tables stream to CSV, TSV, JSON, JSON Lines, XML, XLSX and Parquet, optionally split into a ZIP. Encrypted table pins support key comparisons, reviewed copies, selection of changed or missing rows, guarded updates from comparison results and offline CSV export. Export compares up to 64 tables per side and previews eligible column, index and constraint changes. Redis supports reviewed edits for strings, hashes, lists, sets, sorted-set scores, JSON, streams, time series, filters and sketches.
 
 All six network engines support TLS version bounds. Connection options include PostgreSQL password files, direct TLS and TCP keepalives, macOS Kerberos and GSS encryption, MySQL host and role selection, RSA key pinning, MariaDB Ed25519, Redis address translation and client names, ClickHouse compression, driver deadlines, strict TDS 8, Always Encrypted with typed numeric and temporal parameters and local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
 
@@ -153,9 +153,7 @@ and the ADRs cited). Treat each bullet as the seed for its own design pass.
 
 ### Redis Tier 2 + cross-cutting
 
-- **Cross-tab DB switching cascade** — key tabs still open on the
-  connection's default DB; re-key open key tabs or reuse the scan session's
-  connection.
+- **Key tabs** keep the selected database and exact key bytes, including binary and empty keys, when the console switches databases.
 - **Redis topology** now supports separate Sentinel credentials, failover without replay, slot-aware routing and cluster scans.
 - **Module viewers** include RedisTimeSeries, RedisBloom and Redis Search index inspection with paged document IDs, bounded aggregate queries and autocomplete.
 - **Advanced tab kinds** — Transaction Builder, Lua / Redis Functions

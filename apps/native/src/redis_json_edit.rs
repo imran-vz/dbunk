@@ -1,12 +1,17 @@
-//! JSON and module edits use the same bounded field, review and apply controls as
+//! Value, JSON and module edits use the same bounded field, review and apply controls as
 //! grid changes. Keep replacement data out of the console and its history.
 use super::*;
 use crate::bounded_field::Field;
 use dbunk_lib::backend::{
-    RedisJsonDocument, RedisJsonReview, RedisModuleEdit, RedisModuleReview, RedisSampleReview,
+    RedisEntryReview, RedisJsonDocument, RedisJsonReview, RedisModuleEdit, RedisModuleReview,
+    RedisSampleReview,
 };
 
 enum Target {
+    Entry {
+        index: usize,
+        label: &'static str,
+    },
     Json,
     Module(RedisModuleEdit),
     Sample {
@@ -17,6 +22,7 @@ enum Target {
 }
 
 enum Review {
+    Entry(RedisEntryReview),
     Json(RedisJsonReview),
     Module(RedisModuleReview),
     Sample(RedisSampleReview),
@@ -25,6 +31,7 @@ enum Review {
 impl Review {
     fn preview(&self) -> String {
         match self {
+            Self::Entry(review) => review.command(),
             Self::Json(review) => review.replacement().to_owned(),
             Self::Sample(review) => review.command(),
             Self::Module(review) if review.may_displace() => {
@@ -201,6 +208,43 @@ impl RedisWorkspace {
         cx.notify();
     }
 
+    pub(super) fn edit_entry(
+        &mut self,
+        id: u64,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.keys.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if tab.generation != self.generation
+            || self.session.is_none()
+            || tab.edit.is_some()
+            || self.policy.is_none_or(|p| p.read_only)
+        {
+            return;
+        }
+        let KeyState::Loaded(inspection) = &tab.state else {
+            return;
+        };
+        let Some((label, original)) = inspection.entry(index) else {
+            return;
+        };
+        let input =
+            cx.new(|cx| Field::new(label, 64 * 1024, true, original.to_owned(), window, cx));
+        window.focus(&input.focus_handle(cx), cx);
+        tab.edit = Some(Draft {
+            target: Target::Entry { index, label },
+            input,
+            extra: None,
+            review: None,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
     pub(super) fn edit_sample(
         &mut self,
         id: u64,
@@ -329,6 +373,9 @@ impl RedisWorkspace {
             .map_err(str::to_owned)
             .and_then(|value| {
                 match (&edit.target, &inspection.value) {
+                    (Target::Entry { index, .. }, _) => session
+                        .review_entry(inspection, *index, value)
+                        .map(Review::Entry),
                     (Target::Json, RedisKeyValue::Json(document)) => {
                         session.review_json(document, value).map(Review::Json)
                     }
@@ -371,6 +418,7 @@ impl RedisWorkspace {
             cx,
             move |session| async move {
                 match review {
+                    Review::Entry(review) => session.apply_entry(review).await.map(|_| None),
                     Review::Json(review) => session.apply_json(review).await.map(|_| None),
                     Review::Module(review) => session.apply_module_with_id(review).await,
                     Review::Sample(review) => session.apply_sample(review).await.map(|_| None),
@@ -435,6 +483,17 @@ impl RedisWorkspace {
                 (title, "Review change", height)
             }
 
+            Target::Entry { label, .. } => (
+                if edit.busy {
+                    "Applying change…".to_owned()
+                } else if edit.review.is_some() {
+                    "Keep current expiry".to_owned()
+                } else {
+                    label.to_string()
+                },
+                "Review value",
+                68.,
+            ),
             Target::Json => (
                 if edit.busy {
                     "Applying JSON.SET…"

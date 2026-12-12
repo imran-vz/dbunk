@@ -64,6 +64,7 @@ CASES = {
     "cassandra-tls": ("cassandra:5.0", [9042], ["cassandra-tls"]),
     "sentinel": ("redis:7-alpine", [26379], ["sentinel"]),
     "redis": ("redis:7-alpine", [6379], ["redis", "redis-unix"]),
+    "redis8": ("redis:8-alpine", [6379], ["redis8"]),
     "redis-json": ("redis/redis-stack-server:7.4.0-v8", [6379], ["redis-json"]),
     "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
     "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
