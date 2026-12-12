@@ -232,12 +232,14 @@ pub(super) fn validate_tool_auth(pg: &PgStoredConnection) -> Result<(), PgToolJo
     if pg
         .driver_options
         .as_ref()
-        .is_some_and(|options| options.kerberos_service.is_some())
+        .is_some_and(|options| options.kerberos_service.is_some() || options.gss_encryption)
     {
-        return Err(PgToolJobError::invalid(
+        // Before credential hydration or any host selection, enforce the
+        // same passwordless login, single DNS name and transport as a tab.
+        connect_spec::validate_connection(pg).map_err(|_| PgToolJobError::invalid(
             "kerberosService",
-            "PostgreSQL backup and restore cannot enforce the dedicated Kerberos login policy",
-        ));
+            "Kerberos requires one DNS host, a passwordless account and verified TLS or GSS encryption",
+        ))?;
     }
     Ok(())
 }
@@ -280,11 +282,20 @@ pub(crate) async fn run(
             message: "Unrecognized PostgreSQL tool version banner".into(),
         });
     }
-    if !postgres_client_has_required_patches(tool, &version) {
+    let ticket = pg
+        .driver_options
+        .as_ref()
+        .is_some_and(|driver| driver.kerberos_service.is_some());
+    if !postgres_client_has_required_patches(tool, &version, ticket) {
         return Err(PgToolJobError::ToolFailed {
             tool: tool.into(),
             exit_code: Some(0),
-            message: "A supported patched PostgreSQL client is required".into(),
+            message: if ticket {
+                "Kerberos requires a patched PostgreSQL 16 or newer client with GSSAPI support"
+            } else {
+                "A supported patched PostgreSQL client is required"
+            }
+            .into(),
         });
     }
     context.progress(None, None, Some(version));
@@ -457,7 +468,7 @@ pub(super) fn custom_restore_args(p: &StartPgRestorePayload) -> Vec<OsString> {
 
 // These are the first minors that fix the PostgreSQL client vulnerabilities
 // covered by this runner, including CVE-2026-18408 and CVE-2026-19385.
-fn postgres_client_has_required_patches(tool: &str, version: &str) -> bool {
+fn postgres_client_has_required_patches(tool: &str, version: &str, ticket: bool) -> bool {
     let prefix = format!("{tool} (PostgreSQL) ");
     let Some(number) = version.strip_prefix(&prefix) else {
         return false;
@@ -476,8 +487,9 @@ fn postgres_client_has_required_patches(tool: &str, version: &str) -> bool {
     };
 
     match major {
-        14 => minor >= 24,
-        15 => minor >= 19,
+        // Earlier libpq versions cannot enforce require_auth=gss.
+        14 => !ticket && minor >= 24,
+        15 => !ticket && minor >= 19,
         16 => minor >= 15,
         17 => minor >= 11,
         18 => minor >= 6,
@@ -632,7 +644,7 @@ async fn connection_command(
                     "Could not prepare a private PostgreSQL job password file",
                 )
             })?;
-    } else {
+    } else if spec.driver_options.kerberos_service.is_none() {
         command.env("PGPASSWORD", &connection.password);
     }
     if let Some(timeout) = spec.connect_timeout {
@@ -652,6 +664,26 @@ async fn connection_command(
     );
     // Use conninfo instead of the environment so an older libpq must
     // reject an unsupported target rather than silently ignore the policy.
+    if let Some(service) = spec.driver_options.kerberos_service.as_deref() {
+        // Require an actual GSS exchange. In particular, neither trust nor
+        // a password challenge can substitute for the requested ticket.
+        // Keep reconnect defaults identical and disable ticket forwarding.
+        let mode = if spec.driver_options.gss_encryption {
+            "require"
+        } else {
+            "disable"
+        };
+        command
+            .env("PGREQUIREAUTH", "gss")
+            .env("PGKRBSRVNAME", service)
+            .env("PGGSSENCMODE", mode)
+            .env("PGGSSDELEGATION", "0");
+        // Validation limits service names to safe ASCII identifier bytes.
+        conninfo.push_str(&format!(
+            " require_auth=gss krbsrvname={service} gssdelegation=0 gssencmode={mode} sslmode={}",
+            resolved.mode.as_str()
+        ));
+    }
     if let Some(binding) = driver.and_then(|options| options.channel_binding.as_deref()) {
         // ConnectSpec validates the three allowed libpq values.
         conninfo.push_str(" channel_binding=");
@@ -1364,7 +1396,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_reject_ticket_profiles_before_resolving_a_host() {
+    async fn tools_reject_invalid_ticket_profiles_before_resolving_a_host() {
         let StoredConnection::PostgreSQL(mut pg) =
             crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
         else {
@@ -1378,6 +1410,58 @@ mod tests {
             connection_command(&pg, Path::new("pg_dump")).await,
             Err(PgToolJobError::InvalidRequest { field, .. }) if field == "kerberosService"
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn tool_connections_require_tickets_without_password_or_transport_fallback() {
+        let StoredConnection::PostgreSQL(mut pg) =
+            crate::app::test_postgres_connection("id", crate::SafeMode::Disabled, false)
+        else {
+            unreachable!()
+        };
+        pg.host = "db.example.test".into();
+        pg.password.clear();
+        for (mode, gss) in [
+            (crate::PgTlsMode::VerifyFull, "disable"),
+            (crate::PgTlsMode::Disable, "require"),
+        ] {
+            pg.tls_options = Some(crate::PgTlsOptions {
+                mode,
+                ..Default::default()
+            });
+            pg.driver_options = Some(crate::PgDriverOptions {
+                kerberos_service: Some("postgres_2".into()),
+                gss_encryption: gss == "require",
+                ..Default::default()
+            });
+            for tool in ["pg_dump", "pg_restore", "psql"] {
+                let (command, _material) = connection_command(&pg, Path::new(tool)).await.unwrap();
+                let command = command.as_std();
+                let args: Vec<_> = command.get_args().collect();
+                let conninfo = args.windows(2).find(|a| a[0] == "--dbname").unwrap()[1]
+                    .to_str()
+                    .unwrap();
+                assert!(conninfo.ends_with(&format!(
+                    " require_auth=gss krbsrvname=postgres_2 gssdelegation=0 gssencmode={gss} sslmode={}", mode.as_str()
+                )));
+                for (key, expected) in [
+                    ("PGREQUIREAUTH", Some("gss")),
+                    ("PGKRBSRVNAME", Some("postgres_2")),
+                    ("PGGSSENCMODE", Some(gss)),
+                    ("PGGSSDELEGATION", Some("0")),
+                    ("PGSSLMODE", Some(mode.as_str())),
+                    ("PGPASSWORD", None),
+                ] {
+                    assert!(
+                        command
+                            .get_envs()
+                            .any(|(k, v)| k == key && v == expected.map(OsStr::new)),
+                        "{key}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1624,17 +1708,27 @@ mod tests {
     #[test]
     fn all_postgres_tools_require_the_patched_client_floor() {
         for tool in ["pg_dump", "psql", "pg_restore"] {
+            assert!(!postgres_client_has_required_patches(
+                tool,
+                &format!("{tool} (PostgreSQL) 15.19"),
+                true
+            ));
+            assert!(postgres_client_has_required_patches(
+                tool,
+                &format!("{tool} (PostgreSQL) 16.15"),
+                true
+            ));
             for version in ["14.24", "15.19", "16.15", "17.11", "18.6", "19.1"] {
                 let banner = format!("{tool} (PostgreSQL) {version}");
                 assert!(
-                    postgres_client_has_required_patches(tool, &banner),
+                    postgres_client_has_required_patches(tool, &banner, false),
                     "{banner}"
                 );
             }
             for version in ["13.23", "14.23", "15.18", "16.14", "17.10", "18.5"] {
                 let banner = format!("{tool} (PostgreSQL) {version}");
                 assert!(
-                    !postgres_client_has_required_patches(tool, &banner),
+                    !postgres_client_has_required_patches(tool, &banner, false),
                     "{banner}"
                 );
             }
@@ -1647,7 +1741,7 @@ mod tests {
             for banner_tool in ["pg_dump", "psql", "pg_restore"] {
                 let banner = format!("{banner_tool} (PostgreSQL) 16.15");
                 assert_eq!(
-                    postgres_client_has_required_patches(expected_tool, &banner),
+                    postgres_client_has_required_patches(expected_tool, &banner, false),
                     expected_tool == banner_tool,
                     "expected {expected_tool}, received {banner}"
                 );
@@ -1657,7 +1751,7 @@ mod tests {
                 format!("{expected_tool} 16.15"),
             ] {
                 assert!(
-                    !postgres_client_has_required_patches(expected_tool, &banner),
+                    !postgres_client_has_required_patches(expected_tool, &banner, false),
                     "{banner}"
                 );
             }
