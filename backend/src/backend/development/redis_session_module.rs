@@ -163,6 +163,7 @@ pub struct RedisModuleReview {
     write: Vec<String>,
     fingerprint: String,
     count: Option<i64>,
+    may_displace: bool,
 }
 
 impl RedisModuleReview {
@@ -177,6 +178,12 @@ impl RedisModuleReview {
     /// Approximate count of the selected item, where available.
     pub fn count(&self) -> Option<i64> {
         self.count
+    }
+
+    /// TOPK.INFO has no occupancy or minimum. An unranked item can enter
+    /// the heap and replace a member. Never promise which member will leave.
+    pub fn may_displace(&self) -> bool {
+        self.may_displace
     }
 
     fn prepare(
@@ -278,6 +285,7 @@ impl RedisModuleReview {
             write,
             fingerprint: String::new(),
             count: None,
+            may_displace: false,
         })
     }
 
@@ -335,7 +343,7 @@ fn failed(reason: &str) -> RedisSessionError {
 }
 
 impl RedisSession {
-    /// One new filter item, a positive count-min or ranked Top-K increment,
+    /// One new filter item, a positive count-min or Top-K increment,
     /// a finite t-digest observation, or a stream entry represented by a JSON
     /// array of ordered string pairs. The default increment is one.
     pub async fn review_module(
@@ -390,12 +398,25 @@ impl RedisSession {
         let Value::Array(reply) = self.guard_addition(&review).await? else {
             return Err(failed(ACCESS));
         };
-        let [Value::BulkString(hash), Value::Int(count)] = reply.as_slice() else {
+        let [Value::BulkString(hash), Value::Int(count), extra @ ..] = reply.as_slice() else {
             return Err(failed(ACCESS));
         };
         if hash.len() != 40 || !hash.iter().all(u8::is_ascii_hexdigit) || *count < -1 {
             return Err(failed(ACCESS));
         }
+        review.may_displace = match (review.snapshot.kind, extra) {
+            (RedisModuleEdit::TopK, [Value::Int(ranked @ 0..=1)]) => {
+                let by = i64::from(amount.unwrap_or(1));
+                if *count < 0 || (*ranked == 1 && *count == 0) || *count >= i64::from(u32::MAX) - by
+                {
+                    return Err(failed("This addition could overflow a module counter"));
+                }
+                *ranked == 0
+            }
+            (RedisModuleEdit::TopK, _) => return Err(failed(ACCESS)),
+            (_, []) => false,
+            _ => return Err(failed(ACCESS)),
+        };
         review.fingerprint = String::from_utf8(hash.clone()).map_err(|_| failed(ACCESS))?;
         review.count = (*count >= 0).then_some(*count);
         Ok(review)
@@ -461,9 +482,6 @@ impl RedisSession {
             Ok(Ok(Value::Int(-1))) => Err(failed(ACCESS)),
             Ok(Ok(Value::Int(-2))) => Err(failed(
                 "The filter reports that this item may already exist",
-            )),
-            Ok(Ok(Value::Int(-3))) => Err(failed(
-                "Only ranked items can be incremented without risking eviction",
             )),
             Ok(Ok(Value::Int(-4))) => Err(failed("This addition could overflow a module counter")),
             Ok(Ok(Value::Int(-5))) => Err(failed(
@@ -537,7 +555,7 @@ end
 local function exact(v)
     return type(v) == 'number' and v >= 0 and v <= 9007199254740991
 end
-local metric, count = fields[spec[3]], -1
+local metric, count, ranked = fields[spec[3]], -1, nil
 if op == 'TS.ADD' then
     local ts, value = tonumber(ARGV[4]), tonumber(ARGV[5])
     local first, retention = fields.firstTimestamp, fields.retentionTime
@@ -581,20 +599,33 @@ elseif op == 'CMS.INCRBY' or op == 'TOPK.ADD' or op == 'TOPK.INCRBY' then
     if top then
         -- Worst-case work includes a decay loop per counter per increment.
         if not exact(fields.depth) or fields.depth == 0 or fields.depth * by > 500000 then return -10 end
-        local ranked = redis.pcall('TOPK.QUERY',key,ARGV[4])
-        if ranked.err then return -1 end
-        if ranked[1] ~= 1 then return -3 end
+        if not allowed('TOPK.QUERY',key,ARGV[4]) or not allowed('TOPK.COUNT',key,ARGV[4]) then return -1 end
+        local membership = redis.pcall('TOPK.QUERY',key,ARGV[4])
+        if membership.err or #membership ~= 1 then return -1 end
+        ranked = membership[1]
+        if ranked ~= 0 and ranked ~= 1 then return -1 end
     end
     local result = redis.pcall(top and 'TOPK.COUNT' or 'CMS.QUERY',key,ARGV[4])
     count = result[1]
-    if type(count) ~= 'number' or count < 0 then return -1 end
+    if result.err or #result ~= 1 or not exact(count) then return -1 end
     -- For a ranked item a zero estimate can mean its matching counters
     -- decayed below the heap minimum. Their headroom is unknowable.
-    if top and count == 0 then return -4 end
+    -- For an unranked item RedisBloom returns the maximum of all
+    -- matching counters, including zero for a new item.
+    if ranked == 1 and count == 0 then return -4 end
     if count + by >= 4294967295 or metric + by >= 9007199254740991 then return -4 end
 end
-local token = redis.sha1hex(cjson.encode(info)..string.format('/%.0f/%.0f',expiry,count))
-if prior == '' then return {token,count} end
+local state = cjson.encode(info)..string.format('/%.0f/%.0f',expiry,count)
+if ranked ~= nil then
+    -- Never fetch TOPK.LIST. Its item bytes are unbounded even for k=1,
+    -- and the module memory estimate omits those bytes.
+    state = state..'/'..ranked..'/'..redis.sha1hex(cjson.encode(write))
+end
+local token = redis.sha1hex(state)
+if prior == '' then
+    if ranked ~= nil then return {token,count,ranked} end
+    return {token,count}
+end
 if prior ~= token then return 0 end
 
 -- Exactly one write. Any unexpected result beyond this point is ambiguous.
@@ -606,7 +637,14 @@ elseif type(reply) ~= 'table' or reply.err then return -9
 elseif op == 'TDIGEST.ADD' then
     if reply.ok ~= 'OK' then return -9 end
 elseif op == 'TOPK.ADD' or op == 'TOPK.INCRBY' then
-    if #reply ~= 1 or reply[1] ~= false then return -9 end
+    if #reply ~= 1 then return -9 end
+    if reply[1] ~= false then
+        -- A displacement is a valid outcome only for a reviewed unranked
+        -- item. Keep the displaced value on the server.
+        if ranked ~= 0 or type(reply[1]) ~= 'string' then return -9 end
+        local now = redis.pcall('TOPK.QUERY',key,ARGV[4])
+        if now.err or #now ~= 1 or now[1] ~= 1 then return -9 end
+    end
 elseif op == 'CMS.INCRBY' then
     if reply[1] ~= count + tonumber(ARGV[5]) then return -9 end
 elseif reply[1] ~= 1 then return -9 end

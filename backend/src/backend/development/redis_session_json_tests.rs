@@ -547,7 +547,7 @@ async fn configured_series_filter_refusals_are_distinct_from_uncertain_execution
 }
 
 #[tokio::test]
-async fn topk_increments_require_membership_and_bound_the_requested_work() {
+async fn topk_increments_require_known_membership_and_bounded_counter_work() {
     let check = "EVAL <guard> 1 leaders  5 TOPK.INCRBY alice 3";
     let apply =
         "EVAL <guard> 1 leaders 0123456789012345678901234567890123456789 5 TOPK.INCRBY alice 3";
@@ -556,9 +556,22 @@ async fn topk_increments_require_membership_and_bound_the_requested_work() {
         ("TTL leaders", ":-1\r\n"),
         ("OBJECT ENCODING leaders", "+raw\r\n"),
         ("TOPK.INFO leaders", "*4\r\n+k\r\n:5\r\n+depth\r\n:7\r\n"),
-        (check, ":-3\r\n"),
+        (check, ":-4\r\n"),
         (check, ":-10\r\n"),
+        // A missing membership cannot be treated as a harmless increment.
         (check, PREFLIGHT),
+        (
+            check,
+            "*3\r\n$40\r\n0123456789012345678901234567890123456789\r\n:0\r\n:1\r\n",
+        ),
+        (
+            check,
+            "*3\r\n$40\r\n0123456789012345678901234567890123456789\r\n:4294967293\r\n:0\r\n",
+        ),
+        (
+            check,
+            "*3\r\n$40\r\n0123456789012345678901234567890123456789\r\n:2\r\n:1\r\n",
+        ),
         (apply, ":1\r\n"),
     ])
     .await;
@@ -569,7 +582,7 @@ async fn topk_increments_require_membership_and_bound_the_requested_work() {
             .await
             .is_err());
     }
-    for expected in ["ranked", "depth"] {
+    for expected in ["overflow", "depth", "access", "overflow", "overflow"] {
         let error = session
             .review_module(&inspected, "alice".into(), Some(3))
             .await
@@ -582,8 +595,52 @@ async fn topk_increments_require_membership_and_bound_the_requested_work() {
         .await
         .unwrap();
     assert_eq!(review.count(), Some(2));
+    assert!(!review.may_displace());
     assert_eq!(review.command(), "TOPK.INCRBY leaders alice 3");
     session.apply_module(review).await.unwrap();
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn topk_nonmembers_receive_a_warning_even_with_a_nonzero_estimate() {
+    let check = "EVAL <guard> 1 leaders  1 TOPK.ADD alice";
+    let apply = "EVAL <guard> 1 leaders 0123456789012345678901234567890123456789 1 TOPK.ADD alice";
+    let (session, peer) = fixture(vec![
+        ("TYPE leaders", "+TopK-TYPE\r\n"),
+        ("TTL leaders", ":120\r\n"),
+        ("OBJECT ENCODING leaders", "+raw\r\n"),
+        ("TOPK.INFO leaders", "*4\r\n+k\r\n:1\r\n+depth\r\n:7\r\n"),
+        (
+            check,
+            "*3\r\n$40\r\n0123456789012345678901234567890123456789\r\n:0\r\n:0\r\n",
+        ),
+        (apply, ":0\r\n"),
+        (
+            check,
+            "*3\r\n$40\r\n0123456789012345678901234567890123456789\r\n:3\r\n:0\r\n",
+        ),
+        (apply, ":1\r\n"),
+    ])
+    .await;
+    let inspected = session.inspect(0, "leaders".into()).await.unwrap();
+    for count in [0, 3] {
+        let review = session
+            .review_module(&inspected, "alice".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(review.count(), Some(count));
+        assert!(review.may_displace());
+        assert_eq!(review.command(), "TOPK.ADD leaders alice");
+        let result = session.apply_module(review).await;
+        if count == 0 {
+            assert!(
+                matches!(result,Err(RedisSessionError::Failed(reason)) if reason.contains("changed"))
+            );
+        } else {
+            result.unwrap();
+        }
+    }
     drop(session);
     peer.await.unwrap();
 }

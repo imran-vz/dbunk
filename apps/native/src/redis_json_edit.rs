@@ -27,6 +27,12 @@ impl Review {
         match self {
             Self::Json(review) => review.replacement().to_owned(),
             Self::Sample(review) => review.command(),
+            Self::Module(review) if review.may_displace() => {
+                format!(
+                    "This item may displace a ranked item.\n{}",
+                    review.command()
+                )
+            }
             Self::Module(review) => review.command(),
         }
     }
@@ -45,7 +51,7 @@ pub(super) fn module_action(kind: RedisModuleEdit) -> &'static str {
     match kind {
         RedisModuleEdit::Bloom | RedisModuleEdit::Cuckoo => "Add item",
         RedisModuleEdit::CountMin => "Increment count",
-        RedisModuleEdit::TopK => "Increment ranked item",
+        RedisModuleEdit::TopK => "Add or increment item",
         RedisModuleEdit::TDigest => "Add observation",
         RedisModuleEdit::TimeSeries => "Add sample",
         RedisModuleEdit::Stream => "Append entry",
@@ -117,7 +123,6 @@ impl RedisWorkspace {
             RedisModuleEdit::TimeSeries => ("Sample value", 128),
             RedisModuleEdit::Stream => ("Field and value pairs (JSON)", 4096),
             RedisModuleEdit::TDigest => ("Observation", 128),
-            RedisModuleEdit::TopK => ("Ranked item", 4096),
             _ => ("Item", 4096),
         };
         let input = cx.new(|cx| {
@@ -415,8 +420,7 @@ impl RedisWorkspace {
                 } else {
                     match kind {
                         RedisModuleEdit::Bloom | RedisModuleEdit::Cuckoo => "New item",
-                        RedisModuleEdit::CountMin => "Item",
-                        RedisModuleEdit::TopK => "Ranked item",
+                        RedisModuleEdit::CountMin | RedisModuleEdit::TopK => "Item",
                         RedisModuleEdit::TDigest => "Observation",
                         RedisModuleEdit::TimeSeries => "Sample value",
                         RedisModuleEdit::Stream => r#"Pairs as JSON · [["kind","sale"]]"#,
