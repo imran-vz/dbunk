@@ -4,6 +4,21 @@ use crate::postgres::tls::{self, ResolvedTls};
 use crate::{AdapterOptions, MySqlStoredConnection, MySqlTlsMode, PgTlsMode};
 use std::sync::Arc;
 
+pub(crate) mod mysql_session;
+pub(crate) use mysql_session::configure_mysql_compat;
+
+pub(crate) fn transaction_isolation(value: &str, tds: bool) -> Result<&'static str, String> {
+    let level = value.trim().replace(['-', '_'], " ").to_ascii_uppercase();
+    match level.as_str() {
+        "READ COMMITTED" => Ok("READ COMMITTED"),
+        "READ UNCOMMITTED" => Ok("READ UNCOMMITTED"),
+        "REPEATABLE READ" => Ok("REPEATABLE READ"),
+        "SERIALIZABLE" => Ok("SERIALIZABLE"),
+        "SNAPSHOT" if tds => Ok("SNAPSHOT"),
+        _ => Err("Use READ COMMITTED, READ UNCOMMITTED, REPEATABLE READ, SERIALIZABLE or SQL Server SNAPSHOT".into()),
+    }
+}
+
 pub(crate) fn read_pem(path: &str) -> Result<Vec<u8>, String> {
     tls::native::read_regular(path.as_ref()).map_err(|error| error.to_string())
 }
@@ -282,6 +297,7 @@ pub(crate) fn mysql_mode(connection: &MySqlStoredConnection) -> Result<&'static 
         }
     }
     mysql_encoding(options)?;
+    mysql_session::mysql(options)?;
     // SQLx interpolates this value into SET time_zone='...' at startup.
     // Allow IANA names, SYSTEM and offsets without accepting SQL quoting.
     if let Some(zone) = &options.mysql_time_zone {

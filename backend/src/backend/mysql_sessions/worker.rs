@@ -23,6 +23,7 @@ use super::{
 use crate::app::AppState;
 use crate::backend::bastions::ProbeRoute;
 use crate::backend::Inner;
+use crate::dispatch::transport::mysql_session::{configure_mysql, message};
 use crate::safety::policy::{assert_permitted, AuditDisposition, SafetyRefusal, WriteIntent};
 use crate::schema_edit::SessionApply;
 use crate::{quote_backtick, StoredConnection};
@@ -48,40 +49,7 @@ pub(super) async fn configure(
     settings: &crate::AdapterOptions,
     read_only: bool,
 ) -> Result<Option<encoding::Legacy>, String> {
-    for sql in crate::backend::session_settings::mysql(settings)? {
-        connection
-            .execute(sql.as_str())
-            .await
-            .map_err(|e| message(&e))?;
-    }
-    if let Some(ms) = settings.mysql_statement_timeout_ms {
-        // MariaDB uses fractional seconds. MySQL limits read-only SELECTs
-        // in whole milliseconds. Do not substitute one variable on failure.
-        let version = connection
-            .fetch_one("SELECT VERSION()")
-            .await
-            .map_err(|e| message(&e))?;
-        let version = text_at(&version, 0).ok_or("Could not identify MySQL server")?;
-        let command = if version.to_ascii_lowercase().contains("mariadb") {
-            format!(
-                "SET SESSION max_statement_time = {}.{:03}",
-                ms / 1000,
-                ms % 1000
-            )
-        } else {
-            format!("SET SESSION max_execution_time = {ms}")
-        };
-        connection
-            .execute(command.as_str())
-            .await
-            .map_err(|e| message(&e))?;
-    }
-    if read_only {
-        connection
-            .execute("SET SESSION TRANSACTION READ ONLY")
-            .await
-            .map_err(|e| message(&e))?;
-    }
+    configure_mysql(connection, settings, read_only).await?;
     encoding::Legacy::configure(connection, settings).await
 }
 
@@ -926,15 +894,6 @@ pub(super) fn is_fatal(error: &sqlx::Error) -> bool {
         | sqlx::Error::PoolClosed
         | sqlx::Error::PoolTimedOut => true,
         _ => false,
-    }
-}
-
-fn message(error: &sqlx::Error) -> String {
-    match error {
-        // The driver includes both the MySQL error number and SQLSTATE.
-        sqlx::Error::Database(error) => error.to_string(),
-        sqlx::Error::Io(error) => format!("Connection lost: {error}"),
-        error => error.to_string(),
     }
 }
 
