@@ -86,12 +86,35 @@ impl<'a> Tokens<'a> {
             }
         }
     }
-    pub(super) fn integer(&mut self) -> Option<i64> {
+    pub(super) fn number(&mut self, decimal: bool) -> Option<String> {
         let sign = if self.take("-") { "-" } else { "" };
-        let word = self.bare()?;
-        if !word.bytes().all(|b| b.is_ascii_digit()) {
+        let whole = self.bare()?;
+        if !whole.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        format!("{sign}{word}").parse().ok()
+        if !decimal || !self.text.starts_with('.') {
+            let n = format!("{sign}{whole}").parse::<i64>().ok()?;
+            return Some(n.to_string());
+        }
+        // Keep scale and significant digits intact. Exponents, expressions
+        // and floating-point conversions are never used for fixed decimals.
+        self.text = &self.text[1..];
+        if !self.text.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        let fraction = self.bare()?;
+        let (precision, scale) = match self.db {
+            Dialect::Postgres => (1000, 1000),
+            Dialect::Mysql => (65, 30),
+            Dialect::SqlServer => (38, 38),
+            _ => return None,
+        };
+        if whole.len() + fraction.len() > precision
+            || fraction.len() > scale
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(format!("{sign}{whole}.{fraction}"))
     }
 }

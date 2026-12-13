@@ -43,7 +43,7 @@ impl Plan<'_> {
         ))
     }
 
-    // This parser accepts only numeric and null tests joined by AND/OR.
+    // Reconstruct numeric, null and same-type column tests joined by AND/OR.
     // Parenthesize every compound result so the same precedence survives
     // reconstruction in CHECK clauses and partial-index predicates.
     pub(super) fn predicate(&self, mut expr: Tokens<'_>) -> Option<String> {
@@ -98,21 +98,18 @@ impl Plan<'_> {
                 .keyword("NULL")
                 .then(|| format!("{column} IS {not}NULL"));
         }
-        let ty = &self.columns.get(name)?.data_type;
-        let ty = ty
-            .strip_prefix("Nullable(")
-            .unwrap_or(ty)
-            .to_ascii_lowercase();
-        if !matches!(
-            ty.split(['(', ')', ' ']).next()?,
+        let ty = self.columns.get(name)?.data_type.trim_end_matches(" NOT NULL");
+        let normalized = ty.strip_prefix("Nullable(").unwrap_or(ty).to_ascii_lowercase();
+        let base = normalized.split(['(', ')', ' ']).next()?;
+        let decimal = matches!(base, "decimal" | "numeric");
+        let numeric = decimal || matches!(
+            base,
             "int"
                 | "integer"
                 | "tinyint"
                 | "smallint"
                 | "mediumint"
                 | "bigint"
-                | "decimal"
-                | "numeric"
                 | "int8"
                 | "int16"
                 | "int32"
@@ -121,16 +118,41 @@ impl Plan<'_> {
                 | "uint16"
                 | "uint32"
                 | "uint64"
-        ) {
+        );
+        if !numeric && !matches!(base, "date" | "date32" | "time" | "timestamp" | "datetime" | "datetime2" | "datetime64" | "datetimeoffset") {
+            return None;
+        }
+        let mut trial = *expr;
+        if let Some(op) = [">=", "<=", "<>", "!=", ">", "<", "="]
+            .into_iter()
+            .find(|op| trial.take(op))
+        {
+            *expr = trial;
+            if let Some(other) = wrapped(&mut trial, |t| t.identifier()) {
+                // Only use another resolved column with the same type. A
+                // missing or manually changed column cannot be a dependency.
+                if self.columns.get(other.as_str())?.data_type.trim_end_matches(" NOT NULL") != ty {
+                    return None;
+                }
+                *expr = trial;
+                return Some(format!("{column} {op} {}", self.column(&other)?));
+            }
+            if !numeric {
+                return None;
+            }
+            let value = wrapped(expr, |t| t.number(decimal))?;
+            return Some(format!("{column} {op} {value}"));
+        }
+        if !numeric {
             return None;
         }
         let not = if expr.keyword("NOT") { "NOT " } else { "" };
         if expr.keyword("BETWEEN") {
-            let min = wrapped(expr, |t| t.integer())?;
+            let min = wrapped(expr, |t| t.number(decimal))?;
             if !expr.keyword("AND") {
                 return None;
             }
-            let max = wrapped(expr, |t| t.integer())?;
+            let max = wrapped(expr, |t| t.number(decimal))?;
             return Some(format!("{column} {not}BETWEEN {min} AND {max}"));
         }
         if expr.keyword("IN") {
@@ -140,7 +162,7 @@ impl Plan<'_> {
                 if values.len() >= super::MAX_PARTS {
                     return None;
                 }
-                values.push(wrapped(expr, |t| t.integer())?.to_string());
+                values.push(wrapped(expr, |t| t.number(decimal))?);
                 if !expr.take(",") {
                     break;
                 }
@@ -148,14 +170,7 @@ impl Plan<'_> {
             expr.require(")")?;
             return Some(format!("{column} {not}IN ({})", values.join(", ")));
         }
-        if !not.is_empty() {
-            return None;
-        }
-        let op = [">=", "<=", "<>", "!=", ">", "<", "="]
-            .into_iter()
-            .find(|op| expr.take(op))?;
-        let value = wrapped(expr, |t| t.integer())?;
-        Some(format!("{column} {op} {value}"))
+        None
     }
 }
 
