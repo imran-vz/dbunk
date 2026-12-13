@@ -67,7 +67,9 @@ fn parse_cql(input: &mut &str, depth: usize) -> Option<CqlType> {
         return None;
     }
     let text = input.trim_start();
-    let end = text.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(text.len());
+    let end = text
+        .find(|c: char| !c.is_ascii_lowercase())
+        .unwrap_or(text.len());
     let name = &text[..end];
     *input = text[end..].trim_start();
     if cql_scalar(name) {
@@ -107,7 +109,12 @@ fn parse_cql(input: &mut &str, depth: usize) -> Option<CqlType> {
             }
             fields.join(", ")
         }
-        "vector" if matches!(first.sql.as_str(), "tinyint" | "smallint" | "int" | "bigint" | "float" | "double") => {
+        "vector"
+            if matches!(
+                first.sql.as_str(),
+                "tinyint" | "smallint" | "int" | "bigint" | "float" | "double"
+            ) =>
+        {
             let rest = input.strip_prefix(',')?.trim_start();
             let end = rest.find(|c: char| !c.is_ascii_digit())?;
             let width = rest[..end].parse::<usize>().ok()?;
@@ -308,7 +315,10 @@ mod tests {
             data_type(false, "Map < text, frozen<list<tuple<int,text>>>>").unwrap(),
             "map<text, frozen<list<tuple<int, text>>>>"
         );
-        assert_eq!(data_type(false, "VECTOR<float,3>").unwrap(), "vector<float, 3>");
+        assert_eq!(
+            data_type(false, "VECTOR<float,3>").unwrap(),
+            "vector<float, 3>"
+        );
         for invalid in [
             "set<duration>",
             "map<tuple<text,duration>,int>",

@@ -406,12 +406,18 @@ fn nested_cassandra_columns_require_matching_keys_and_builtin_types() {
     ]);
     let diff = compare(&snapshot(&shape), &target).unwrap();
     assert_eq!(diff.manual, 2);
-    assert_eq!(diff.migration.as_deref(), Some(concat!(
-        "ALTER TABLE \"ks\".\"t\" ADD \"series\" map<text, frozen<list<tuple<int, text>>>>;\n",
-        "ALTER TABLE \"ks\".\"t\" ADD \"location\" vector<double, 2>;\n",
-    )));
+    assert_eq!(
+        diff.migration.as_deref(),
+        Some(concat!(
+            "ALTER TABLE \"ks\".\"t\" ADD \"series\" map<text, frozen<list<tuple<int, text>>>>;\n",
+            "ALTER TABLE \"ks\".\"t\" ADD \"location\" vector<double, 2>;\n",
+        ))
+    );
     shape.columns[0].type_name = "uuid".into();
-    assert!(compare(&snapshot(&shape), &target).unwrap().migration.is_none());
+    assert!(compare(&snapshot(&shape), &target)
+        .unwrap()
+        .migration
+        .is_none());
 }
 
 #[test]
@@ -427,7 +433,11 @@ fn postgres_rebuilds_typed_literals_and_preserves_json_numbers_and_quotes() {
         ("tags", "text[]", "'{}'::text[]".to_owned()),
         ("bad", "json", "'not json'::json".to_owned()),
         ("mismatch", "integer[]", "'{}'::text[]".to_owned()),
-        ("clock", "time(3) without time zone", "'21:45:23.011'::time without time zone".to_owned()),
+        (
+            "clock",
+            "time(3) without time zone",
+            "'21:45:23.011'::time without time zone".to_owned(),
+        ),
         ("dynamic", "date", "CURRENT_DATE".to_owned()),
     ] {
         shape.columns.push(StructureColumn {
@@ -457,10 +467,18 @@ fn temporal_defaults_never_round_or_drop_an_offset() {
     for (db, ty, raw) in [
         (Mysql, "date", "2024-02-29"),
         (Mysql, "datetime(3)", "'2024-02-29 22:45:00.001'"),
-        (SqlServer, "datetime2(7)", "(N'2024-02-29T22:45:00.1234567')"),
+        (
+            SqlServer,
+            "datetime2(7)",
+            "(N'2024-02-29T22:45:00.1234567')",
+        ),
         (SqlServer, "date", "'20240229'"),
         (ClickHouse, "Nullable(Date32)", "DEFAULT '1965-12-31'"),
-        (Postgres, "timestamp without time zone", "'2024-02-29 22:45:00'::timestamp without time zone"),
+        (
+            Postgres,
+            "timestamp without time zone",
+            "'2024-02-29 22:45:00'::timestamp without time zone",
+        ),
     ] {
         assert!(draft(db, ty, raw).is_some(), "{raw}");
     }
@@ -471,7 +489,11 @@ fn temporal_defaults_never_round_or_drop_an_offset() {
         (SqlServer, "time(7)", "'12:00:00.1234567+03:00'"),
         (ClickHouse, "Nullable(Date)", "DEFAULT '1965-12-31'"),
         (Postgres, "date", "'2024-02-29'::text::date"),
-        (Postgres, "time without time zone", "'11:05:33'; SELECT 1; --'::time without time zone"),
+        (
+            Postgres,
+            "time without time zone",
+            "'11:05:33'; SELECT 1; --'::time without time zone",
+        ),
     ] {
         assert!(draft(db, ty, raw).is_none(), "{raw}");
     }

@@ -221,11 +221,27 @@ impl Sequence {
                 limit = 65_536;
                 ("centroids", Element::Centroid)
             }
-            "quantile" | "quantiles" | "median" | "quantileExact" | "quantilesExact"
-            | "medianExact" | "quantileExactLow" | "quantilesExactLow" | "quantileExactHigh"
-            | "quantilesExactHigh" | "quantileExactInclusive" | "quantilesExactInclusive"
-            | "quantileExactExclusive" | "quantilesExactExclusive" | "medianExactInclusive"
-            | "medianExactExclusive" | "medianExactHigh" | "medianExactLow" | "quantileTDigest" | "quantilesTDigest" | "medianTDigest"
+            "quantile"
+            | "quantiles"
+            | "median"
+            | "quantileExact"
+            | "quantilesExact"
+            | "medianExact"
+            | "quantileExactLow"
+            | "quantilesExactLow"
+            | "quantileExactHigh"
+            | "quantilesExactHigh"
+            | "quantileExactInclusive"
+            | "quantilesExactInclusive"
+            | "quantileExactExclusive"
+            | "quantilesExactExclusive"
+            | "medianExactInclusive"
+            | "medianExactExclusive"
+            | "medianExactHigh"
+            | "medianExactLow"
+            | "quantileTDigest"
+            | "quantilesTDigest"
+            | "medianTDigest"
                 if args.len() == 1 && valid_levels(name, params) =>
             {
                 let [Layout::Scalar(t)] = args.as_slice() else {

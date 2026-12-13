@@ -32,14 +32,20 @@ impl Distribution {
         };
         let weighted = match family {
             "Timing" | "BFloat16" => false,
-            "TimingWeighted" | "BFloat16Weighted" | "ExactWeighted"
-            | "ExactWeightedInterpolated" | "InterpolatedWeighted" => true,
+            "TimingWeighted"
+            | "BFloat16Weighted"
+            | "ExactWeighted"
+            | "ExactWeightedInterpolated"
+            | "InterpolatedWeighted" => true,
             _ => return Ok(None),
         };
         let value = match args {
             [Layout::Scalar(value)] if !weighted => value,
             [Layout::Scalar(value), Layout::Scalar(Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64)]
-                if weighted => value,
+                if weighted =>
+            {
+                value
+            }
             _ => return Err(unsupported()),
         };
         if !sequence::quantile_input(value) || !sequence::valid_levels(name, params) {
@@ -64,7 +70,11 @@ impl Distribution {
                 // QuantileExactWeighted and BFloat16Histogram use a hash
                 // map. Weights are UInt64 regardless of input width.
                 out.push_str(r#"{"weightedSamples":["#);
-                let max = if matches!(key, Type::BFloat16) { 65_536 } else { 1_000_000 };
+                let max = if matches!(key, Type::BFloat16) {
+                    65_536
+                } else {
+                    1_000_000
+                };
                 (max, key, Type::UInt64)
             }
             Self::Histogram(bins) => {
@@ -170,13 +180,19 @@ async fn timing_buckets(
             }
             continue;
         }
-        let lower = if bin < EXACT { bin } else { EXACT + (bin - EXACT) * STEP };
+        let lower = if bin < EXACT {
+            bin
+        } else {
+            EXACT + (bin - EXACT) * STEP
+        };
         let entry = format!("[{lower},{weight}]");
         charge(remaining, entry.len() + 1)?;
         if overflow != count {
             out.push(',');
         }
-        overflow = overflow.checked_sub(weight).ok_or_else(|| protocol(INVALID))?;
+        overflow = overflow
+            .checked_sub(weight)
+            .ok_or_else(|| protocol(INVALID))?;
         out.push_str(&entry);
     }
     charge(remaining, 20)?;

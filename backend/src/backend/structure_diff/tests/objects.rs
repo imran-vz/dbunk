@@ -529,7 +529,11 @@ fn cql_indexes_restrict_the_provider_options_and_collection_selectors() {
 #[test]
 fn decimal_bounds_and_column_comparisons_require_resolved_operands() {
     let mut shape = postgres_shape();
-    for (name, ty) in [("price","numeric(22,4)"), ("start day","date"), ("until","date")] {
+    for (name, ty) in [
+        ("price", "numeric(22,4)"),
+        ("start day", "date"),
+        ("until", "date"),
+    ] {
         shape.columns.push(StructureColumn {
             data_type: ty.into(),
             ..pg_column(name, shape.columns.len() as i32 + 1)
@@ -541,11 +545,20 @@ fn decimal_bounds_and_column_comparisons_require_resolved_operands() {
             definition: format!("CHECK ({predicate})"),
             ..pg_check()
         }];
-        compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target).unwrap().migration
+        compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target)
+            .unwrap()
+            .migration
     };
     let ddl = preview(r#"price >= 999999999999999999.0012 AND "start day" < until"#).unwrap();
     assert!(ddl.contains(r#""price" >= 999999999999999999.0012 AND "start day" < "until""#));
-    for invalid in ["id > 2.1", "price >= 1.5e10", "price > 0.1 + 1", "price < id", "until < missing", "until < now()"] {
+    for invalid in [
+        "id > 2.1",
+        "price >= 1.5e10",
+        "price > 0.1 + 1",
+        "price < id",
+        "until < missing",
+        "until < now()",
+    ] {
         assert!(preview(invalid).is_none(), "{invalid}");
     }
 }

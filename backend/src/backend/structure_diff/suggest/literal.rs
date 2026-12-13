@@ -60,7 +60,10 @@ pub(super) fn rebuild(db: Dialect, spec: &str, raw: &str) -> Option<String> {
             // Validate without converting wide numbers, removing duplicate
             // keys, or reordering the input.
             serde_json::from_str::<&serde_json::value::RawValue>(&body).ok()?;
-            Some(format!("'{}'::pg_catalog.{scalar}", body.replace('\'', "''")))
+            Some(format!(
+                "'{}'::pg_catalog.{scalar}",
+                body.replace('\'', "''")
+            ))
         }
         (Dialect::Postgres, "uuid")
         | (Dialect::ClickHouse, "UUID")
@@ -154,8 +157,14 @@ fn date(db: Dialect, ty: &str, value: &str) -> Option<String> {
     let raw = typed_string(db, value, "::date")?;
     let iso = iso_day(db, raw)?;
     match (db, ty) {
-        (Dialect::ClickHouse, "Date") if !("1970-01-01"..="2149-06-06").contains(&iso.as_str()) => None,
-        (Dialect::ClickHouse, "Date32") if !("1900-01-01"..="2299-12-31").contains(&iso.as_str()) => None,
+        (Dialect::ClickHouse, "Date") if !("1970-01-01"..="2149-06-06").contains(&iso.as_str()) => {
+            None
+        }
+        (Dialect::ClickHouse, "Date32")
+            if !("1900-01-01"..="2299-12-31").contains(&iso.as_str()) =>
+        {
+            None
+        }
         // Eight digits are independent of language and DATEFORMAT.
         (Dialect::SqlServer, _) => Some(format!("'{}'", iso.replace('-', ""))),
         _ => Some(format!("'{iso}'")),

@@ -188,7 +188,11 @@ impl State {
             || matches!(kind, Kind::TopK(_))
             || matches!(
                 base,
-                "histogram" | "groupArray" | "groupUniqArray" | "groupArrayLast" | "groupArraySample"
+                "histogram"
+                    | "groupArray"
+                    | "groupUniqArray"
+                    | "groupArrayLast"
+                    | "groupArraySample"
             )
         {
             Prefix::None

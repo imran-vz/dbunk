@@ -98,28 +98,48 @@ impl Plan<'_> {
                 .keyword("NULL")
                 .then(|| format!("{column} IS {not}NULL"));
         }
-        let ty = self.columns.get(name)?.data_type.trim_end_matches(" NOT NULL");
-        let normalized = ty.strip_prefix("Nullable(").unwrap_or(ty).to_ascii_lowercase();
+        let ty = self
+            .columns
+            .get(name)?
+            .data_type
+            .trim_end_matches(" NOT NULL");
+        let normalized = ty
+            .strip_prefix("Nullable(")
+            .unwrap_or(ty)
+            .to_ascii_lowercase();
         let base = normalized.split(['(', ')', ' ']).next()?;
         let decimal = matches!(base, "decimal" | "numeric");
-        let numeric = decimal || matches!(
-            base,
-            "int"
-                | "integer"
-                | "tinyint"
-                | "smallint"
-                | "mediumint"
-                | "bigint"
-                | "int8"
-                | "int16"
-                | "int32"
-                | "int64"
-                | "uint8"
-                | "uint16"
-                | "uint32"
-                | "uint64"
-        );
-        if !numeric && !matches!(base, "date" | "date32" | "time" | "timestamp" | "datetime" | "datetime2" | "datetime64" | "datetimeoffset") {
+        let numeric = decimal
+            || matches!(
+                base,
+                "int"
+                    | "integer"
+                    | "tinyint"
+                    | "smallint"
+                    | "mediumint"
+                    | "bigint"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+            );
+        if !numeric
+            && !matches!(
+                base,
+                "date"
+                    | "date32"
+                    | "time"
+                    | "timestamp"
+                    | "datetime"
+                    | "datetime2"
+                    | "datetime64"
+                    | "datetimeoffset"
+            )
+        {
             return None;
         }
         let mut trial = *expr;
@@ -131,7 +151,13 @@ impl Plan<'_> {
             if let Some(other) = wrapped(&mut trial, |t| t.identifier()) {
                 // Only use another resolved column with the same type. A
                 // missing or manually changed column cannot be a dependency.
-                if self.columns.get(other.as_str())?.data_type.trim_end_matches(" NOT NULL") != ty {
+                if self
+                    .columns
+                    .get(other.as_str())?
+                    .data_type
+                    .trim_end_matches(" NOT NULL")
+                    != ty
+                {
                     return None;
                 }
                 *expr = trial;

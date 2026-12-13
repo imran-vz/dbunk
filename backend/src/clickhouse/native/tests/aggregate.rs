@@ -587,7 +587,8 @@ async fn array_and_for_each_use_different_nested_state_boundaries() {
         "AggregateFunction(quantileExactInclusiveArrayIf(0.5), Array(UInt16), UInt8)",
         &[2, 1, 0, 0, 1],
         &[r#"{"samples":[1,256]}"#],
-    ).await;
+    )
+    .await;
     let mut data = 2_u64.to_le_bytes().to_vec();
     data.extend(6_u64.to_le_bytes());
     data.extend(10_u64.to_le_bytes());
@@ -597,8 +598,11 @@ async fn array_and_for_each_use_different_nested_state_boundaries() {
         ty,
         &data,
         &[r#"{"forEach":[{"sum":6},{"sum":10}]}"#, r#"{"forEach":[]}"#],
-    ).await;
-    assert!(response(packet(ty, 1, &u64::MAX.to_le_bytes())).await.is_err());
+    )
+    .await;
+    assert!(response(packet(ty, 1, &u64::MAX.to_le_bytes()))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -610,14 +614,16 @@ async fn weighted_distributions_keep_key_precision_and_full_width_weights() {
         "AggregateFunction(quantileExactWeighted(0.5), Decimal(9, 2), UInt16)",
         &exact,
         &[r#"{"weightedSamples":[[-1.23,18446744073709551615]]}"#],
-    ).await;
+    )
+    .await;
     let mut approx = vec![1, 0xc0, 0x3f];
     approx.extend(4_u64.to_le_bytes());
     check(
         "AggregateFunction(quantileBFloat16(0.5), Float64)",
         &approx,
         &[r#"{"weightedSamples":[[1.5,4]]}"#],
-    ).await;
+    )
+    .await;
     let mut histogram = Vec::new();
     histogram.extend(0_f64.to_le_bytes());
     histogram.extend(3_f64.to_le_bytes());
@@ -628,7 +634,8 @@ async fn weighted_distributions_keep_key_precision_and_full_width_weights() {
         "AggregateFunction(histogram(2), Nullable(UInt16))",
         &histogram,
         &[r#"{"lower":0,"upper":3,"points":[[1.5,4]]}"#],
-    ).await;
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -644,7 +651,7 @@ async fn timing_quantiles_retain_samples_and_sparse_histogram_overflow() {
     }
     data.extend(30_000_u16.to_le_bytes());
     let ty = "AggregateFunction(quantilesTiming(0.5, 0.9), UInt16)";
-    let medium = format!(r#"{{"samples":[{}]}}"#, vec!["0";32].join(","));
+    let medium = format!(r#"{{"samples":[{}]}}"#, vec!["0"; 32].join(","));
     check(
         ty,
         &data,
@@ -653,8 +660,13 @@ async fn timing_quantiles_retain_samples_and_sparse_histogram_overflow() {
             &medium,
             r#"{"count":40,"buckets":[[42,8],[1040,30]],"overflow":2}"#,
         ],
-    ).await;
-    for payload in [&[1, 32, 0][..], &[1, 1, 0, 255, 255], &[3, 40, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]] {
+    )
+    .await;
+    for payload in [
+        &[1, 32, 0][..],
+        &[1, 1, 0, 255, 255],
+        &[3, 40, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff],
+    ] {
         assert!(response(packet(ty, 1, payload)).await.is_err());
     }
 }

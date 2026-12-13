@@ -352,7 +352,11 @@ fn mysql(spec: &str) -> Option<String> {
 }
 
 fn timezone(raw: &str) -> Option<klickhouse::Tz> {
-    raw.trim().strip_prefix('\'')?.strip_suffix('\'')?.parse().ok()
+    raw.trim()
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .parse()
+        .ok()
 }
 
 fn clickhouse(spec: &str) -> Option<String> {

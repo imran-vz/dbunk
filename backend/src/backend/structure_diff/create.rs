@@ -50,7 +50,9 @@ fn column_type(db: Dialect, column: &Column) -> Result<String, String> {
     }
     let normalized = ty.to_ascii_lowercase();
     let spec = match db {
-        Dialect::Cassandra => return cql_column(ty, !matches!(column.key, Key::None | Key::Static)),
+        Dialect::Cassandra => {
+            return cql_column(ty, !matches!(column.key, Key::None | Key::Static))
+        }
         Dialect::SqlServer => return data_type(true, ty),
         Dialect::ClickHouse => {
             let inner = if ty == "LowCardinality(String)" {
