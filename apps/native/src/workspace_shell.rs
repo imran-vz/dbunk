@@ -5,9 +5,11 @@
 //! neutral.
 use super::*;
 use crate::document_view::{ConnectionPhase, TabInfo};
+use crate::project_mark::{ShellMark, initial, shell_marks};
 use crate::style;
 use crate::ui::{self, popover};
 use dbunk_lib::backend::DevelopmentEnvironment;
+use dbunk_lib::backend::project_marks::{ProjectColor, ProjectMark, ProjectMarks};
 use editor::Editor;
 use gpui::{
     Anchor, AnimationExt, AnyElement, App, Bounds, Div, KeyDownEvent, MouseButton, Pixels, Point,
@@ -28,6 +30,12 @@ const TAB_MAX: f32 = 180.;
 const TAB_CLOSE: f32 = 16.;
 /// The trailing slot of a connection row: two 16 pt row buttons.
 const ROW_ACTIONS: f32 = 16. * 2. + style::S1 + style::S1;
+/// The connection status dot, at the end of every row.
+const STATUS_DOT: f32 = 6.;
+/// The project switcher's mark.
+const MARK: f32 = 14.;
+/// Letters on a coloured project mark; dark on every palette colour.
+const MARK_INK: u32 = 0x111318;
 /// Height of the production strip under the tab bar.
 const STRIP: f32 = 22.;
 /// Narrowest shell menu.
@@ -51,6 +59,8 @@ const MENU_GAP: f32 = 2.;
 #[derive(Clone, PartialEq)]
 pub(super) enum ShellMenu {
     Projects,
+    /// The current project's mark, opened from `Projects`.
+    ProjectMark,
     Tools,
     Connection(String),
     /// The sidebar's environment filter.
@@ -82,6 +92,8 @@ struct MenuEntry {
     style: EntryStyle,
     /// A divider separates rows whose groups differ.
     group: u8,
+    /// A colour chip at the end of the row.
+    swatch: Option<u32>,
     operation: Operation,
 }
 
@@ -95,8 +107,13 @@ impl MenuEntry {
             hint: None,
             style: EntryStyle::Plain,
             group: 0,
+            swatch: None,
             operation,
         }
+    }
+    fn swatch(mut self, color: u32) -> Self {
+        self.swatch = Some(color);
+        self
     }
     fn icon(mut self, icon: &'static str) -> Self {
         self.icon = Some(icon);
@@ -634,6 +651,11 @@ pub(super) struct ShellState {
     /// `None` until connections load; then the first project.
     pub project: Option<String>,
     pub env_filter: Option<DevelopmentEnvironment>,
+    /// Custom switcher marks by project; absent projects show dbunk's.
+    pub marks: std::collections::BTreeMap<String, ShellMark>,
+    /// One mark change at a time, so the stored mark is the last one picked.
+    mark_saving: bool,
+    mark_task: Option<Task<()>>,
     pub menu: Option<ShellMenu>,
     /// Keyboard focus while a menu is open; Escape returns it to `menu_return`.
     menu_focus: FocusHandle,
@@ -690,6 +712,9 @@ impl ShellState {
             status_collapsed: false,
             project: None,
             env_filter: None,
+            marks: Default::default(),
+            mark_saving: false,
+            mark_task: None,
             menu: None,
             menu_focus: cx.focus_handle(),
             menu_return: None,
@@ -854,31 +879,88 @@ const ENV_HINTS: [(&str, &str); 4] = [
 
 /// The product mark: a monochrome monogram with the environment colour as a
 /// small corner dot (F0-18). The frame stays the environment signature.
-fn brand_mark(environment: Option<DevelopmentEnvironment>) -> Div {
-    div()
+/// Palette colour of a project mark; the same values as connection colours.
+fn mark_color(color: ProjectColor) -> u32 {
+    connection_color(color.name()).unwrap_or(0x8a929c)
+}
+
+/// The switcher's mark: the project's picture, its initial on its colour,
+/// or dbunk's "d". The dot is the current connection's environment.
+fn brand_mark(
+    environment: Option<DevelopmentEnvironment>,
+    project: Option<&str>,
+    mark: Option<&ShellMark>,
+) -> Div {
+    let tile = div()
         .relative()
         .flex_none()
-        .size(px(14.))
+        .size(px(MARK))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(style::R_SM))
-        .bg(style::text())
         .text_size(px(10.))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_color(style::panel())
-        .child("d")
-        .child(
-            div()
-                .absolute()
-                .right(px(-style::S1))
-                .bottom(px(-style::S1))
-                .size(px(7.))
-                .rounded_full()
-                .border_1()
-                .border_color(style::panel())
-                .bg(style::with_alpha(style::env(environment), 0xff)),
+        .font_weight(gpui::FontWeight::BOLD);
+    let tile = match (mark, project) {
+        (Some(ShellMark::Image(image)), _) => tile.child(
+            gpui::img(image.clone())
+                .size(px(MARK))
+                .rounded(px(style::R_SM)),
+        ),
+        (Some(ShellMark::Color(color)), Some(project)) => tile
+            .bg(gpui::rgb(mark_color(*color)))
+            .text_color(gpui::rgb(MARK_INK))
+            .child(initial(project)),
+        _ => tile.bg(style::text()).text_color(style::panel()).child("d"),
+    };
+    tile.child(
+        div()
+            .absolute()
+            .right(px(-style::S1))
+            .bottom(px(-style::S1))
+            .size(px(7.))
+            .rounded_full()
+            .border_1()
+            .border_color(style::panel())
+            .bg(style::with_alpha(style::env(environment), 0xff)),
+    )
+}
+
+/// The project icon menu: dbunk's mark, the palette, then a picture. The
+/// current choice is checked.
+fn project_mark_entries(current: Option<&ShellMark>) -> Vec<MenuEntry> {
+    let color = current.and_then(ShellMark::color);
+    let image = matches!(current, Some(ShellMark::Image(_)));
+    let mut entries = vec![
+        MenuEntry::new(
+            "project-mark-default",
+            "dbunk logo",
+            Operation::SetProjectColor(None),
         )
+        .check(current.is_none()),
+    ];
+    for candidate in ProjectColor::ALL {
+        entries.push(
+            MenuEntry::new(
+                format!("project-mark-{}", candidate.name().to_ascii_lowercase()),
+                candidate.name(),
+                Operation::SetProjectColor(Some(candidate)),
+            )
+            .check(color == Some(candidate))
+            .swatch(mark_color(candidate))
+            .group(1),
+        );
+    }
+    entries.push(
+        MenuEntry::new(
+            "project-mark-image",
+            "Choose image…",
+            Operation::ChooseProjectImage,
+        )
+        .check(image)
+        .group(2),
+    );
+    entries
 }
 
 /// Places a menu panel under its trigger's recorded bounds, start- or
@@ -1087,6 +1169,106 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The project a mark change applies to, or why none can start now.
+    fn mark_target(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        if self.shell.mark_saving {
+            self.refuse("Still saving the project icon", cx);
+            return None;
+        }
+        let project = self.shell.project.clone();
+        if project.is_none() {
+            self.refuse("Add a connection to customize its project", cx);
+        }
+        project
+    }
+
+    /// Stores (or with `None` clears) the current project's mark.
+    pub(super) fn save_project_mark(
+        &mut self,
+        mark: Option<ProjectMark>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.mark_target(cx) else {
+            return;
+        };
+        let backend = self.host.backend.clone();
+        let saved = self.host.runtime.spawn(async move {
+            backend
+                .set_project_mark(project, mark)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        self.shell.mark_saving = true;
+        self.shell.mark_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = saved
+                .await
+                .unwrap_or_else(|_| Err("Could not save the project icon".into()));
+            this.update(cx, |this, cx| this.mark_saved(Some(result), cx))
+                .ok();
+        }));
+    }
+
+    /// Picks a picture, scales it off the UI thread and stores it as the
+    /// current project's mark.
+    pub(super) fn choose_project_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.mark_target(cx) else {
+            return;
+        };
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        let backend = self.host.backend.clone();
+        let runtime = self.host.runtime.clone();
+        self.shell.mark_saving = true;
+        self.shell.mark_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let path = match picker.await {
+                Ok(Ok(paths)) => paths.and_then(|paths| paths.into_iter().next()),
+                _ => {
+                    this.update(cx, |this, cx| {
+                        this.mark_saved(Some(Err("Could not choose the image".into())), cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            // Cancelled: nothing changes.
+            let Some(path) = path else {
+                this.update(cx, |this, cx| this.mark_saved(None, cx)).ok();
+                return;
+            };
+            let saved = runtime.spawn(async move {
+                let png =
+                    tokio::task::spawn_blocking(move || crate::project_mark::read_icon(&path))
+                        .await
+                        .map_err(|_| "Could not read the image".to_owned())??;
+                backend
+                    .set_project_mark(project, Some(ProjectMark::Image { png }))
+                    .await
+                    .map_err(|error| error.to_string())
+            });
+            let result = saved
+                .await
+                .unwrap_or_else(|_| Err("Could not save the project icon".into()));
+            this.update(cx, |this, cx| this.mark_saved(Some(result), cx))
+                .ok();
+        }));
+    }
+
+    /// Applies a finished mark change; `None` is a cancelled picker.
+    fn mark_saved(&mut self, result: Option<Result<ProjectMarks, String>>, cx: &mut Context<Self>) {
+        self.shell.mark_saving = false;
+        match result {
+            Some(Ok(marks)) => self.shell.marks = shell_marks(marks),
+            Some(Err(error)) => self.refuse(error, cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
     /// Opens `menu` with keyboard focus on it, or closes it when it is the
     /// open one.
     pub(super) fn toggle_shell_menu(
@@ -1114,6 +1296,17 @@ impl Workspace {
                         .position(|project| project == current)
                 })
                 .unwrap_or(0),
+            ShellMenu::ProjectMark => {
+                let current = self
+                    .shell
+                    .project
+                    .as_ref()
+                    .and_then(|project| self.shell.marks.get(project));
+                project_mark_entries(current)
+                    .iter()
+                    .position(|entry| entry.style == EntryStyle::Check(true))
+                    .unwrap_or(0)
+            }
             ShellMenu::Environments => self.shell.env_filter.map_or(0, |current| {
                 style::ENVIRONMENTS
                     .iter()
@@ -1177,19 +1370,39 @@ impl Workspace {
 
     fn menu_entries(&self, menu: &ShellMenu, cx: &App) -> Vec<MenuEntry> {
         match menu {
-            ShellMenu::Projects => projects(&self.connections)
-                .into_iter()
-                .enumerate()
-                .map(|(index, project)| {
-                    let current = self.shell.project.as_ref() == Some(&project);
-                    MenuEntry::new(
-                        format!("project-{index}"),
-                        project.clone(),
-                        Operation::SelectProject(project),
-                    )
-                    .check(current)
-                })
-                .collect(),
+            ShellMenu::Projects => {
+                let mut entries: Vec<MenuEntry> = projects(&self.connections)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, project)| {
+                        let current = self.shell.project.as_ref() == Some(&project);
+                        MenuEntry::new(
+                            format!("project-{index}"),
+                            project.clone(),
+                            Operation::SelectProject(project),
+                        )
+                        .check(current)
+                    })
+                    .collect();
+                if self.shell.project.is_some() {
+                    entries.push(
+                        MenuEntry::new(
+                            "project-icon",
+                            "Project icon…",
+                            Operation::ShellMenu(ShellMenu::ProjectMark),
+                        )
+                        .icon("icons/image.svg")
+                        .group(1),
+                    );
+                }
+                entries
+            }
+            ShellMenu::ProjectMark => project_mark_entries(
+                self.shell
+                    .project
+                    .as_ref()
+                    .and_then(|project| self.shell.marks.get(project)),
+            ),
             ShellMenu::Tools => tool_entries(
                 self.active_engine_can_clear(),
                 self.general_profile(),
@@ -1375,7 +1588,13 @@ impl Workspace {
         .text_color(style::text())
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .when(open, |button| button.bg(style::hover()))
-        .child(brand_mark(self.current_environment()))
+        .child(brand_mark(
+            self.current_environment(),
+            project.as_deref(),
+            project
+                .as_ref()
+                .and_then(|project| self.shell.marks.get(project)),
+        ))
         .child(
             div()
                 .min_w_0()
@@ -1530,10 +1749,10 @@ impl Workspace {
             .children(rows)
     }
 
-    /// One connection: engine logo, name, `dim` database at a fixed inset,
-    /// then a fixed trailing slot. The status dot sits in the slot at rest;
-    /// connect/disconnect and `⋯` replace it on hover and selection, so
-    /// nothing shifts (D10).
+    /// One connection: engine logo, name, `dim` database, then the status
+    /// dot. Connect/disconnect and `⋯` sit in the row when it is selected
+    /// and float over the end of the detail on hover, so nothing shifts
+    /// (D10).
     fn connection_row(
         &self,
         connection: &DevelopmentConnection,
@@ -1577,7 +1796,7 @@ impl Workspace {
         let menu = ShellMenu::Connection(id.clone());
         let open = self.shell.menu.as_ref() == Some(&menu);
         let shown = selected || open;
-        let mut actions = ui::row_actions(ROW_ACTIONS, shown);
+        let mut actions = ui::row_actions(ROW_ACTIONS, true);
         if connectable(connection) {
             actions = actions.child(match phase {
                 ConnectionPhase::Connected | ConnectionPhase::Connecting => self.row_button(
@@ -1627,7 +1846,7 @@ impl Workspace {
         );
         // At rest the slot shows the session state; an idle connection
         // shows nothing.
-        let dot = div().size(px(6.)).rounded_full();
+        let dot = div().size(px(STATUS_DOT)).rounded_full();
         let dot = match &phase {
             ConnectionPhase::Connected => Some(dot.bg(if unhealthy {
                 style::warn()
@@ -1708,30 +1927,42 @@ impl Workspace {
                 .text_color(detail_color)
                 .child(detail),
         )
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .w(px(ROW_ACTIONS))
-                .h_full()
-                .when_some(dot, |slot, dot| {
-                    slot.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right(px(style::S3))
-                            .flex()
-                            .items_center()
-                            .when(shown, |holder| holder.invisible())
-                            .when(!shown, |holder| {
-                                holder.group_hover(ui::LIST_ROW_GROUP, |s| s.invisible())
-                            })
-                            .child(dot),
-                    )
-                })
-                .child(actions),
-        )
+        // A selected row (or one whose menu is open) keeps its actions in the
+        // row. On the others they float over the end of the detail on hover,
+        // so a row spends its width on text, not on an empty slot; widths
+        // still never change on hover.
+        .map(|row| {
+            if shown {
+                return row.child(actions);
+            }
+            row.child(
+                div()
+                    .flex_none()
+                    .w(px(STATUS_DOT))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .when_some(dot, |slot, dot| slot.child(dot)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .pl(px(style::S2))
+                    .pr(px(style::S1))
+                    .rounded_r(px(style::R_SM))
+                    .flex()
+                    .items_center()
+                    // The row's own hover fill, so the detail ends cleanly
+                    // under the buttons.
+                    .bg(style::hover())
+                    .invisible()
+                    .group_hover(ui::LIST_ROW_GROUP, |s| s.visible())
+                    .child(actions),
+            )
+        })
         .into_any_element()
     }
 
@@ -2217,6 +2448,7 @@ impl Workspace {
             hint,
             style: look,
             group: _,
+            swatch,
             operation,
         } = entry;
         let row = match look {
@@ -2230,6 +2462,15 @@ impl Workspace {
             ),
             EntryStyle::Check(checked) => {
                 popover::check_item(id, label, checked, highlighted, true)
+                    .when_some(swatch, |row, color| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .size(px(10.))
+                                .rounded_full()
+                                .bg(gpui::rgb(color)),
+                        )
+                    })
                     .when_some(hint, |row, (keys, _)| row.child(ui::shortcut(keys)))
             }
             EntryStyle::Danger => popover::danger_item(id, label, glyph, highlighted, true),
@@ -2265,6 +2506,7 @@ impl Workspace {
             Role::Menu,
             match &menu {
                 ShellMenu::Projects => "Projects",
+                ShellMenu::ProjectMark => "Project icon",
                 ShellMenu::Tools => "Tools",
                 ShellMenu::Connection(_) => "Connection actions",
                 ShellMenu::Environments => "Environments",
@@ -2305,7 +2547,7 @@ impl Workspace {
                 panel,
                 div().absolute().top(px(style::BAR)).right(px(style::S4)),
             ),
-            ShellMenu::Projects => under(
+            ShellMenu::Projects | ShellMenu::ProjectMark => under(
                 self.shell.projects_anchor.get(),
                 false,
                 panel,
@@ -2630,6 +2872,45 @@ impl Workspace {
 mod tests {
     use super::*;
     use dbunk_lib::backend::DevelopmentConnectionOrganization;
+
+    #[test]
+    fn project_icon_menu_checks_the_current_mark() {
+        let checked = |entries: Vec<MenuEntry>| -> Vec<String> {
+            entries
+                .into_iter()
+                .filter(|entry| entry.style == EntryStyle::Check(true))
+                .map(|entry| entry.label)
+                .collect()
+        };
+        let entries = project_mark_entries(None);
+        // The dbunk mark, every palette colour, then a picture.
+        assert_eq!(entries.len(), 1 + ProjectColor::ALL.len() + 1);
+        assert_eq!(entries[0].label, "dbunk logo");
+        assert!(
+            entries[1..=ProjectColor::ALL.len()]
+                .iter()
+                .all(|entry| entry.swatch.is_some() && entry.group == 1)
+        );
+        assert!(matches!(
+            entries.last().unwrap().operation,
+            Operation::ChooseProjectImage
+        ));
+        assert_eq!(checked(entries), vec!["dbunk logo"]);
+        assert_eq!(
+            checked(project_mark_entries(Some(&ShellMark::Color(
+                ProjectColor::Teal
+            )))),
+            vec!["Teal"]
+        );
+        let image = ShellMark::Image(std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            vec![],
+        )));
+        assert_eq!(
+            checked(project_mark_entries(Some(&image))),
+            vec!["Choose image…"]
+        );
+    }
 
     #[test]
     fn row_detail_shows_the_file_name_for_file_backed_connections() {

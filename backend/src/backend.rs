@@ -43,6 +43,7 @@ pub mod overview;
 pub mod pg_debug;
 pub mod pg_tools;
 mod profile;
+pub mod project_marks;
 mod query_confirmation;
 #[cfg(test)]
 mod query_control_tests;

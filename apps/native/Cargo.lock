@@ -2569,6 +2569,7 @@ dependencies = [
  "futures-util",
  "gpui",
  "gpui_platform",
+ "image",
  "language",
  "log",
  "lsp",

@@ -122,6 +122,10 @@ enum Operation {
     EnvFilter(Option<dbunk_lib::backend::DevelopmentEnvironment>),
     ShellMenu(shell::ShellMenu),
     SelectProject(String),
+    /// The current project's switcher mark: a colour, or `None` for dbunk's.
+    SetProjectColor(Option<dbunk_lib::backend::project_marks::ProjectColor>),
+    /// Picks a picture for the current project's switcher mark.
+    ChooseProjectImage,
     ManagedServers,
 }
 
@@ -498,7 +502,9 @@ impl Workspace {
             } else {
                 None
             };
-            Ok::<_, String>((settings, connections, workspace))
+            // Cosmetic: a failure keeps the dbunk mark and never blocks loading.
+            let marks = backend.project_marks().await;
+            Ok::<_, String>((settings, connections, workspace, marks))
         });
         self.loading_task = Some(cx.spawn_in(window, async move |this, cx| {
             let loaded = load.await;
@@ -508,9 +514,13 @@ impl Workspace {
                     return;
                 }
                 match loaded {
-                    Ok(Ok((settings, connections, saved))) => {
+                    Ok(Ok((settings, connections, saved, marks))) => {
                         this.credential_state = Some(settings.state);
                         this.connections = connections;
+                        match marks {
+                            Ok(marks) => this.shell.marks = crate::project_mark::shell_marks(marks),
+                            Err(error) => log::warn!("project marks: {error}"),
+                        }
                         this.reconcile_engines(None, cx);
                         for document in &this.documents {
                             document.view.update(cx, |view, cx| {
@@ -1607,6 +1617,16 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            Operation::SetProjectColor(color) => {
+                let mark = color
+                    .map(|color| dbunk_lib::backend::project_marks::ProjectMark::Color { color });
+                self.save_project_mark(mark, window, cx);
+                return;
+            }
+            Operation::ChooseProjectImage => {
+                self.choose_project_image(window, cx);
+                return;
+            }
             _ => {}
         }
         // A blocked action says why (DESIGN §6). Pages and the palette cover
@@ -1905,7 +1925,9 @@ impl Workspace {
             | Operation::ToggleStatusBar
             | Operation::EnvFilter(_)
             | Operation::ShellMenu(_)
-            | Operation::SelectProject(_) => {}
+            | Operation::SelectProject(_)
+            | Operation::SetProjectColor(_)
+            | Operation::ChooseProjectImage => {}
             Operation::Clear => {
                 if let Some(index) = self.active_index() {
                     self.documents[index]

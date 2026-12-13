@@ -202,7 +202,10 @@ inset `S6` (`INSET_CONTENT`). A tool form is one column of at most 720 pt
 ```
 
 - **Sidebar**: traffic lights, sidebar toggle and the project switcher as a
-  borderless title ("Billing ▾", `FONT` semibold, ellipsized) on row 1;
+  borderless title ("Billing ▾", `FONT` semibold, ellipsized) on row 1. The
+  switcher leads with the project's mark (dbunk's "d", the project initial
+  on a palette colour, or a picture scaled to a 64 px PNG, chosen from
+  "Project icon…" in the projects menu) with the current environment's dot;
   search, new connection (`+`) and the environment filter (a popover of
   check items) on row 2; connections grouped by environment (`env_dot` + full
   name), sized to their content up to ~40 % of the sidebar; the object tree
@@ -265,7 +268,10 @@ style.
   full-width flex-column parent. `row_label` (flex, ellipsized), `row_meta`
   (right-aligned `dim` metadata at a fixed inset) and `row_actions(width,
   shown)` (a fixed-width trailing slot that appears on hover or selection
-  without shifting other content).
+  without shifting other content). Connection rows keep only the status dot
+  at the end: a selected row shows its actions in the row, and on other rows
+  they float over the end of the detail on hover (on the `hover` fill), so
+  idle rows have no empty slot.
 - **`data_table(id, label, columns, rows)`**: sessions, locks, history and
   compare/transfer jobs. `data_table_header` (`GRID_ROW`, `FONT_SMALL`
   semibold `dim`, sentence case), `data_table_row` / `data_table_text_row`

@@ -73,6 +73,7 @@ mod overview_model;
 mod overview_view;
 mod palette_view;
 mod persistence;
+mod project_mark;
 mod query_library;
 mod query_library_view;
 mod query_result;
