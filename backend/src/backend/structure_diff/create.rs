@@ -5,7 +5,7 @@ use super::{
     suggest::{eligible_target, identifier},
     Dialect, Scalar,
 };
-use crate::backend::remote::schema::data_type;
+use crate::backend::remote::schema::{cql_column, data_type};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +50,8 @@ fn column_type(db: Dialect, column: &Column) -> Result<String, String> {
     }
     let normalized = ty.to_ascii_lowercase();
     let spec = match db {
-        Dialect::Cassandra | Dialect::SqlServer => return data_type(db == Dialect::SqlServer, ty),
+        Dialect::Cassandra => return cql_column(ty, !matches!(column.key, Key::None | Key::Static)),
+        Dialect::SqlServer => return data_type(true, ty),
         Dialect::ClickHouse => {
             let inner = if ty == "LowCardinality(String)" {
                 return Ok(if column.nullable {
@@ -223,12 +224,8 @@ impl Table {
             if key && column.nullable {
                 return Err(error("Key columns cannot be nullable"));
             }
-            if db == Cassandra
-                && ((!key && !column.nullable) || (key && (ty.contains('<') || ty == "duration")))
-            {
-                return Err(error(
-                    "Cassandra needs scalar keys and nullable non-key columns",
-                ));
+            if db == Cassandra && !key && !column.nullable {
+                return Err(error("Cassandra non-key columns must be nullable"));
             }
             let mut declaration = format!("{field} {ty}");
             let generated = matches!(column.initial, Some(Initial::Identity));

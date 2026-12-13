@@ -386,3 +386,30 @@ fn static_columns_require_the_same_clustered_partition() {
         .migration
         .is_none());
 }
+
+#[test]
+fn nested_cassandra_columns_require_matching_keys_and_builtin_types() {
+    let mut shape = ClickHouseStructure {
+        engine: "Cassandra".into(),
+        partition_by: Some("\"id\"".into()),
+        columns: vec![column("id", "int")],
+        ..Default::default()
+    };
+    let snapshot =
+        |shape: &ClickHouseStructure| Snapshot::tabular("Cassandra", "ks", "t", shape).unwrap();
+    let target = snapshot(&shape);
+    shape.columns.extend([
+        column("series", "map<text, frozen<list<tuple<int,text>>>>"),
+        column("location", "vector<double, 2>"),
+        column("addr", "frozen<tuple<int, address>>"),
+        column("malformed", "vector<int,0>"),
+    ]);
+    let diff = compare(&snapshot(&shape), &target).unwrap();
+    assert_eq!(diff.manual, 2);
+    assert_eq!(diff.migration.as_deref(), Some(concat!(
+        "ALTER TABLE \"ks\".\"t\" ADD \"series\" map<text, frozen<list<tuple<int, text>>>>;\n",
+        "ALTER TABLE \"ks\".\"t\" ADD \"location\" vector<double, 2>;\n",
+    )));
+    shape.columns[0].type_name = "uuid".into();
+    assert!(compare(&snapshot(&shape), &target).unwrap().migration.is_none());
+}

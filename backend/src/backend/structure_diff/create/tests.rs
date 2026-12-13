@@ -96,3 +96,27 @@ fn names_and_constants_cannot_append_statements() {
         );
     }
 }
+
+#[test]
+fn cassandra_key_types_must_be_single_comparable_values() {
+    let mut design = table(
+        Cassandra,
+        vec![
+            column("tenant", "tuple<uuid,text>", Key::Partition),
+            column("coordinates", "frozen<list<int>>", Key::Clustering),
+            column("embedding", "vector<float,3>", Key::None),
+        ],
+    );
+    let sql = design.statement().unwrap();
+    assert!(sql.contains(r#""tenant" tuple<uuid, text>"#));
+    assert!(sql.contains(r#""embedding" vector<float, 3>"#));
+    for ty in [
+        "list<int>",
+        "vector<float, 3>",
+        "tuple<uuid,duration>",
+        "frozen<map<int,tuple<int,duration>>>",
+    ] {
+        design.columns[0].data_type = ty.into();
+        assert!(design.statement().is_err(), "{ty}");
+    }
+}

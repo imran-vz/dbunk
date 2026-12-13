@@ -54,41 +54,104 @@ fn cql_scalar(spec: &str) -> bool {
     )
 }
 
-fn cql_type(spec: &str) -> Option<String> {
-    if cql_scalar(spec) {
-        return Some(spec.into());
+// Only rebuild built-in types. A UDT with the same name can have
+// different fields in the destination keyspace.
+struct CqlType {
+    sql: String,
+    multi_cell: bool,
+    comparable: bool,
+}
+
+fn parse_cql(input: &mut &str, depth: usize) -> Option<CqlType> {
+    if depth > 16 {
+        return None;
     }
-    let (outer, args) = spec.strip_suffix('>')?.split_once('<')?;
-    let (frozen, kind, args) = if outer.trim() == "frozen" {
-        let (inner, args) = args.trim().strip_suffix('>')?.split_once('<')?;
-        (true, inner.trim(), args)
-    } else {
-        (false, outer.trim(), args)
-    };
-    let args = args.split(',').map(str::trim).collect::<Vec<_>>();
-    match (kind, args.as_slice()) {
-        ("list" | "set", [ty]) if cql_scalar(ty) => {}
-        ("map", [key, value]) if cql_scalar(key) && cql_scalar(value) => {}
+    let text = input.trim_start();
+    let end = text.find(|c: char| !c.is_ascii_lowercase()).unwrap_or(text.len());
+    let name = &text[..end];
+    *input = text[end..].trim_start();
+    if cql_scalar(name) {
+        return Some(CqlType {
+            sql: name.into(),
+            multi_cell: false,
+            comparable: name != "duration",
+        });
+    }
+    *input = input.strip_prefix('<')?;
+    let first = parse_cql(input, depth + 1)?;
+    let mut comparable = first.comparable;
+    let args = match name {
+        "frozen" if first.multi_cell || first.sql.starts_with("tuple<") => first.sql,
+        _ if first.multi_cell => return None,
+        "list" => first.sql,
+        "set" if comparable => first.sql,
+        "map" if comparable => {
+            *input = input.strip_prefix(',')?;
+            let value = parse_cql(input, depth + 1)?;
+            if value.multi_cell {
+                return None;
+            }
+            comparable = value.comparable;
+            format!("{}, {}", first.sql, value.sql)
+        }
+        "tuple" => {
+            let mut fields = vec![first.sql];
+            while let Some(rest) = input.strip_prefix(',') {
+                *input = rest;
+                let field = parse_cql(input, depth + 1)?;
+                if field.multi_cell || fields.len() >= 256 {
+                    return None;
+                }
+                comparable &= field.comparable;
+                fields.push(field.sql);
+            }
+            fields.join(", ")
+        }
+        "vector" if matches!(first.sql.as_str(), "tinyint" | "smallint" | "int" | "bigint" | "float" | "double") => {
+            let rest = input.strip_prefix(',')?.trim_start();
+            let end = rest.find(|c: char| !c.is_ascii_digit())?;
+            let width = rest[..end].parse::<usize>().ok()?;
+            if !(1..=4096).contains(&width) {
+                return None;
+            }
+            *input = rest[end..].trim_start();
+            comparable = false;
+            format!("{}, {width}", first.sql)
+        }
         _ => return None,
-    }
-    let collection = format!("{kind}<{}>", args.join(", "));
-    Some(if frozen {
-        format!("frozen<{collection}>")
-    } else {
-        collection
+    };
+    *input = input.strip_prefix('>')?.trim_start();
+    Some(CqlType {
+        sql: format!("{name}<{args}>"),
+        multi_cell: matches!(name, "list" | "set" | "map"),
+        comparable,
     })
+}
+
+pub(in crate::backend) fn cql_column(spec: &str, key: bool) -> Result<String, String> {
+    let invalid = "Choose a supported Cassandra type or edit the CQL draft";
+    if spec.len() > 4096 || !spec.is_ascii() || spec.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    let normalized = spec.to_ascii_lowercase();
+    let mut rest = normalized.as_str();
+    let ty = parse_cql(&mut rest, 0).ok_or(invalid)?;
+    if !rest.is_empty() {
+        return Err(invalid.into());
+    }
+    if key && (ty.multi_cell || !ty.comparable) {
+        return Err("Cassandra keys need comparable scalars, tuples or frozen collections".into());
+    }
+    Ok(ty.sql)
 }
 
 // No free-form SQL fragments in structural fields. Extra database-specific
 // clauses can be added to the generated statement in the query editor.
 pub(in crate::backend) fn data_type(tds: bool, spec: &str) -> Result<String, String> {
-    let spec = spec.trim().to_ascii_lowercase();
     if !tds {
-        return cql_type(&spec).ok_or_else(|| {
-            "Choose a scalar, list, set or map type, or write the full CQL in the query editor"
-                .into()
-        });
+        return cql_column(spec, false);
     }
+    let spec = spec.trim().to_ascii_lowercase();
     let allowed = matches!(
         spec.as_str(),
         "int"
@@ -237,6 +300,31 @@ mod tests {
         ] {
             assert!(data_type(false, bad).is_err());
         }
+    }
+
+    #[test]
+    fn cql_nested_values_keep_frozen_boundaries_and_comparator_rules() {
+        assert_eq!(
+            data_type(false, "Map < text, frozen<list<tuple<int,text>>>>").unwrap(),
+            "map<text, frozen<list<tuple<int, text>>>>"
+        );
+        assert_eq!(data_type(false, "VECTOR<float,3>").unwrap(), "vector<float, 3>");
+        for invalid in [
+            "set<duration>",
+            "map<tuple<text,duration>,int>",
+            "map<text,list<int>>",
+            "vector<float,0>",
+            "vector<float,4097>",
+            "vector<int,3> static",
+            "map<text,frozen<custom>>",
+            "tuple<int,>",
+            "frozen<frozen<map<int,int>>>",
+            "tuple<int,text>); DROP TABLE t; --",
+        ] {
+            assert!(data_type(false, invalid).is_err(), "{invalid}");
+        }
+        let nested = format!("{}int{}", "tuple<".repeat(17), ">".repeat(17));
+        assert!(data_type(false, &nested).is_err());
     }
 
     #[test]
