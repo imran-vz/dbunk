@@ -54,7 +54,7 @@ def create(bundle_dir, image):
         subprocess.run(["ditto", str(bundle), str(stage / package.APP_NAME)], check=True)
         (stage / "Applications").symlink_to("/Applications")
         subprocess.run(
-            ["hdiutil", "create", "-volname", "dbunk Native Preflight", "-srcfolder", str(stage),
+            ["hdiutil", "create", "-volname", "dbunk", "-srcfolder", str(stage),
              "-format", "UDZO", "-ov", "-quiet", str(image)],
             check=True,
         )

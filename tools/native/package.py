@@ -17,7 +17,7 @@ import fixture
 import launch
 
 BUNDLE_ID = "codes.imran.dbunk.native.stage04.preflight"
-APP_NAME = "dbunk Native Preflight.app"
+APP_NAME = "dbunk.app"
 MARKER = ".dbunk-native-bundle.json"
 
 
@@ -47,8 +47,8 @@ def assemble(executable, destination):
     shutil.copy2(fixture.ROOT / "apps/native/THIRD-PARTY-NOTICES.txt", contents / "Resources/THIRD-PARTY-NOTICES.txt")
     info = {
         "CFBundleDevelopmentRegion": "en",
-        "CFBundleDisplayName": "dbunk Native Preflight",
-        "CFBundleName": "dbunk Native Preflight",
+        "CFBundleDisplayName": "dbunk",
+        "CFBundleName": "dbunk",
         "CFBundleExecutable": "dbunk-native",
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleInfoDictionaryVersion": "6.0",

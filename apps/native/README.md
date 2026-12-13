@@ -89,7 +89,7 @@ just test-native-bundle /private/tmp/dbunk-native-bundle-RUN_ID
 
 Each output directory must be new and canonical, with no symlink ancestors.
 The packager builds the locked release graph and copies it into
-`dbunk Native Preflight.app`, with identity
+`dbunk.app`, with identity
 `codes.imran.dbunk.native.stage04.preflight`, a plist and the dbunk icon.
 Fonts, themes, keymaps and the SQL grammar are embedded in the executable.
 It preserves the linker's ad-hoc signature; it does not sign or notarize the
