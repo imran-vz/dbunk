@@ -31,9 +31,32 @@ impl Drop for Client {
     }
 }
 
+// Browser provides only the TCP endpoint. Keep the user's service name
+// for JDBC certificate checks and the Kerberos SPN even when dialing by IP.
+fn jdbc_target(
+    host: &str,
+    endpoint: &Endpoint,
+    discovered: Option<std::net::SocketAddr>,
+) -> (String, u16, String) {
+    let name = endpoint.server_name.as_deref().unwrap_or(host).to_owned();
+    let (address, port) = match discovered {
+        Some(std::net::SocketAddr::V6(v6)) if v6.scope_id() != 0 => {
+            (format!("{}%{}", v6.ip(), v6.scope_id()), v6.port())
+        }
+        Some(addr) => (addr.ip().to_string(), addr.port()),
+        None => (host.to_owned(), endpoint.port),
+    };
+    (address, port, name)
+}
+
 impl Client {
     pub(super) async fn connect(endpoint: &Endpoint) -> Result<Self, String> {
-        let (host, _) = super::validated_target(endpoint)?;
+        let (host, instance) = super::validated_target(endpoint)?;
+        let discovered = match instance {
+            Some(instance) => Some(super::browser::resolve(host, instance).await?),
+            None => None,
+        };
+        let (address, port, service) = jdbc_target(host, endpoint, discovered);
         let vault = vault::validate(endpoint)?;
         let alias = if let Some(target) = &vault {
             target.key()
@@ -58,7 +81,7 @@ impl Client {
             .map_err(|_| process::JDK)?;
         let mut input = child.stdin.take().ok_or(process::JDK)?;
         let mut output = BufReader::new(child.stdout.take().ok_or(process::JDK)?);
-        let port = endpoint.port.to_string();
+        let port = port.to_string();
         let (method, user, credential) = match token.as_ref() {
             Some(value) => ("token", "", value.as_str()),
             None if endpoint.sql_kerberos => ("gss", "", ""),
@@ -75,12 +98,12 @@ impl Client {
             .map(|ms| ms.div_ceil(1000).to_string())
             .unwrap_or_default();
         let fields = [
-            host,
+            address.as_str(),
             &port,
             &endpoint.database,
             user,
             credential,
-            endpoint.server_name.as_deref().unwrap_or(""),
+            &service,
             workspace.ca,
             workspace.keystore,
             &endpoint.sql_keystore_password,

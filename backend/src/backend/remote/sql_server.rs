@@ -44,7 +44,7 @@ pub(super) fn validate_key_path(path: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), String> {
+fn validate_keystore(endpoint: &Endpoint) -> Result<(), String> {
     let vault = vault::validate(endpoint)?;
     if endpoint.sql_keystore.is_none() && vault.is_none() {
         if endpoint.sql_keystore_sha256.is_some()
@@ -56,10 +56,8 @@ fn validate_keystore(endpoint: &Endpoint, instance: Option<&str>) -> Result<(), 
         }
         return Ok(());
     }
-    if !endpoint.tls || !endpoint.verify || endpoint.sql_azure_redirect || instance.is_some() {
-        return Err(
-            "Always Encrypted requires a direct connection with a fixed port and verified TLS, without redirection".into(),
-        );
+    if !endpoint.tls || !endpoint.verify || endpoint.sql_azure_redirect {
+        return Err("Always Encrypted requires verified TLS without redirection".into());
     }
     if endpoint.aad_token && !endpoint.user.is_empty() {
         return Err("Clear the SQL username when using an Entra access token".into());
@@ -133,7 +131,7 @@ fn validated_target(endpoint: &Endpoint) -> Result<(&str, Option<&str>), String>
         return Err("SQL Server requires verified TLS to use a CA certificate".into());
     }
     let target = browser::target(&endpoint.host, endpoint.port)?;
-    validate_keystore(endpoint, target.1)?;
+    validate_keystore(endpoint)?;
     azure::validate(endpoint, target.0, target.1)?;
     auth::validate(endpoint, target.0, target.1)?;
     let server = endpoint.server_name.as_deref().unwrap_or(target.0);

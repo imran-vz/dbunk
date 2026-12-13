@@ -36,7 +36,15 @@ pub(super) fn target(host: &str, port: u16) -> Result<(&str, Option<&str>), Stri
 }
 
 pub(super) async fn resolve(host: &str, instance: &str) -> Result<SocketAddr, String> {
-    let addresses = lookup_host((host, BROWSER_PORT))
+    resolve_at(host, instance, BROWSER_PORT).await
+}
+
+pub(super) async fn resolve_at(
+    host: &str,
+    instance: &str,
+    browser_port: u16,
+) -> Result<SocketAddr, String> {
+    let addresses = lookup_host((host, browser_port))
         .await
         .map_err(|_| "Could not resolve SQL Server host")?;
     let mut request = Vec::with_capacity(instance.len() + 2);

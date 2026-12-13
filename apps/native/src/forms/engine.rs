@@ -831,13 +831,13 @@ pub(super) fn input(
         return Err("Turn off SSH to use an Azure VM managed identity".into());
     }
     if engine == Engine::SqlServer && toggles.always_encrypted {
-        if ssh_tunnel.is_some() {
-            return Err("Always Encrypted requires a direct connection".into());
-        }
         let vault = !value("sql-vault-key").trim().is_empty()
             || !value("sql-vault-tenant").trim().is_empty()
             || !value("sql-vault-identity").trim().is_empty();
         if vault {
+            if ssh_tunnel.is_some() {
+                return Err("Use a direct connection for Azure Key Vault".into());
+            }
             if !value("sql-keystore").trim().is_empty()
                 || !value("sql-key-alias").trim().is_empty()
                 || !value("sql-key-password").is_empty()

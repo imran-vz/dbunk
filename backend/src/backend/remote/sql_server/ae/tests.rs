@@ -114,6 +114,8 @@ fn encrypted_kerberos_binds_the_verified_tcp_identity_before_requesting_a_ticket
     profile.verify = true;
     profile.host = r"service.example.test\instance".into();
     profile.port = 1433;
+    assert_eq!(validate(&profile).is_ok(), cfg!(target_os = "macos"));
+    profile.port = 1444;
     assert!(validate(&profile).is_err());
 }
 
@@ -448,4 +450,105 @@ async fn local_keystores_cannot_start_a_vault_exchange() {
     for name in ["keys.p12", "keys.jks"] {
         assert!(!workspace.directory.path().join(name).exists());
     }
+}
+
+#[tokio::test]
+async fn named_instance_pins_the_responder_and_preserves_the_tls_service_name() {
+    use super::super::{browser, tests::azure_endpoint, validated_target};
+    let mut profile = azure_endpoint();
+    profile.sql_azure_redirect = false;
+    profile.host = r"127.0.0.1\sales".into();
+    profile.user = "user".into();
+    profile.server_name = Some("service.example.test".into());
+    profile.sql_keystore = Some("/tmp/dbunk-test.jks".into());
+    profile.sql_keystore_sha256 = Some("ab".repeat(32));
+    profile.sql_key_alias = Some("test".into());
+    let (host, instance) = validated_target(&profile).unwrap();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let answer = async {
+        let mut request = [0; 64];
+        let (n, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            socket.recv_from(&mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&request[..n], b"\x04sales\0");
+        let data = b"ServerName;ignored.example.test;InstanceName;SALES;tcp;49212;;";
+        let mut reply = vec![5, data.len() as u8, 0];
+        reply.extend(data);
+        socket.send_to(&reply, peer).await.unwrap();
+    };
+    let (addr, _) = tokio::join!(browser::resolve_at(host, instance.unwrap(), port), answer);
+    let addr = addr.unwrap();
+    assert_eq!(
+        jdbc_target(host, &profile, Some(addr)),
+        ("127.0.0.1".into(), 49212, "service.example.test".into())
+    );
+    profile.server_name = None;
+    assert_eq!(
+        jdbc_target("service.example.test", &profile, Some(addr)).2,
+        "service.example.test"
+    );
+    profile.verify = false;
+    assert!(validated_target(&profile).is_err());
+}
+
+#[test]
+fn local_keystore_over_ssh_verifies_the_service_and_dials_only_the_forward() {
+    use crate::backend::remote::validate;
+    let mut profile = crate::RemoteStoredConnection {
+        id: "test".into(),
+        name: "SQL Server".into(),
+        database: "sales".into(),
+        host: "db.example.test".into(),
+        port: 1433,
+        user: "reader".into(),
+        password: String::new(),
+        sql_keystore_password: String::new(),
+        role: String::new(),
+        environment: Default::default(),
+        safe_mode: Default::default(),
+        read_only: true,
+        last_activity_at: None,
+        organization: Default::default(),
+        use_tls: true,
+        verify_tls_cert: true,
+        ssh_tunnel: crate::SshTunnelConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        options: crate::AdapterOptions {
+            sql_keystore: Some("/tmp/dbunk-test.jks".into()),
+            sql_keystore_sha256: Some("ab".repeat(32)),
+            sql_key_alias: Some("test".into()),
+            ..Default::default()
+        },
+    };
+    for name in [None, Some("cert.example.test")] {
+        profile.options.server_name = name.map(String::from);
+        let mut connection = crate::StoredConnection::SqlServer(profile.clone());
+        validate(&connection).unwrap();
+        connection
+            .set_network_endpoint("127.0.0.1".into(), 49761)
+            .unwrap();
+        let endpoint = Endpoint::from_connection(&connection).unwrap();
+        let (host, instance) = super::super::validated_target(&endpoint).unwrap();
+        assert!(instance.is_none());
+        assert_eq!(
+            jdbc_target(host, &endpoint, None),
+            (
+                "127.0.0.1".into(),
+                49761,
+                name.unwrap_or("db.example.test").into()
+            )
+        );
+    }
+    profile.host = r"db.example.test\instance".into();
+    assert!(validate(&crate::StoredConnection::SqlServer(profile.clone())).is_err());
+    profile.host = "db.example.test".into();
+    profile.verify_tls_cert = false;
+    assert!(validate(&crate::StoredConnection::SqlServer(profile)).is_err());
 }

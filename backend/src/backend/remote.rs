@@ -264,7 +264,7 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
                 "Use the SQL Server TCP port instead of instance discovery over SSH".into(),
             );
         }
-        if (endpoint.sql_keystore.is_some()
+        if ((endpoint.sql_keystore.is_some() && endpoint.aad_token)
             || endpoint.sql_vault_key.is_some()
             || endpoint.sql_managed_identity
             || endpoint.sql_azure_cli
@@ -273,7 +273,8 @@ pub(super) fn validate(connection: &StoredConnection) -> Result<(), String> {
             && connection.ssh_tunnel().is_some_and(|t| t.enabled)
         {
             return Err(
-                "Always Encrypted, Kerberos and Azure authentication or redirection require a direct SQL Server connection".into(),
+                "Use a direct connection for Kerberos, Azure sign-in, Key Vault or redirection"
+                    .into(),
             );
         }
         sql_server::validate(&endpoint)
