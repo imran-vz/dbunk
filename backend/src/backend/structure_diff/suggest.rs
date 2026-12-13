@@ -351,6 +351,10 @@ fn mysql(spec: &str) -> Option<String> {
     })
 }
 
+fn timezone(raw: &str) -> Option<klickhouse::Tz> {
+    raw.trim().strip_prefix('\'')?.strip_suffix('\'')?.parse().ok()
+}
+
 fn clickhouse(spec: &str) -> Option<String> {
     if let Some(inner) = spec
         .strip_prefix("LowCardinality(")
@@ -365,8 +369,17 @@ fn clickhouse(spec: &str) -> Option<String> {
         | "UInt64" | "UInt128" | "UInt256" | "Float32" | "Float64" => inner.to_owned(),
         _ => match parameters(inner)? {
             ("Decimal", args) => format!("Decimal({})", precision(args, 76, 76)?),
-            ("DateTime64", args) if integer(args)? <= 9 => {
-                format!("DateTime64({})", integer(args)?)
+            ("DateTime", args) => format!("DateTime('{}')", timezone(args)?),
+            ("DateTime64", args) => {
+                let (scale, zone) = match args.split_once(',') {
+                    Some((scale, zone)) => (scale, format!(", '{}'", timezone(zone)?)),
+                    None => (args, String::new()),
+                };
+                let digits = integer(scale)?;
+                if digits > 9 {
+                    return None;
+                }
+                format!("DateTime64({digits}{zone})")
             }
             ("FixedString", args) if (1..=65535).contains(&integer(args)?) => {
                 format!("FixedString({})", integer(args)?)

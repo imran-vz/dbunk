@@ -413,3 +413,90 @@ fn nested_cassandra_columns_require_matching_keys_and_builtin_types() {
     shape.columns[0].type_name = "uuid".into();
     assert!(compare(&snapshot(&shape), &target).unwrap().migration.is_none());
 }
+
+#[test]
+fn postgres_rebuilds_typed_literals_and_preserves_json_numbers_and_quotes() {
+    let mut shape = postgres_shape();
+    let target = Snapshot::postgres("public", "t", &shape).unwrap();
+    let id = "edd6472b-e185-4a82-8989-ed44327be032";
+    let json = r#"{"id":123456789012345678901234567890,"name":"O''Brien"}"#;
+    for (name, ty, expr) in [
+        ("due", "date", "'2024-02-29'::date".to_owned()),
+        ("ref", "uuid", format!("'{id}'::uuid")),
+        ("data", "jsonb", format!("'{json}'::jsonb")),
+        ("tags", "text[]", "'{}'::text[]".to_owned()),
+        ("bad", "json", "'not json'::json".to_owned()),
+        ("mismatch", "integer[]", "'{}'::text[]".to_owned()),
+        ("clock", "time(3) without time zone", "'21:45:23.011'::time without time zone".to_owned()),
+        ("dynamic", "date", "CURRENT_DATE".to_owned()),
+    ] {
+        shape.columns.push(StructureColumn {
+            data_type: ty.into(),
+            default_expression: Some(expr),
+            ..pg_column(name, shape.columns.len() as i32 + 1)
+        });
+    }
+    let diff = compare(&Snapshot::postgres("public", "t", &shape).unwrap(), &target).unwrap();
+    assert_eq!(diff.manual, 3);
+    let ddl = diff.migration.unwrap();
+    for expected in [
+        "pg_catalog.date DEFAULT '2024-02-29';".to_owned(),
+        format!("pg_catalog.uuid DEFAULT '{id}';"),
+        format!("pg_catalog.jsonb DEFAULT '{json}'::pg_catalog.jsonb;"),
+        "pg_catalog.text[] DEFAULT '{}'::pg_catalog.text[];".to_owned(),
+        "pg_catalog.time(3) DEFAULT '21:45:23.011';".to_owned(),
+    ] {
+        assert!(ddl.contains(&expected), "{ddl}");
+    }
+}
+
+#[test]
+fn temporal_defaults_never_round_or_drop_an_offset() {
+    let draft = |db, ty, raw| Scalar::parse(db, ty, 0, Some(raw));
+    use Dialect::*;
+    for (db, ty, raw) in [
+        (Mysql, "date", "2024-02-29"),
+        (Mysql, "datetime(3)", "'2024-02-29 22:45:00.001'"),
+        (SqlServer, "datetime2(7)", "(N'2024-02-29T22:45:00.1234567')"),
+        (SqlServer, "date", "'20240229'"),
+        (ClickHouse, "Nullable(Date32)", "DEFAULT '1965-12-31'"),
+        (Postgres, "timestamp without time zone", "'2024-02-29 22:45:00'::timestamp without time zone"),
+    ] {
+        assert!(draft(db, ty, raw).is_some(), "{raw}");
+    }
+    for (db, ty, raw) in [
+        (Mysql, "date", "0000-00-00"),
+        (Mysql, "datetime(3)", "2024-02-29 22:45:00.0001"),
+        (SqlServer, "date", "N'2023-02-29'"),
+        (SqlServer, "time(7)", "'12:00:00.1234567+03:00'"),
+        (ClickHouse, "Nullable(Date)", "DEFAULT '1965-12-31'"),
+        (Postgres, "date", "'2024-02-29'::text::date"),
+        (Postgres, "time without time zone", "'11:05:33'; SELECT 1; --'::time without time zone"),
+    ] {
+        assert!(draft(db, ty, raw).is_none(), "{raw}");
+    }
+}
+
+#[test]
+fn clickhouse_zoned_types_validate_scale_and_iana_names() {
+    let mut shape = ClickHouseStructure {
+        engine: "MergeTree".into(),
+        columns: vec![column("id", "UInt64")],
+        ..Default::default()
+    };
+    let snapshot =
+        |shape: &ClickHouseStructure| Snapshot::tabular("ClickHouse", "db", "t", shape).unwrap();
+    let target = snapshot(&shape);
+    shape.columns.extend([
+        column("ts", "Nullable(DateTime64(9, 'Asia/Kolkata'))"),
+        column("created", "Nullable(DateTime('UTC'))"),
+        column("bad", "Nullable(DateTime64(10, 'UTC'))"),
+        column("unknown", "Nullable(DateTime('Invalid/Zone'))"),
+        column("appended", "Nullable(DateTime('UTC')); SELECT 1; --'))"),
+    ]);
+    let diff = compare(&snapshot(&shape), &target).unwrap();
+    assert_eq!(diff.manual, 3);
+    let ddl = diff.migration.unwrap();
+    assert!(ddl.contains("Nullable(DateTime64(9, 'Asia/Kolkata'))"));
+    assert!(ddl.contains("Nullable(DateTime('UTC'))"));
+}

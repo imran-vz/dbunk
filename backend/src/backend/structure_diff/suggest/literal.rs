@@ -10,7 +10,6 @@ pub(super) fn rebuild(db: Dialect, spec: &str, raw: &str) -> Option<String> {
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')
         })
         || db == Dialect::Cassandra
-        || spec.ends_with("[]")
     {
         return None;
     }
@@ -41,8 +40,40 @@ pub(super) fn rebuild(db: Dialect, spec: &str, raw: &str) -> Option<String> {
     {
         return Some("NULL".into());
     }
+    if let Some(element) = ty.strip_suffix("[]") {
+        // Only the empty PostgreSQL array is independent of the element
+        // delimiter, quoting rules, dimensions and server-specific codecs.
+        if db != Dialect::Postgres {
+            return None;
+        }
+        let cast = value.strip_prefix("'{}'::")?.strip_suffix("[]")?;
+        if super::postgres(cast)? != element {
+            return None;
+        }
+        return Some(format!("'{{}}'::pg_catalog.{ty}"));
+    }
     let scalar = ty.split(['(', ' ']).next()?;
     match (db, scalar) {
+        (Dialect::Postgres, "json" | "jsonb") => {
+            let literal = value.strip_suffix(scalar)?.strip_suffix("::")?;
+            let body = string_value(literal)?;
+            // Validate without converting wide numbers, removing duplicate
+            // keys, or reordering the input.
+            serde_json::from_str::<&serde_json::value::RawValue>(&body).ok()?;
+            Some(format!("'{}'::pg_catalog.{scalar}", body.replace('\'', "''")))
+        }
+        (Dialect::Postgres, "uuid")
+        | (Dialect::ClickHouse, "UUID")
+        | (Dialect::SqlServer, "uniqueidentifier") => {
+            let id = typed_string(db, value, "::uuid")?;
+            let uuid = uuid::Uuid::parse_str(id).ok()?;
+            (id.len() == 36).then(|| format!("'{uuid}'"))
+        }
+        (Dialect::Postgres | Dialect::Mysql | Dialect::SqlServer, "date")
+        | (Dialect::ClickHouse, "Date" | "Date32") => date(db, scalar, value),
+        (Dialect::Postgres, "time" | "timestamp")
+        | (Dialect::Mysql, "time" | "datetime")
+        | (Dialect::SqlServer, "time" | "datetime2") => clock(db, ty, scalar, value),
         (Dialect::Sqlite, "REAL") => {
             let v = decimal(ty, value)?;
             v.parse::<f64>().ok()?.is_finite().then_some(v)
@@ -97,6 +128,91 @@ pub(super) fn rebuild(db: Dialect, spec: &str, raw: &str) -> Option<String> {
     }
 }
 
+fn unquote(value: &str) -> Option<&str> {
+    value.strip_prefix('\'')?.strip_suffix('\'')
+}
+
+fn string_value(value: &str) -> Option<String> {
+    let body = unquote(value)?;
+    if body.contains('\\') || body.replace("''", "").contains('\'') {
+        return None;
+    }
+    Some(body.replace("''", "'"))
+}
+
+fn typed_string<'a>(db: Dialect, value: &'a str, cast: &str) -> Option<&'a str> {
+    match db {
+        Dialect::Postgres => unquote(value.strip_suffix(cast)?),
+        Dialect::SqlServer => unquote(value.strip_prefix('N').unwrap_or(value)),
+        // MySQL returns the unquoted DATE. MariaDB can include quotes.
+        Dialect::Mysql => Some(unquote(value).unwrap_or(value)),
+        _ => unquote(value),
+    }
+}
+
+fn date(db: Dialect, ty: &str, value: &str) -> Option<String> {
+    let raw = typed_string(db, value, "::date")?;
+    let iso = iso_day(db, raw)?;
+    match (db, ty) {
+        (Dialect::ClickHouse, "Date") if !("1970-01-01"..="2149-06-06").contains(&iso.as_str()) => None,
+        (Dialect::ClickHouse, "Date32") if !("1900-01-01"..="2299-12-31").contains(&iso.as_str()) => None,
+        // Eight digits are independent of language and DATEFORMAT.
+        (Dialect::SqlServer, _) => Some(format!("'{}'", iso.replace('-', ""))),
+        _ => Some(format!("'{iso}'")),
+    }
+}
+
+fn iso_day(db: Dialect, raw: &str) -> Option<String> {
+    let compact = db == Dialect::SqlServer && raw.len() == 8;
+    let format = if compact { "%Y%m%d" } else { "%Y-%m-%d" };
+    let date = chrono::NaiveDate::parse_from_str(raw, format).ok()?;
+    if date.format(format).to_string() != raw || raw.starts_with("0000") || raw.len() > 10 {
+        return None;
+    }
+    let iso = date.format("%Y-%m-%d").to_string();
+    (db != Dialect::Mysql || iso.as_str() >= "1000-01-01").then_some(iso)
+}
+
+// Only wall-clock literals. In particular, never drop an offset, round a
+// fractional second or apply the local time zone during a schema comparison.
+fn clock(db: Dialect, ty: &str, scalar: &str, value: &str) -> Option<String> {
+    let cast = if scalar == "time" {
+        "::time without time zone"
+    } else {
+        "::timestamp without time zone"
+    };
+    let raw = typed_string(db, value, cast)?;
+    let (prefix, time) = if scalar == "time" {
+        (String::new(), raw)
+    } else {
+        let (date, time) = raw.split_once(['T', ' '])?;
+        let day = iso_day(db, date)?;
+        let sep = if db == Dialect::SqlServer { 'T' } else { ' ' };
+        (format!("{day}{sep}"), time)
+    };
+    let (hms, fraction) = match time.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (time, ""),
+    };
+    let parsed = chrono::NaiveTime::parse_from_str(hms, "%H:%M:%S").ok()?;
+    let scale = match super::parameters(ty) {
+        Some((_, n)) => super::integer(n)?,
+        None if db == Dialect::Mysql => 0,
+        None if db == Dialect::SqlServer => 7,
+        None => 6,
+    };
+    if hms.len() != 8
+        || parsed.format("%H:%M:%S").to_string() != hms
+        || hms.ends_with(":60")
+        || fraction.len() > scale as usize
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("'{prefix}{time}'"))
+}
+
 fn text(db: Dialect, ty: &str, mut value: &str) -> Option<String> {
     if db == Dialect::Postgres {
         value = value
@@ -114,11 +230,7 @@ fn text(db: Dialect, ty: &str, mut value: &str) -> Option<String> {
             return None;
         }
     }
-    let body = value.strip_prefix('\'')?.strip_suffix('\'')?;
-    if body.contains('\\') || body.replace("''", "").contains('\'') {
-        return None;
-    }
-    let literal = body.replace("''", "'");
+    let literal = string_value(value)?;
     if let Some((_, size)) = super::parameters(ty) {
         let n = if db == Dialect::SqlServer {
             literal.encode_utf16().count()
