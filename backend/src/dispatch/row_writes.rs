@@ -47,11 +47,7 @@ fn target(engine: &DatabaseEngine, schema: &str, table: &str) -> String {
     qualified_table_name(engine, schema, table)
 }
 
-async fn mysql_begin(
-    conn: &mut AnyConnection,
-    schema: &str,
-    table: &str,
-) -> Result<(), String> {
+async fn mysql_begin(conn: &mut AnyConnection, schema: &str, table: &str) -> Result<(), String> {
     let safe = sqlx::query(
         "SELECT 1 WHERE @@GLOBAL.read_only = 0
           AND @@SESSION.foreign_key_checks = 1 AND @@SESSION.unique_checks = 1
@@ -231,8 +227,15 @@ pub(super) async fn import_rows(
     }
     let start = Instant::now();
     let mut conn = begin_write(connection, schema, table).await?;
-    let rows_affected =
-        insert_batch(&mut conn, &connection.engine(), schema, table, columns, rows).await?;
+    let rows_affected = insert_batch(
+        &mut conn,
+        &connection.engine(),
+        schema,
+        table,
+        columns,
+        rows,
+    )
+    .await?;
     commit(conn).await?;
     Ok(ImportRowsResult {
         rows_affected,
@@ -374,7 +377,15 @@ pub(super) async fn delete_rows(
     let start = Instant::now();
     let mut conn = begin_write(connection, schema, table).await?;
     for identity in rows {
-        change_one(&mut conn, &connection.engine(), schema, table, identity, None).await?;
+        change_one(
+            &mut conn,
+            &connection.engine(),
+            schema,
+            table,
+            identity,
+            None,
+        )
+        .await?;
     }
     commit(conn).await?;
     Ok(DeleteRowsResult {
@@ -441,9 +452,14 @@ mod tests {
         let text = "one's ?; DELETE FROM t";
         for id in ["1", "2", "3"] {
             let value = (id == "1").then_some(text);
-            insert_row(&connection, "", TABLE, &[kv("id", Some(id)), kv("value", value)])
-                .await
-                .unwrap();
+            insert_row(
+                &connection,
+                "",
+                TABLE,
+                &[kv("id", Some(id)), kv("value", value)],
+            )
+            .await
+            .unwrap();
         }
         let edit = |identity| CellEdit {
             row_index: 0,
@@ -451,37 +467,68 @@ mod tests {
             set: vec![kv("value", Some("new"))],
         };
         let stale = edit(vec![kv("value", Some(&text.to_uppercase()))]);
-        assert!(commit_cell_edits(&connection, "main", TABLE, &[stale]).await.is_err());
+        assert!(commit_cell_edits(&connection, "main", TABLE, &[stale])
+            .await
+            .is_err());
         let edits = [
             edit(vec![kv("id", Some("1"))]),
             edit(vec![kv("value", None)]),
         ];
-        assert!(commit_cell_edits(&connection, "main", TABLE, &edits).await.is_err());
-        assert_eq!(values(&connection).await, [Some(text.to_owned()), None, None]);
-        commit_cell_edits(&connection, "main", TABLE, &edits[..1]).await.unwrap();
+        assert!(commit_cell_edits(&connection, "main", TABLE, &edits)
+            .await
+            .is_err());
+        assert_eq!(
+            values(&connection).await,
+            [Some(text.to_owned()), None, None]
+        );
+        commit_cell_edits(&connection, "main", TABLE, &edits[..1])
+            .await
+            .unwrap();
         let deletes = [
             vec![kv("id", Some("2")), kv("value", None)],
             vec![kv("id", Some("1")), kv("value", Some(text))],
         ];
-        assert!(delete_rows(&connection, "main", TABLE, &deletes).await.is_err());
-        assert_eq!(values(&connection).await, [Some("new".to_owned()), None, None]);
-        delete_rows(&connection, "main", TABLE, &deletes[..1]).await.unwrap();
+        assert!(delete_rows(&connection, "main", TABLE, &deletes)
+            .await
+            .is_err());
+        assert_eq!(
+            values(&connection).await,
+            [Some("new".to_owned()), None, None]
+        );
+        delete_rows(&connection, "main", TABLE, &deletes[..1])
+            .await
+            .unwrap();
         assert_eq!(values(&connection).await, [Some("new".to_owned()), None]);
     }
 
     #[tokio::test]
     async fn sqlite_import_conflict_in_last_batch_preserves_original_rows() {
         let (_file, mut connection) = fixture().await;
-        insert_row(&connection, "main", TABLE, &[kv("id", Some("0")), kv("value", Some("original"))])
-            .await
-            .unwrap();
+        insert_row(
+            &connection,
+            "main",
+            TABLE,
+            &[kv("id", Some("0")), kv("value", Some("original"))],
+        )
+        .await
+        .unwrap();
         let rows: Vec<_> = (0..=500)
             .rev()
             .map(|i| vec![Some(i.to_string()), None])
             .collect();
-        assert!(import_rows(&connection, "main", TABLE, &["id".into(), "value".into()], &rows).await.is_err());
+        assert!(import_rows(
+            &connection,
+            "main",
+            TABLE,
+            &["id".into(), "value".into()],
+            &rows
+        )
+        .await
+        .is_err());
         assert_eq!(values(&connection).await, [Some("original".to_owned())]);
-        let StoredConnection::SQLite(file) = &mut connection else { unreachable!() };
+        let StoredConnection::SQLite(file) = &mut connection else {
+            unreachable!()
+        };
         file.read_only = true;
         let err = delete_rows(&connection, "main", TABLE, &[vec![kv("id", Some("0"))]])
             .await

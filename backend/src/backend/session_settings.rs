@@ -2,7 +2,6 @@
 //! connection metadata or send these batches on a cancellation connection.
 use crate::AdapterOptions;
 
-pub(super) use crate::dispatch::transport::mysql_session::mysql;
 use crate::dispatch::transport::transaction_isolation;
 
 pub(super) fn sql_server(options: &AdapterOptions) -> Result<String, String> {
@@ -54,6 +53,7 @@ pub(super) fn sql_server(options: &AdapterOptions) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::transport::mysql_session::mysql;
 
     #[test]
     fn settings_are_dialect_specific_and_never_execute_arbitrary_commands() {

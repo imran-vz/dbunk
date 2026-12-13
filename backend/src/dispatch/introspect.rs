@@ -64,6 +64,7 @@ pub(super) async fn fetch_table_structure(
             } else {
                 schema
             };
+            super::ensure_sqlx_drivers();
             let dsn = super::relational::sqlx_dsn(connection)?;
             let mut conn = MySqlConnection::connect(&dsn)
                 .await

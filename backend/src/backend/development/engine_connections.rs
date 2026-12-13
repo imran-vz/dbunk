@@ -700,10 +700,7 @@ fn validate_options(connection: &StoredConnection) -> Result<(), String> {
     }
     match connection {
         StoredConnection::PostgreSQL(_) => Ok(()),
-        StoredConnection::MySQL(c) => {
-            transport::mysql_mode(c)?;
-            crate::backend::session_settings::mysql(o).map(|_| ())
-        }
+        StoredConnection::MySQL(c) => transport::mysql_mode(c).map(|_| ()),
         StoredConnection::SQLite(c) => {
             if c.database == ":memory:" && (c.read_only || o.sqlcipher) {
                 return Err(

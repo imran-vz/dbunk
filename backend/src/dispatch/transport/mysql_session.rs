@@ -141,11 +141,26 @@ mod tests {
 
     #[test]
     fn server_version_selects_timeout_units_and_preserves_explicit_zero() {
-        assert_eq!(statement_timeout(1205, "8.4.0"), "SET SESSION max_execution_time = 1205");
-        assert_eq!(statement_timeout(1205, "5.5.5-11.4.0-MariaDB"), "SET SESSION max_statement_time = 1.205");
-        assert_eq!(statement_timeout(7, "11.4.0-mariadb"), "SET SESSION max_statement_time = 0.007");
-        assert_eq!(statement_timeout(0, "11.4.0-MariaDB"), "SET SESSION max_statement_time = 0.000");
-        assert_eq!(statement_timeout(0, "8.4.0"), "SET SESSION max_execution_time = 0");
+        assert_eq!(
+            statement_timeout(1205, "8.4.0"),
+            "SET SESSION max_execution_time = 1205"
+        );
+        assert_eq!(
+            statement_timeout(1205, "5.5.5-11.4.0-MariaDB"),
+            "SET SESSION max_statement_time = 1.205"
+        );
+        assert_eq!(
+            statement_timeout(7, "11.4.0-mariadb"),
+            "SET SESSION max_statement_time = 0.007"
+        );
+        assert_eq!(
+            statement_timeout(0, "11.4.0-MariaDB"),
+            "SET SESSION max_statement_time = 0.000"
+        );
+        assert_eq!(
+            statement_timeout(0, "8.4.0"),
+            "SET SESSION max_execution_time = 0"
+        );
     }
 
     #[test]
@@ -159,12 +174,15 @@ mod tests {
         options.transaction_isolation = Some("read-committed".into());
         options.mysql_net_read_timeout_secs = Some(45);
         options.mysql_wait_timeout_secs = Some(90);
-        assert_eq!(mysql(&options).unwrap(), [
-            "SET SESSION sql_mode = 'ANSI_QUOTES,STRICT_TRANS_TABLES'",
-            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
-            "SET SESSION net_read_timeout = 45",
-            "SET SESSION wait_timeout = 90",
-        ]);
+        assert_eq!(
+            mysql(&options).unwrap(),
+            [
+                "SET SESSION sql_mode = 'ANSI_QUOTES,STRICT_TRANS_TABLES'",
+                "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "SET SESSION net_read_timeout = 45",
+                "SET SESSION wait_timeout = 90",
+            ]
+        );
         options.mysql_net_write_timeout_secs = Some(0);
         assert!(mysql(&options).is_err());
         options.mysql_net_write_timeout_secs = Some(15);
