@@ -9,7 +9,7 @@
     <title>dbunk · A native database client for macOS</title>
     <meta
       name="description"
-      content="dbunk is a fast, open-source database client for macOS, written in Rust on GPUI. PostgreSQL, MySQL, SQLite, ClickHouse and Redis in one native window."
+      content="dbunk is a fast, open-source database client for macOS, written in Rust on GPUI. PostgreSQL, MySQL, SQLite, ClickHouse, Redis, SQL Server and Cassandra in one native window."
     />
     <meta property="og:title" content="dbunk · Databases at native speed" />
     <meta
@@ -632,7 +632,7 @@
       /* ── Engines ───────────────────────────────────────── */
       .engines {
         display: grid;
-        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 12px;
         padding: 0 36px 42px;
       }
@@ -667,6 +667,18 @@
         width: 18px;
         height: 18px;
         object-fit: contain;
+      }
+      .engine-mark {
+        display: inline-grid;
+        place-items: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 3px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 3px;
+        font: 600 8.5px/1 var(--mono);
+        letter-spacing: 0.02em;
+        color: var(--muted);
       }
       .engine .note {
         font: 400 10px/1 var(--mono);
@@ -1036,7 +1048,7 @@
             </div>
             <div>
               <h3>Every engine</h3>
-              <p>PostgreSQL, MySQL, SQLite, ClickHouse and Redis, each with its own object tree and tools.</p>
+              <p>PostgreSQL, MySQL, SQLite, ClickHouse, Redis, SQL Server and Cassandra, each with its own object tree and tools.</p>
             </div>
           </div>
         </section>
@@ -1050,6 +1062,7 @@
               <button role="tab" aria-selected="false" data-shot="2"><span class="dot" style="background: var(--bad)"></span>Review</button>
               <button role="tab" aria-selected="false" data-shot="3"><span class="dot" style="background: var(--ok)"></span>Structure</button>
               <button role="tab" aria-selected="false" data-shot="4"><span class="dot" style="background: var(--warn)"></span>Redis</button>
+              <button role="tab" aria-selected="false" data-shot="5"><span class="dot" style="background: var(--faint)"></span>Cassandra</button>
             </div>
             <div class="stage">
               <figure>
@@ -1057,9 +1070,10 @@
                 <img src="images/app-table-prod.webp" alt="Browsing 48,213 rows of an orders table on a production connection, framed in red" width="2400" height="1500" loading="lazy" />
                 <img src="images/app-review.webp" alt="Review dialog listing two updates and a delete with before and after values and the SQL that will run" width="2400" height="1500" loading="lazy" />
                 <img src="images/app-structure.webp" alt="Table structure view showing columns, keys, indexes and foreign keys" width="2400" height="1500" loading="lazy" />
-                <img src="images/app-redis.webp" alt="Redis console with a keyspace tree grouped by type, on a staging connection framed in amber" width="2400" height="1500" loading="lazy" />
+                <img src="images/app-redis.webp" alt="Redis console on a staging connection framed in amber, holding an INCR until the write is confirmed" width="2400" height="1500" loading="lazy" />
+                <img src="images/app-cassandra.webp" alt="CQL query reading one partition of a Cassandra sensor readings table on a test connection" width="2400" height="1500" loading="lazy" />
               </figure>
-              <figcaption id="shotCaption">Write SQL in Zed's editor. Results in 11 ms.</figcaption>
+              <figcaption id="shotCaption">Write SQL in Zed's editor. Results in 24 ms.</figcaption>
             </div>
           </div>
         </section>
@@ -1102,7 +1116,7 @@
                 <p>EXPLAIN and EXPLAIN ANALYZE as a tree with costs, row estimates and timings.</p>
               </article>
               <article class="card">
-                <div class="shot"><div class="clip"><img src="images/crop-schemamap.webp" alt="Schema map of four tables joined by foreign keys" loading="lazy" /></div></div>
+                <div class="shot"><div class="clip"><img src="images/crop-schemamap.webp" alt="Schema map of five tables joined by foreign keys" loading="lazy" /></div></div>
                 <h3>Schema map</h3>
                 <p>Tables and foreign keys laid out as a diagram. Export it as SVG or PNG.</p>
               </article>
@@ -1178,7 +1192,7 @@
               <div class="acc-media" aria-live="polite">
                 <img class="on" src="images/app-table-prod.webp" alt="Orders table on a production connection with a red frame and warning strip" loading="lazy" />
                 <img src="images/app-review.webp" alt="Review dialog for production changes" loading="lazy" />
-                <img src="images/app-connection-form.webp" alt="Connection form with environment, safe mode and read-only options" loading="lazy" />
+                <img src="images/app-connection-form.webp" alt="Connection form for a production replica with verified TLS, protected safe mode and read-only turned on" loading="lazy" />
                 <img src="images/app-credentials.webp" alt="First-run setup offering encrypted SQLite, the macOS Keychain or unencrypted SQLite for saved passwords" loading="lazy" />
               </div>
             </div>
@@ -1190,8 +1204,8 @@
           <div class="inner">
             <div class="sec-head">
               <div>
-                <h2>One window, five engines</h2>
-                <p>Each engine gets its own session, object tree and documents, so Redis looks like Redis and ClickHouse looks like ClickHouse.</p>
+                <h2>One window, seven engines</h2>
+                <p>Each engine gets its own session, object tree and documents, so Redis looks like Redis and Cassandra looks like Cassandra.</p>
               </div>
             </div>
             <div class="engines">
@@ -1203,7 +1217,7 @@
               </article>
               <article class="engine">
                 <div class="top"><a href="https://www.mysql.com" aria-label="MySQL website"><img class="engine-logo" src="images/logos/mysql.svg" alt="" width="18" height="18" /></a></div>
-                <h3>MySQL</h3>
+                <h3>MySQL and MariaDB</h3>
                 <p>Databases, tables, views, routines, events and triggers.</p>
                 <ul><li>Query, data, structure</li><li>KILL QUERY on stop</li></ul>
               </article>
@@ -1224,6 +1238,18 @@
                 <h3>Redis</h3>
                 <p>A console with a sampled keyspace, grouped by type.</p>
                 <ul><li>Guards on destructive commands</li><li>Key inspector tabs</li></ul>
+              </article>
+              <article class="engine">
+                <div class="top"><span class="engine-mark" aria-hidden="true">SQL</span></div>
+                <h3>SQL Server</h3>
+                <p>SQL, Entra and Kerberos logins, named instances and strict TDS 8 encryption.</p>
+                <ul><li>GO batches, transactional edits</li><li>Always Encrypted columns</li></ul>
+              </article>
+              <article class="engine">
+                <div class="top"><span class="engine-mark" aria-hidden="true">CA</span></div>
+                <h3>Cassandra</h3>
+                <p>Keyspaces and tables over CQL, with nested types and UDTs.</p>
+                <ul><li>Datacenter routing, Astra bundles</li><li>Single-partition edit batches</li></ul>
               </article>
             </div>
           </div>
@@ -1250,7 +1276,7 @@
                 <div>Toggle sidebar <span><kbd>⌘</kbd><kbd>\</kbd></span></div>
               </div>
               <div class="keys-media">
-                <img src="images/crop-palette.webp" alt="Open Anything palette listing tables, a type, a sequence, a function and a command matching ord" loading="lazy" />
+                <img src="images/crop-palette.webp" alt="Open Anything palette listing tables, a type, sequences and a command matching ord" loading="lazy" />
               </div>
             </div>
           </div>
@@ -1319,6 +1345,8 @@
                 <li>SQLite is a registered trademark of Hipp, Wyrick &amp; Company, Inc.</li>
                 <li>ClickHouse is a registered trademark of ClickHouse, Inc. <a href="https://clickhouse.com">clickhouse.com</a></li>
                 <li>Redis is a registered trademark of Redis Ltd. Any rights therein are reserved to Redis Ltd.</li>
+                <li>Microsoft and SQL Server are trademarks of the Microsoft group of companies.</li>
+                <li>Apache Cassandra and Cassandra are trademarks of the Apache Software Foundation.</li>
               </ul>
             </div>
           </div>
@@ -1330,11 +1358,12 @@
       (() => {
         // Showcase tabs: swap the hero screenshot.
         const captions = [
-          "Write SQL in Zed's editor. Results in 11 ms.",
+          "Write SQL in Zed's editor. Results in 24 ms.",
           "48,213 orders on a production connection, framed in red.",
           "Two updates and a delete, reviewed with the exact SQL before anything is written.",
           "Columns, keys, indexes and foreign keys at a glance.",
-          "Redis on staging: a console and a keyspace grouped by type.",
+          "Redis on staging: reads run at once, writes wait for confirmation.",
+          "Cassandra: CQL against a single partition, typed results in 4 ms.",
         ];
         const tabs = [...document.querySelectorAll(".tabs [role=tab]")];
         const shots = [...document.querySelectorAll(".stage img")];

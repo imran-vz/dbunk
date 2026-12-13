@@ -64,7 +64,7 @@ status explicitly. Update version numbers and the release link before posting.
 
 ## Screenshots to capture
 
-Native-app captures from 2026-10-11 live in `marketing/images/` (`app-*.webp`
+Native-app captures from 2026-12-14 live in `marketing/images/` (`app-*.webp`
 full windows, `crop-*.webp` details). The earlier Tauri screenshots were removed;
 anything marked "needed" has to be shot on the native app.
 
@@ -72,7 +72,7 @@ anything marked "needed" has to be shot on the native app.
    - **Relational overview** (Postgres ideally — richest data) — needed
    - **Redis overview** (server identity, memory, clients, keyspace counts) — needed
 2. **Connections list / sidebar** — connections with live status badges (Connected / Read only / Disconnected) and latency. ✅ visible in `images/app-editor.webp`
-3. **New connection dialog** — show that all 5 engines are pickable. Engine-specific fields visible. ✅ `images/app-connection-form.webp`
+3. **New connection dialog** — show that all 7 engines are pickable. Engine-specific fields visible. ✅ safety section in `images/app-connection-form.webp`; engine picker not on the site yet
 4. **SQL editor with IntelliSense open** — autocomplete dropdown showing table or column suggestions mid-query. The money shot. — partial: `images/app-editor.webp` (no completion popover; re-shoot mid-completion)
 5. **Query results grid** — a query that returned a few hundred rows, runtime + row count visible in the footer. ✅ `images/app-editor.webp`
 6. **Schema explorer expanded** — sidebar tree with schemas → tables → views drilled open. ✅ visible in `images/app-structure.webp`
@@ -81,13 +81,15 @@ anything marked "needed" has to be shot on the native app.
 9. **Inline cell edit** — a cell mid-edit with the dirty/buffered state visible, plus the Commit button. ✅ `images/crop-staged.webp`, review dialog in `images/app-review.webp`
 10. **Redis keyspace browser** — prefix tree expanded (e.g. `user:*`, `session:*`), type-filter chips visible. ✅ `images/app-redis.webp`
 11. **Redis key inspector** — open key with the value panel + right-side metadata drawer (type, TTL, encoding, refcount). — needed
-12. **Redis CLI tab** — a few commands run, history visible, ideally with a destructive-command warning shown. — partial: `images/app-redis.webp` (no warning shown)
+12. **Redis CLI tab** — a few commands run, history visible, ideally with a destructive-command warning shown. ✅ `images/app-redis.webp` (INCR held for confirmation on staging)
 13. **Redis pub/sub monitor** — active subscription with a few messages streaming in. — needed
 14. **Query history panel** — recent queries with status + runtime, to show persistence across sessions. — needed
 15. *(Optional)* **Settings → credentials backend picker** — to subtly signal the security/privacy story (keychain / encrypted SQLite / plaintext). ✅ `images/app-credentials.webp`
 16. **EXPLAIN plan viewer** — plan tree with self-time bars and at least one orange warning (overestimate / seq scan). — partial: `images/crop-explain.webp` (plan tree, no warnings)
 17. **FK drill-down** — inline mini-table rendered under a clicked row showing the resolved foreign-key target. — needed
 18. *(Optional)* **Theme presets** — settings page with Dracula / GitHub / Gruvbox swatches. — dropped: the native app has a single theme
+19. **Cassandra query** — CQL against one partition on a test connection. ✅ `images/app-cassandra.webp`
+20. **SQL Server** — any SQL Server view. — needed (the local fixture requires accepting the Microsoft SQL Server EULA)
 
 ## Suggested mapping
 
