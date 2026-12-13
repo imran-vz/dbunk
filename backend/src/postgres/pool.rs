@@ -151,15 +151,6 @@ impl std::ops::DerefMut for Checkout {
     }
 }
 
-impl Checkout {
-    pub(super) fn detach(self) -> PgConnection {
-        match self {
-            Self::Pooled(c) => c.detach(),
-            Self::Routed(c) => c,
-        }
-    }
-}
-
 pub(crate) async fn connect(connection: &StoredConnection) -> Result<Checkout, String> {
     if let StoredConnection::PostgreSQL(pg) = connection {
         if pg

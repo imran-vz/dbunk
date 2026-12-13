@@ -82,19 +82,14 @@ fn build_insert(
 
 /// Keep the same batch bound for both imported and generated rows. PostgreSQL
 /// encodes the number of bind parameters in two bytes.
-pub(super) fn batch_limit(width: usize) -> Result<usize, String> {
+pub(crate) fn batch_limit(width: usize) -> Result<usize, String> {
     if width == 0 || width > 60_000 {
         return Err("Expected 1 to 60000 mapped columns".to_owned());
     }
     Ok((60_000 / width).min(500))
 }
 
-fn build_bulk_insert(
-    schema: &str,
-    table: &str,
-    columns: &[String],
-    row_count: usize,
-) -> String {
+fn build_bulk_insert(schema: &str, table: &str, columns: &[String], row_count: usize) -> String {
     let qualified = format!("{}.{}", quote_double(schema), quote_double(table));
     let column_list = columns
         .iter()
@@ -119,7 +114,7 @@ fn build_bulk_insert(
     sql
 }
 
-pub(super) async fn insert_batch(
+pub(crate) async fn insert_batch(
     tx: &Transaction<'_>,
     schema: &str,
     table: &str,
@@ -206,7 +201,7 @@ async fn edit_one(
     }
 }
 
-pub(super) async fn commit(tx: Transaction<'_>) -> Result<(), String> {
+pub(crate) async fn commit(tx: Transaction<'_>) -> Result<(), String> {
     tx.commit().await.map_err(|error| {
         if error.as_db_error().is_none() {
             "Could not confirm the PostgreSQL commit. Check the table before retrying".to_owned()
@@ -349,9 +344,8 @@ pub async fn copy_import_rows(
         .map(|column| quote_double(column))
         .collect::<Vec<_>>()
         .join(", ");
-    let statement = format!(
-        r"COPY {qualified} ({column_list}) FROM STDIN WITH (FORMAT csv, NULL E'\\N')"
-    );
+    let statement =
+        format!(r"COPY {qualified} ({column_list}) FROM STDIN WITH (FORMAT csv, NULL E'\\N')");
     let rows_affected = {
         let copy = tx.copy_in(&statement).await.map_err(database_error)?;
         tokio::pin!(copy);

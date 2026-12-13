@@ -35,6 +35,66 @@ async fn open(pg: &crate::PgStoredConnection) -> Result<DedicatedConnection, Str
     })
 }
 
+/// Use the same authenticated transport as the query editor. These operations
+/// can make several dependent requests, so a pooler must never silently drop
+/// a configured role or other session-level settings.
+pub(crate) async fn session(connection: &StoredConnection) -> Result<DedicatedConnection, String> {
+    let StoredConnection::PostgreSQL(pg) = connection else {
+        return Err("PostgreSQL connection required".into());
+    };
+    let session = open(pg).await?;
+    if session.pooling.pools_transactions()
+        && pg
+            .driver_options
+            .as_ref()
+            .is_some_and(|options| !super::options::driver_option_sql(options, false).is_empty())
+    {
+        session.close().await;
+        return Err(
+            "Use a session-bound PostgreSQL endpoint for the configured session settings".into(),
+        );
+    }
+    Ok(session)
+}
+
+/// Keep related catalog reads on one backend and one catalog version,
+/// including through transaction-mode poolers.
+pub(super) async fn snapshot(
+    session: &mut DedicatedConnection,
+) -> Result<tokio_postgres::Transaction<'_>, String> {
+    session
+        .client_mut()?
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(database_error)
+}
+
+pub(crate) async fn write_session(
+    connection: &StoredConnection,
+) -> Result<DedicatedConnection, String> {
+    if matches!(connection, StoredConnection::PostgreSQL(pg) if pg.read_only) {
+        return Err("This PostgreSQL connection is read-only".into());
+    }
+    session(connection).await
+}
+
+pub(crate) fn database_error(error: tokio_postgres::Error) -> String {
+    error
+        .as_db_error()
+        .map_or_else(|| error.to_string(), |db| db.message().to_owned())
+}
+
+pub(super) fn field<T: tokio_postgres::types::FromSqlOwned>(
+    row: &tokio_postgres::Row,
+    name: &str,
+) -> Result<T, String> {
+    row.try_get(name)
+        .map_err(|e| format!("Could not decode PostgreSQL field {name}: {e}"))
+}
+
 /// Ping must authenticate again. Otherwise a warm pool can mask a changed
 /// password file, invalid certificate or a host that's no longer a primary.
 pub(crate) async fn ping(connection: &StoredConnection) -> Result<(), String> {
@@ -137,12 +197,8 @@ async fn run_dedicated(pg: &crate::PgStoredConnection, query: &str) -> Result<Qu
     // server to parse such a statement under the original protocol's
     // single-statement rule before sending it on the simple protocol.
     let sql = &query[statement.start..statement.end];
-    let database = |err: tokio_postgres::Error| {
-        err.as_db_error()
-            .map_or_else(|| err.to_string(), |e| e.message().to_string())
-    };
     if sql.contains(';') {
-        let checked = session.client.prepare(sql).await.map_err(database)?;
+        let checked = session.client.prepare(sql).await.map_err(database_error)?;
         if !checked.params().is_empty() {
             return Err(single.into());
         }
@@ -151,14 +207,14 @@ async fn run_dedicated(pg: &crate::PgStoredConnection, query: &str) -> Result<Qu
         .client
         .simple_query_raw(sql)
         .await
-        .map_err(database)?;
+        .map_err(database_error)?;
     tokio::pin!(stream);
     let mut columns = Vec::new();
     let mut rows = Vec::new();
     let mut affected = None;
     let limit = "PostgreSQL result exceeds the one-shot limit. Use the query editor or export";
     let mut budget = row_budget::MAX_RESPONSE_BYTES;
-    while let Some(message) = stream.try_next().await.map_err(database)? {
+    while let Some(message) = stream.try_next().await.map_err(database_error)? {
         if affected.is_some() {
             return Err(single.into());
         }
@@ -179,7 +235,7 @@ async fn run_dedicated(pg: &crate::PgStoredConnection, query: &str) -> Result<Qu
                 let mut values = Vec::with_capacity(columns.len());
                 let mut size = std::mem::size_of::<Vec<String>>();
                 for i in 0..row.len() {
-                    let text = row.try_get(i).map_err(database)?.unwrap_or("NULL");
+                    let text = row.try_get(i).map_err(database_error)?.unwrap_or("NULL");
                     size = size
                         .saturating_add(std::mem::size_of::<String>())
                         .saturating_add(text.len());

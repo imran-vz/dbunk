@@ -67,7 +67,9 @@ pub(crate) async fn export_relation_ddl(
             } else {
                 "WITH NO DATA"
             };
-            return Ok(format!("CREATE MATERIALIZED VIEW {qualified} AS\n{body} {data};"));
+            return Ok(format!(
+                "CREATE MATERIALIZED VIEW {qualified} AS\n{body} {data};"
+            ));
         }
         return Ok(format!("CREATE VIEW {qualified} AS\n{body};"));
     }
@@ -82,7 +84,8 @@ pub(crate) async fn export_relation_ddl(
         } else {
             "''::text"
         };
-        let sql = format!(r#"
+        let sql = format!(
+            r#"
         SELECT a.attname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
                a.attnotnull, a.attidentity::text AS identity_kind,
@@ -109,8 +112,12 @@ pub(crate) async fn export_relation_ddl(
         LEFT JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = dep.objid
         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
-        "#);
-        let columns = conn.query_typed(&sql, params).await.map_err(database_error)?;
+        "#
+        );
+        let columns = conn
+            .query_typed(&sql, params)
+            .await
+            .map_err(database_error)?;
 
         for column in columns {
             let name: String = field(&column, "attname")?;
@@ -125,7 +132,13 @@ pub(crate) async fn export_relation_ddl(
             let identity: String = field(&column, "identity_kind")?;
             let generated: String = field(&column, "generated_kind")?;
             let options: Option<String> = field(&column, "identity_options")?;
-            append_generation(&mut line, &identity, &generated, default_expr.as_deref(), options.as_deref())?;
+            append_generation(
+                &mut line,
+                &identity,
+                &generated,
+                default_expr.as_deref(),
+                options.as_deref(),
+            )?;
             if not_null {
                 line.push_str(" NOT NULL");
             }
@@ -133,8 +146,9 @@ pub(crate) async fn export_relation_ddl(
         }
     }
 
-    let constraints = conn.query_typed(
-        r#"
+    let constraints = conn
+        .query_typed(
+            r#"
         SELECT conname, pg_catalog.pg_get_constraintdef(con.oid, true) AS definition
         FROM pg_catalog.pg_constraint con
         JOIN pg_catalog.pg_class c ON c.oid = con.conrelid
@@ -143,10 +157,10 @@ pub(crate) async fn export_relation_ddl(
           AND con.contype <> 'n' -- PostgreSQL 18 also records column NOT NULL in pg_constraint.
         ORDER BY con.contype, con.conname
         "#,
-        params,
-    )
-    .await
-    .map_err(database_error)?;
+            params,
+        )
+        .await
+        .map_err(database_error)?;
     for constraint in constraints {
         let name: String = field(&constraint, "conname")?;
         let definition: String = field(&constraint, "definition")?;
@@ -169,7 +183,11 @@ pub(crate) async fn export_relation_ddl(
                 ddl.push_str(&format!(" (\n{}\n)", definitions.join(",\n")));
             }
             ddl.push(' ');
-            ddl.push_str(partition_bound.as_deref().ok_or("Missing PostgreSQL partition bound")?);
+            ddl.push_str(
+                partition_bound
+                    .as_deref()
+                    .ok_or("Missing PostgreSQL partition bound")?,
+            );
             ddl
         }
         None => format!("CREATE TABLE {qualified} (\n{}\n)", definitions.join(",\n")),
@@ -181,8 +199,9 @@ pub(crate) async fn export_relation_ddl(
     ddl.push(';');
     // Indexes attached from a partitioned parent are recorded in pg_inherits
     // and are recreated by the parent's index, not by the partition.
-    let indexes = conn.query_typed(
-        r#"
+    let indexes = conn
+        .query_typed(
+            r#"
         SELECT i.indexdef
         FROM pg_catalog.pg_indexes i
         JOIN pg_catalog.pg_class idx ON idx.relname = i.indexname
@@ -197,10 +216,10 @@ pub(crate) async fn export_relation_ddl(
           )
         ORDER BY i.indexname
         "#,
-        params,
-    )
-    .await
-    .map_err(database_error)?;
+            params,
+        )
+        .await
+        .map_err(database_error)?;
     for index in indexes {
         ddl.push('\n');
         let definition: String = field(&index, "indexdef")?;
@@ -231,7 +250,11 @@ fn append_generation(
         ("", "s" | "v", Some(sql), None) => {
             column.push_str(" GENERATED ALWAYS AS (");
             column.push_str(sql);
-            column.push_str(if generated == "s" { ") STORED" } else { ") VIRTUAL" });
+            column.push_str(if generated == "s" {
+                ") STORED"
+            } else {
+                ") VIRTUAL"
+            });
         }
         ("", "", Some(sql), None) => {
             column.push_str(" DEFAULT ");
@@ -276,7 +299,10 @@ pub async fn export_ddl(
     let conn = session(connection).await?;
     let start = Instant::now();
     let client = conn.client.as_ref();
-    client.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await.map_err(database_error)?;
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(database_error)?;
     let sql = match scope {
         "table" => {
             let schema = schema.ok_or_else(|| "DDL export requires a schema".to_string())?;
@@ -318,7 +344,10 @@ pub async fn export_ddl(
         }
         _ => return Err("unsupported DDL export scope".to_string()),
     };
-    client.batch_execute("COMMIT").await.map_err(database_error)?;
+    client
+        .batch_execute("COMMIT")
+        .await
+        .map_err(database_error)?;
     let runtime_ms = start.elapsed().as_millis() as u64;
     conn.close().await;
     Ok(ExportDdlResult { sql, runtime_ms })
@@ -331,7 +360,10 @@ pub async fn execute_ddl(
     let conn = write_session(connection).await?;
     let start = Instant::now();
     let client = conn.client.as_ref();
-    client.batch_execute("BEGIN").await.map_err(database_error)?;
+    client
+        .batch_execute("BEGIN")
+        .await
+        .map_err(database_error)?;
     let result = match client.batch_execute(sql).await {
         Ok(()) => client.batch_execute("COMMIT").await,
         Err(error) => {
@@ -359,7 +391,10 @@ pub async fn refresh_materialized_view(
     } else {
         format!("REFRESH MATERIALIZED VIEW {qualified}")
     };
-    conn.client.batch_execute(&sql).await.map_err(database_error)?;
+    conn.client
+        .batch_execute(&sql)
+        .await
+        .map_err(database_error)?;
     let runtime_ms = start.elapsed().as_millis() as u64;
     conn.close().await;
     Ok(ExecuteDdlResult { runtime_ms })

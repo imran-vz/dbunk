@@ -3,7 +3,7 @@
 //! existing safety, ordered group execution, residue and partial-success audit.
 
 use serde::Deserialize;
-use sqlx::Connection;
+use tokio_postgres::{error::ErrorPosition, types::Type};
 
 use crate::postgres::object_ddl::{
     derived_index_name, generate_object_ddl, statement_summaries, CreateIndexOp, DdlApplyResult,
@@ -187,25 +187,37 @@ async fn execute_ddl_plan(
     ops: &[PgObjectOp],
     preview: &DdlPlanPreview,
 ) -> Result<usize, PgObjectError> {
-    let pooled = crate::postgres::connect(connection)
+    let mut session = super::query::write_session(connection)
         .await
         .map_err(|message| PgObjectError::Connection { message })?;
-    let mut conn = pooled.detach();
+    let pooled = session.pooling.pools_transactions();
+    if pooled
+        && preview
+            .groups
+            .iter()
+            .any(|group| matches!(group, StatementGroup::Standalone { .. }))
+    {
+        return Err(PgObjectError::Connection {
+            message: "Standalone object changes require a session-bound PostgreSQL endpoint".into(),
+        });
+    }
+    let configured = matches!(connection, crate::StoredConnection::PostgreSQL(pg)
+        if pg.driver_options.as_ref().is_some_and(|options| options.lock_timeout_ms.is_some()));
     let result = async {
-        // The pool's after_connect hook already applied the connection's
-        // driver options, including any user-configured statement_timeout;
-        // that bound is honoured here exactly as the legacy DDL path does.
-        sqlx::query("SET lock_timeout = '10s'")
-            .execute(&mut conn)
-            .await
-            .map_err(|error| apply_database_error(error, None, 0, None, None))?;
-
+        let conn = session
+            .client_mut()
+            .map_err(|message| PgObjectError::Connection { message })?;
+        if !pooled && !configured {
+            conn.batch_execute("SET lock_timeout = '10s'")
+                .await
+                .map_err(|error| apply_database_error(error, None, 0, None, None))?;
+        }
         let mut applied_statements = 0usize;
         for group in &preview.groups {
             match group {
                 StatementGroup::Atomic { statement_indexes } => {
                     let first_index = statement_indexes.first().copied().unwrap_or_default();
-                    let mut transaction = conn.begin().await.map_err(|error| {
+                    let transaction = conn.transaction().await.map_err(|error| {
                         apply_database_error(
                             error,
                             Some(first_index),
@@ -214,11 +226,23 @@ async fn execute_ddl_plan(
                             None,
                         )
                     })?;
+                    if pooled {
+                        transaction
+                            .batch_execute("SET LOCAL lock_timeout = '10s'")
+                            .await
+                            .map_err(|error| {
+                                apply_database_error(
+                                    error,
+                                    Some(first_index),
+                                    applied_statements,
+                                    None,
+                                    None,
+                                )
+                            })?;
+                    }
                     for statement_index in statement_indexes {
                         let statement = &preview.statements[*statement_index];
-                        if let Err(error) =
-                            sqlx::query(&statement.sql).execute(&mut *transaction).await
-                        {
+                        if let Err(error) = transaction.execute_typed(&statement.sql, &[]).await {
                             let mapped = apply_database_error(
                                 error,
                                 Some(*statement_index),
@@ -243,9 +267,9 @@ async fn execute_ddl_plan(
                 }
                 StatementGroup::Standalone { statement_index } => {
                     let statement = &preview.statements[*statement_index];
-                    if let Err(error) = sqlx::query(&statement.sql).execute(&mut conn).await {
+                    if let Err(error) = conn.execute_typed(&statement.sql, &[]).await {
                         let residue =
-                            concurrent_index_residue(&mut conn, ops.get(*statement_index)).await;
+                            concurrent_index_residue(conn, ops.get(*statement_index)).await;
                         return Err(apply_database_error(
                             error,
                             Some(*statement_index),
@@ -261,14 +285,12 @@ async fn execute_ddl_plan(
         Ok(applied_statements)
     }
     .await;
-    if let Err(error) = conn.close().await {
-        log::warn!("Failed to close detached object-DDL connection: {error}");
-    }
+    session.close().await;
     result
 }
 
 async fn concurrent_index_residue(
-    conn: &mut sqlx::PgConnection,
+    conn: &tokio_postgres::Client,
     op: Option<&PgObjectOp>,
 ) -> Option<DdlResidue> {
     // Both concurrent index operations leave an INVALID index behind when
@@ -295,22 +317,22 @@ async fn concurrent_index_residue(
         })) => (schema, name.clone()),
         _ => return None,
     };
-    let invalid = sqlx::query_scalar::<_, bool>(
-        r#"
+    let invalid = conn
+        .query_typed_opt(
+            r#"
 SELECT NOT index_state.indisvalid
 FROM pg_index index_state
 JOIN pg_class index_relation ON index_relation.oid = index_state.indexrelid
 JOIN pg_namespace namespace ON namespace.oid = index_relation.relnamespace
 WHERE namespace.nspname = $1 AND index_relation.relname = $2
 "#,
-    )
-    .bind(schema)
-    .bind(&index_name)
-    .fetch_optional(&mut *conn)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
+            &[(schema, Type::TEXT), (&index_name, Type::TEXT)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.try_get::<_, bool>(0).ok())
+        .unwrap_or(false);
     invalid.then(|| DdlResidue::InvalidIndex {
         schema: schema.clone(),
         name: index_name,
@@ -318,23 +340,21 @@ WHERE namespace.nspname = $1 AND index_relation.relname = $2
 }
 
 fn apply_database_error(
-    error: sqlx::Error,
+    error: tokio_postgres::Error,
     statement_index: Option<usize>,
     applied_statements: usize,
     statement_sql: Option<&str>,
     residue: Option<DdlResidue>,
 ) -> PgObjectError {
-    let (code, message, position) = match error.as_database_error() {
+    let (code, message, position) = match error.as_db_error() {
         Some(database) => {
-            let position = database
-                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
-                .and_then(|database| match database.position() {
-                    Some(sqlx::postgres::PgErrorPosition::Original(position)) => statement_sql
-                        .and_then(|sql| postgres_position_to_byte_offset(sql, position)),
-                    _ => None,
-                });
+            let position = match database.position() {
+                Some(ErrorPosition::Original(position)) => statement_sql
+                    .and_then(|sql| postgres_position_to_byte_offset(sql, *position as usize)),
+                _ => None,
+            };
             (
-                database.code().map(|code| code.into_owned()),
+                Some(database.code().code().to_owned()),
                 database.message().to_string(),
                 position,
             )
@@ -389,3 +409,7 @@ fn postgres_position_to_byte_offset(sql: &str, position: usize) -> Option<u32> {
 #[cfg(test)]
 #[path = "object_service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "helper_tests.rs"]
+mod helper_tests;

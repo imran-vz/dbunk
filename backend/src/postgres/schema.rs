@@ -60,8 +60,9 @@ pub(super) async fn fetch_table_structure_on(
     schema: &str,
     table: &str,
 ) -> Result<TableStructure, String> {
-    let pk_rows = client.query_typed(
-        r#"
+    let pk_rows = client
+        .query_typed(
+            r#"
         SELECT kcu.column_name::text AS column_name
         FROM information_schema.table_constraints tc
         JOIN information_schema.key_column_usage kcu
@@ -73,23 +74,28 @@ pub(super) async fn fetch_table_structure_on(
           AND tc.table_name = $2
         ORDER BY kcu.ordinal_position
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let primary_key_cols: Vec<String> = pk_rows
         .iter()
         .map(|row| field(row, "column_name"))
         .collect::<Result<_, _>>()?;
 
-    let column_rows = client.query_typed(
-        r#"
+    let column_rows = client
+        .query_typed(
+            r#"
         SELECT c.column_name::text AS column_name,
                data_type::text AS data_type,
                format_type(a.atttypid, a.atttypmod) AS formatted_type,
                is_nullable::text AS is_nullable,
                column_default::text AS column_default,
+               CASE WHEN coalesce(pg_catalog.to_jsonb(a)->>'attgenerated', '') <> '' THEN 'GENERATED'
+                    WHEN a.attidentity = 'a' THEN 'IDENTITY ALWAYS'
+                    WHEN a.attidentity = 'd' THEN 'IDENTITY BY DEFAULT'
+               END AS derivation_kind,
                ordinal_position::int AS ordinal_position,
                character_maximum_length::int AS character_maximum_length,
                numeric_precision::int AS numeric_precision,
@@ -101,10 +107,10 @@ pub(super) async fn fetch_table_structure_on(
         WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY ordinal_position
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let mut columns = Vec::with_capacity(column_rows.len());
     for row in column_rows {
@@ -142,12 +148,13 @@ pub(super) async fn fetch_table_structure_on(
             default_value,
             is_primary_key: primary_key_cols.iter().any(|pk| pk == &name),
             ordinal_position,
-            derivation_kind: None,
+            derivation_kind: field(&row, "derivation_kind")?,
         });
     }
 
-    let fk_rows = client.query_typed(
-        r#"
+    let fk_rows = client
+        .query_typed(
+            r#"
         SELECT con.conname::text AS name,
                nsp_ref.nspname::text AS referenced_schema,
                cls_ref.relname::text AS referenced_table,
@@ -175,10 +182,10 @@ pub(super) async fn fetch_table_structure_on(
           AND cls.relname = $2
         ORDER BY con.conname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let mut foreign_keys = Vec::with_capacity(fk_rows.len());
     for row in fk_rows {
@@ -193,8 +200,9 @@ pub(super) async fn fetch_table_structure_on(
         });
     }
 
-    let index_rows = client.query_typed(
-        r#"
+    let index_rows = client
+        .query_typed(
+            r#"
         SELECT i.relname::text AS index_name,
                ix.indisunique AS is_unique,
                ix.indisprimary AS is_primary,
@@ -213,10 +221,10 @@ pub(super) async fn fetch_table_structure_on(
         WHERE n.nspname = $1 AND t.relname = $2
         ORDER BY i.relname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let mut indexes = Vec::with_capacity(index_rows.len());
     for row in index_rows {
@@ -230,8 +238,9 @@ pub(super) async fn fetch_table_structure_on(
         });
     }
 
-    let constraint_rows = client.query_typed(
-        r#"
+    let constraint_rows = client
+        .query_typed(
+            r#"
         SELECT con.conname::text AS name,
                con.contype::text AS contype,
                pg_get_constraintdef(con.oid) AS definition
@@ -243,10 +252,10 @@ pub(super) async fn fetch_table_structure_on(
           AND con.contype IN ('c', 'u', 'x')
         ORDER BY con.conname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let mut constraints = Vec::with_capacity(constraint_rows.len());
     for row in constraint_rows {
@@ -315,8 +324,9 @@ async fn fetch_table_triggers(
     schema: &str,
     table: &str,
 ) -> Result<Vec<TriggerInfo>, String> {
-    let rows = client.query_typed(
-        r#"
+    let rows = client
+        .query_typed(
+            r#"
         SELECT tg.tgname::text AS name,
                tg.tgtype::int2 AS tgtype,
                tg.tgenabled::text AS enabled_state,
@@ -340,10 +350,10 @@ async fn fetch_table_triggers(
           AND cls.relname = $2
         ORDER BY tg.tgname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
     rows.iter()
         .map(|row| {
             let tgtype = field(row, "tgtype")?;
@@ -398,8 +408,9 @@ async fn fetch_table_policies(
     schema: &str,
     table: &str,
 ) -> Result<Vec<PolicyInfo>, String> {
-    let rows = client.query_typed(
-        r#"
+    let rows = client
+        .query_typed(
+            r#"
         SELECT policyname::text AS name,
                permissive::text AS permissive,
                roles::text[] AS roles,
@@ -410,10 +421,10 @@ async fn fetch_table_policies(
         WHERE schemaname = $1 AND tablename = $2
         ORDER BY policyname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
     rows.iter()
         .map(|row| {
             Ok(PolicyInfo {
@@ -436,8 +447,9 @@ async fn fetch_table_privileges(
     schema: &str,
     table: &str,
 ) -> Result<Vec<PrivilegeInfo>, String> {
-    let rows = client.query_typed(
-        r#"
+    let rows = client
+        .query_typed(
+            r#"
         SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
                     ELSE pg_get_userbyid(acl.grantee)::text END AS grantee,
                acl.privilege_type::text AS privilege,
@@ -448,10 +460,10 @@ async fn fetch_table_privileges(
         WHERE nsp.nspname = $1 AND cls.relname = $2
         ORDER BY 1, 2
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
     rows.iter()
         .map(|row| {
             Ok(PrivilegeInfo {
@@ -468,17 +480,18 @@ async fn fetch_row_security(
     schema: &str,
     table: &str,
 ) -> Result<Option<RowSecurityInfo>, String> {
-    let row = client.query_typed_opt(
-        r#"
+    let row = client
+        .query_typed_opt(
+            r#"
         SELECT cls.relrowsecurity AS enabled, cls.relforcerowsecurity AS forced
         FROM pg_class cls
         JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
         WHERE nsp.nspname = $1 AND cls.relname = $2 AND cls.relkind IN ('r', 'p')
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
     row.map(|row| {
         Ok(RowSecurityInfo {
             enabled: field(&row, "enabled")?,
@@ -495,25 +508,27 @@ pub async fn fetch_schema_relationships(
     let mut connection = session(connection).await?;
     let tx = snapshot(&mut connection).await?;
     let client = tx.client();
-    let table_rows = client.query_typed(
-        r#"
+    let table_rows = client
+        .query_typed(
+            r#"
         SELECT t.table_schema::text AS schema_name, t.table_name::text AS name
         FROM information_schema.tables t
         WHERE t.table_schema = $1
           AND t.table_type = 'BASE TABLE'
         ORDER BY t.table_name
         "#,
-        &[(&schema, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     let mut tables = Vec::with_capacity(table_rows.len());
     for row in table_rows {
         tables.push((field(&row, "schema_name")?, field(&row, "name")?));
     }
-    let columns = client.query_typed(
-        r#"
+    let columns = client
+        .query_typed(
+            r#"
         SELECT c.table_schema::text AS schema_name,
                c.table_name::text AS table_name,
                c.column_name::text AS column_name,
@@ -550,12 +565,13 @@ pub async fn fetch_schema_relationships(
         WHERE c.table_schema = $1
         ORDER BY c.table_name, c.ordinal_position
         "#,
-        &[(&schema, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
-    let foreign_keys = client.query_typed(
-        r#"
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
+    let foreign_keys = client
+        .query_typed(
+            r#"
         SELECT con.conname::text AS name,
                nsp.nspname::text AS from_schema,
                cls.relname::text AS from_table,
@@ -591,17 +607,18 @@ pub async fn fetch_schema_relationships(
           AND nsp.nspname = $1
         ORDER BY cls.relname, con.conname
         "#,
-        &[(&schema, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     // Unique (non-partial, non-expression) index key sets per table —
     // the authority for Relationship Cardinality and junction
     // detection. Partial/expression indexes don't guarantee row-level
     // uniqueness of the column values, so they are excluded.
-    let unique_indexes = client.query_typed(
-        r#"
+    let unique_indexes = client
+        .query_typed(
+            r#"
         SELECT nsp.nspname::text AS schema_name, cls.relname::text AS table_name,
                (
                    SELECT array_agg(att.attname::text ORDER BY u.ord)
@@ -621,17 +638,18 @@ pub async fn fetch_schema_relationships(
           AND ix.indexprs IS NULL
         ORDER BY cls.relname, ix.indexrelid
         "#,
-        &[(&schema, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     // Compact Trigger Indicator metadata. User triggers only —
     // FK-enforcement triggers and the like stay hidden, as are
     // partition-cloned copies of a partitioned parent's trigger
     // (`tgparentid`, PostgreSQL 13+; every older release is EOL).
-    let triggers = client.query_typed(
-        r#"
+    let triggers = client
+        .query_typed(
+            r#"
         SELECT nsp.nspname::text AS schema_name, cls.relname::text AS table_name,
                tg.tgname::text AS name,
                tg.tgtype::int2 AS tgtype,
@@ -653,10 +671,10 @@ pub async fn fetch_schema_relationships(
           AND nsp.nspname = $1
         ORDER BY cls.relname, tg.tgname
         "#,
-        &[(&schema, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
     tx.commit().await.map_err(database_error)?;
     connection.close().await;
     RelationshipRows {
@@ -680,7 +698,11 @@ pub(super) struct RelationshipRows {
 }
 
 fn relation_key(schema: &str, table: &str) -> String {
-    format!("{}.{}", crate::quote_double(schema), crate::quote_double(table))
+    format!(
+        "{}.{}",
+        crate::quote_double(schema),
+        crate::quote_double(table)
+    )
 }
 
 fn table_key(row: &Row) -> Result<String, String> {
@@ -711,7 +733,10 @@ impl RelationshipRows {
         for row in self.unique_indexes {
             let columns: Vec<String> = field(&row, "columns")?;
             if !columns.is_empty() {
-                unique_sets_by_table.entry(table_key(&row)?).or_default().push(columns);
+                unique_sets_by_table
+                    .entry(table_key(&row)?)
+                    .or_default()
+                    .push(columns);
             }
         }
 
@@ -744,7 +769,10 @@ impl RelationshipRows {
             let key = relation_key(&from_schema, &from_table);
             let unique = unique_set_covers(
                 &from_columns,
-                unique_sets_by_table.get(&key).map(Vec::as_slice).unwrap_or(&[]),
+                unique_sets_by_table
+                    .get(&key)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
             );
             let (cardinality, reason) = classify_cardinality(unique);
             let nullable = fk_columns_nullable(&from_columns, &not_null);
@@ -767,30 +795,41 @@ impl RelationshipRows {
                 is_junction_participant: None,
             });
         }
-        let outgoing: Vec<_> = foreign_keys.iter().zip(&source_keys).map(|(fk, key)| OutgoingFk {
-            constraint: &fk.constraint_name,
-            table: key,
-            columns: &fk.from_columns,
-        }).collect();
+        let outgoing: Vec<_> = foreign_keys
+            .iter()
+            .zip(&source_keys)
+            .map(|(fk, key)| OutgoingFk {
+                constraint: &fk.constraint_name,
+                table: key,
+                columns: &fk.from_columns,
+            })
+            .collect();
         let junctions = detect_junction_tables(&outgoing, &unique_sets_by_table);
         for (fk, key) in foreign_keys.iter_mut().zip(&source_keys) {
             fk.is_junction_participant = Some(junctions.is_participant(key, &fk.constraint_name));
         }
 
-        let tables = self.tables.into_iter().map(|(schema, name)| {
-            let key = relation_key(&schema, &name);
-            let columns = columns_by_table.remove(&key).unwrap_or_default();
-            SchemaTableNode {
-                schema,
-                name,
-                column_count: columns.len() as u32,
-                columns,
-                is_junction_table: Some(junctions.tables.contains(&key)),
-                triggers: triggers_by_table.remove(&key).unwrap_or_default(),
-            }
-        }).collect();
+        let tables = self
+            .tables
+            .into_iter()
+            .map(|(schema, name)| {
+                let key = relation_key(&schema, &name);
+                let columns = columns_by_table.remove(&key).unwrap_or_default();
+                SchemaTableNode {
+                    schema,
+                    name,
+                    column_count: columns.len() as u32,
+                    columns,
+                    is_junction_table: Some(junctions.tables.contains(&key)),
+                    triggers: triggers_by_table.remove(&key).unwrap_or_default(),
+                }
+            })
+            .collect();
 
-        Ok(SchemaRelationships { tables, foreign_keys })
+        Ok(SchemaRelationships {
+            tables,
+            foreign_keys,
+        })
     }
 }
 
@@ -828,13 +867,29 @@ mod tests {
         let source = relation_key("orders", "archive.links");
         let columns = [vec!["a".to_owned()], vec!["b".to_owned()]];
         let outgoing = [
-            OutgoingFk { constraint: "ref_a", table: &source, columns: &columns[0] },
-            OutgoingFk { constraint: "ref_b", table: &source, columns: &columns[1] },
+            OutgoingFk {
+                constraint: "ref_a",
+                table: &source,
+                columns: &columns[0],
+            },
+            OutgoingFk {
+                constraint: "ref_b",
+                table: &source,
+                columns: &columns[1],
+            },
         ];
         let keys = [
-            (relation_key("orders.archive", "links"), vec![vec!["a".to_owned(), "b".to_owned()]]),
-            (relation_key("other", "archive.links"), vec![vec!["a".to_owned(), "b".to_owned()]]),
-        ].into_iter().collect();
+            (
+                relation_key("orders.archive", "links"),
+                vec![vec!["a".to_owned(), "b".to_owned()]],
+            ),
+            (
+                relation_key("other", "archive.links"),
+                vec![vec!["a".to_owned(), "b".to_owned()]],
+            ),
+        ]
+        .into_iter()
+        .collect();
         assert!(detect_junction_tables(&outgoing, &keys).tables.is_empty());
     }
 

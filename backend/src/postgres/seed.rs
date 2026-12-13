@@ -90,9 +90,8 @@ where
     let mut fk_pools: Vec<Option<Vec<Vec<String>>>> = vec![None; structure.foreign_keys.len()];
     let mut pool_budget = BATCH_VALUE_BYTES;
     for fk_index in &draft.needed_pools {
-        fk_pools[*fk_index] = Some(
-            sample_fk_pool(&tx, &structure.foreign_keys[*fk_index], &mut pool_budget).await?,
-        );
+        fk_pools[*fk_index] =
+            Some(sample_fk_pool(&tx, &structure.foreign_keys[*fk_index], &mut pool_budget).await?);
     }
     let mut maxes: Vec<(String, i64)> = Vec::with_capacity(draft.needed_maxes.len());
     for column in &draft.needed_maxes {

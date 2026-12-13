@@ -18,7 +18,7 @@ pub(crate) mod connect_spec;
 mod ddl;
 pub(crate) mod dedicated;
 pub(crate) mod identity;
-mod mutations;
+pub(crate) mod mutations;
 #[cfg(feature = "isolated-profile")]
 pub(crate) mod native_admin_control;
 #[cfg(feature = "isolated-profile")]
@@ -53,7 +53,7 @@ pub(crate) mod object_service;
 pub(crate) mod objects;
 pub(crate) mod options;
 mod pool;
-mod query;
+pub(crate) mod query;
 mod relationship_metadata;
 pub(crate) mod row_budget;
 mod schema;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, Row};
+use tokio_postgres::{types::Type, Row, Transaction};
 
 use super::object_ddl::PgObjectError;
 use crate::{DatabaseEngine, StoredConnection};
@@ -108,16 +108,82 @@ pub struct PgObjectCatalog {
     pub truncated: Vec<PgCatalogTruncation>,
 }
 
+fn connection_error(message: String) -> PgObjectError {
+    PgObjectError::Connection { message }
+}
+
+/// Adapt the typed catalog without dropping overloaded routines. Global
+/// objects appear once, under public or the first visible namespace.
+pub(crate) async fn explorer(
+    connection: &StoredConnection,
+) -> Result<Vec<crate::SchemaExplorer>, String> {
+    let catalog = load_pg_object_catalog(connection)
+        .await
+        .map_err(|error| match error {
+            PgObjectError::Database { message, .. } | PgObjectError::Connection { message } => {
+                message
+            }
+            _ => "PostgreSQL object discovery failed".into(),
+        })?;
+    if !catalog.truncated.is_empty() {
+        return Err("Use the PostgreSQL object catalog for a partial schema listing".into());
+    }
+    let names = |entries: Vec<PgCatalogEntry>| {
+        entries
+            .into_iter()
+            .map(|item| match item.identity_args {
+                Some(arguments) => format!("{}({arguments})", item.name),
+                None => item.name,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut schemas = catalog
+        .schemas
+        .into_iter()
+        .map(|s| crate::SchemaExplorer {
+            name: s.name,
+            tables: names(s.tables),
+            views: names(s.views),
+            materialized_views: names(s.materialized_views),
+            sequences: names(s.sequences),
+            foreign_tables: names(s.foreign_tables),
+            functions: names(s.functions),
+            procedures: names(s.procedures),
+            aggregate_functions: names(s.aggregates),
+            types: names(s.types),
+            domains: names(s.domains),
+            extensions: names(s.extensions),
+            event_triggers: vec![],
+            roles: vec![],
+            tablespaces: vec![],
+        })
+        .collect::<Vec<_>>();
+    let index = schemas
+        .iter()
+        .position(|s| s.name == "public")
+        .unwrap_or_default();
+    if let Some(schema) = schemas.get_mut(index) {
+        schema.roles = names(catalog.roles);
+        schema.tablespaces = names(catalog.tablespaces);
+        schema.event_triggers = names(catalog.event_triggers);
+    }
+    Ok(schemas)
+}
+
 pub(crate) async fn load_pg_object_catalog(
     connection: &StoredConnection,
 ) -> Result<PgObjectCatalog, PgObjectError> {
     ensure_postgres(connection)?;
-    let mut conn = super::connect(connection)
+    let mut session = super::query::session(connection)
         .await
-        .map_err(|message| PgObjectError::Connection { message })?;
+        .map_err(connection_error)?;
+    let conn = super::query::snapshot(&mut session)
+        .await
+        .map_err(read_string_error)?;
     let row_limit = (CATALOG_KIND_CAP + 1) as i64;
-    let schema_rows = sqlx::query(
-        r#"
+    let schema_rows = conn
+        .query_typed(
+            r#"
 SELECT n.nspname::text AS name,
        obj_description(n.oid, 'pg_namespace') AS comment
 FROM pg_namespace n
@@ -132,11 +198,10 @@ WHERE n.nspname <> 'information_schema'
 ORDER BY n.nspname
 LIMIT $1
 "#,
-    )
-    .bind(row_limit)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8)],
+        )
+        .await
+        .map_err(read_database_error)?;
 
     let mut truncated = Vec::new();
     let mut schemas = BTreeMap::new();
@@ -152,7 +217,7 @@ LIMIT $1
     let retained_schema_names = schemas.keys().cloned().collect::<Vec<_>>();
 
     load_relation_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -160,7 +225,7 @@ LIMIT $1
     )
     .await?;
     load_sequence_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -168,7 +233,7 @@ LIMIT $1
     )
     .await?;
     load_routine_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -176,7 +241,7 @@ LIMIT $1
     )
     .await?;
     load_type_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -184,7 +249,7 @@ LIMIT $1
     )
     .await?;
     load_domain_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -192,7 +257,7 @@ LIMIT $1
     )
     .await?;
     load_extension_entries(
-        &mut conn,
+        &conn,
         row_limit,
         &retained_schema_names,
         &mut schemas,
@@ -201,7 +266,7 @@ LIMIT $1
     .await?;
 
     let event_triggers = load_database_entries(
-        &mut conn,
+        &conn,
         row_limit,
         r#"
 SELECT evtname::text AS name,
@@ -215,7 +280,7 @@ LIMIT $1
     )
     .await?;
     let roles = load_database_entries(
-        &mut conn,
+        &conn,
         row_limit,
         r#"
 SELECT rolname::text AS name,
@@ -229,7 +294,7 @@ LIMIT $1
     )
     .await?;
     let tablespaces = load_database_entries(
-        &mut conn,
+        &conn,
         row_limit,
         r#"
 SELECT spcname::text AS name,
@@ -243,6 +308,8 @@ LIMIT $1
     )
     .await?;
 
+    conn.commit().await.map_err(read_database_error)?;
+    session.close().await;
     Ok(PgObjectCatalog {
         schemas: schemas.into_values().collect(),
         event_triggers,
@@ -262,14 +329,15 @@ fn ensure_postgres(connection: &StoredConnection) -> Result<(), PgObjectError> {
 }
 
 async fn load_relation_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
          c.relname::text AS name,
@@ -310,12 +378,10 @@ FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, kind, name
 "#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8), (&schema_names, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(read_database_error)?;
 
     for row in rows {
         let schema: String = row.try_get("schema_name").map_err(read_database_error)?;
@@ -345,14 +411,15 @@ ORDER BY schema_name, kind, name
 }
 
 async fn load_sequence_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
          c.relname::text AS name,
@@ -376,25 +443,23 @@ FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, name
 "#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8), (&schema_names, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(read_database_error)?;
     push_uniform_entries(rows, schemas, truncated, "sequence", |objects| {
         &mut objects.sequences
     })
 }
 
 async fn load_routine_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
+    let rows = conn.query_typed(
         r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
@@ -423,13 +488,7 @@ SELECT schema_name, name, identity_args, kind, comment
 FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, kind, name, identity_args
-"#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+"#, &[(&row_limit,Type::INT8), (&schema_names,Type::TEXT_ARRAY)]).await.map_err(read_database_error)?;
 
     for row in rows {
         let schema: String = row.try_get("schema_name").map_err(read_database_error)?;
@@ -457,14 +516,15 @@ ORDER BY schema_name, kind, name, identity_args
 }
 
 async fn load_type_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
          t.typname::text AS name,
@@ -492,12 +552,10 @@ FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, name
 "#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8), (&schema_names, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(read_database_error)?;
 
     for row in rows {
         let schema: String = row.try_get("schema_name").map_err(read_database_error)?;
@@ -518,14 +576,15 @@ ORDER BY schema_name, name
 }
 
 async fn load_domain_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
          t.typname::text AS name,
@@ -549,26 +608,25 @@ FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, name
 "#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8), (&schema_names, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(read_database_error)?;
     push_uniform_entries(rows, schemas, truncated, "domain", |objects| {
         &mut objects.domains
     })
 }
 
 async fn load_extension_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     schema_names: &[String],
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<(), PgObjectError> {
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH ranked AS (
   SELECT n.nspname::text AS schema_name,
          e.extname::text AS name,
@@ -585,19 +643,17 @@ FROM ranked
 WHERE row_number <= $1
 ORDER BY schema_name, name
 "#,
-    )
-    .bind(row_limit)
-    .bind(schema_names)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&row_limit, Type::INT8), (&schema_names, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(read_database_error)?;
     push_uniform_entries(rows, schemas, truncated, "extension", |objects| {
         &mut objects.extensions
     })
 }
 
 fn push_uniform_entries(
-    rows: Vec<sqlx::postgres::PgRow>,
+    rows: Vec<Row>,
     schemas: &mut BTreeMap<String, PgSchemaObjects>,
     truncated: &mut Vec<PgCatalogTruncation>,
     kind: &str,
@@ -631,15 +687,14 @@ fn push_schema_entry(
 }
 
 async fn load_database_entries(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     row_limit: i64,
     sql: &str,
     kind: &str,
     truncated: &mut Vec<PgCatalogTruncation>,
 ) -> Result<Vec<PgCatalogEntry>, PgObjectError> {
-    let rows = sqlx::query(sql)
-        .bind(row_limit)
-        .fetch_all(&mut *conn)
+    let rows = conn
+        .query_typed(sql, &[(&row_limit, Type::INT8)])
         .await
         .map_err(read_database_error)?;
     let mut entries = Vec::with_capacity(rows.len().min(CATALOG_KIND_CAP));
@@ -654,7 +709,7 @@ async fn load_database_entries(
 }
 
 fn entry_from_row(
-    row: &sqlx::postgres::PgRow,
+    row: &Row,
     identity_args: Option<String>,
     type_class: Option<PgTypeClass>,
 ) -> Result<PgCatalogEntry, PgObjectError> {
@@ -679,10 +734,10 @@ fn record_truncation(truncated: &mut Vec<PgCatalogTruncation>, schema: Option<St
     });
 }
 
-pub(crate) fn read_database_error(error: sqlx::Error) -> PgObjectError {
-    let (code, message) = match error.as_database_error() {
+fn read_database_error(error: tokio_postgres::Error) -> PgObjectError {
+    let (code, message) = match error.as_db_error() {
         Some(database) => (
-            database.code().map(|code| code.into_owned()),
+            Some(database.code().code().into()),
             database.message().to_string(),
         ),
         None => (None, error.to_string()),
@@ -707,30 +762,29 @@ pub(crate) async fn describe_pg_object(
 ) -> Result<PgObjectDescription, PgObjectError> {
     ensure_postgres(connection)?;
     validate_read_reference(&reference)?;
-    let mut conn = super::connect(connection)
+    let mut session = super::query::session(connection)
         .await
-        .map_err(|message| PgObjectError::Connection { message })?;
-    let mut transaction = conn.begin().await.map_err(read_database_error)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *transaction)
+        .map_err(connection_error)?;
+    let conn = super::query::snapshot(&mut session)
         .await
-        .map_err(read_database_error)?;
+        .map_err(read_string_error)?;
 
     let result = match reference.kind {
-        PgObjectKind::Schema => describe_schema(&mut transaction, reference).await,
+        PgObjectKind::Schema => describe_schema(&conn, reference).await,
         PgObjectKind::Table
         | PgObjectKind::View
         | PgObjectKind::MaterializedView
-        | PgObjectKind::ForeignTable => describe_relation(&mut transaction, reference).await,
-        PgObjectKind::Sequence => describe_sequence(&mut transaction, reference).await,
+        | PgObjectKind::ForeignTable => describe_relation(&conn, reference).await,
+        PgObjectKind::Sequence => describe_sequence(&conn, reference).await,
         PgObjectKind::Function | PgObjectKind::Procedure | PgObjectKind::Aggregate => {
-            describe_routine(&mut transaction, reference).await
+            describe_routine(&conn, reference).await
         }
-        PgObjectKind::Type => describe_type(&mut transaction, reference).await,
-        PgObjectKind::Domain => describe_domain(&mut transaction, reference).await,
-        PgObjectKind::Extension => describe_extension(&mut transaction, reference).await,
+        PgObjectKind::Type => describe_type(&conn, reference).await,
+        PgObjectKind::Domain => describe_domain(&conn, reference).await,
+        PgObjectKind::Extension => describe_extension(&conn, reference).await,
     }?;
-    transaction.commit().await.map_err(read_database_error)?;
+    conn.commit().await.map_err(read_database_error)?;
+    session.close().await;
     Ok(result)
 }
 
@@ -757,22 +811,22 @@ fn validate_read_reference(reference: &PgObjectRef) -> Result<(), PgObjectError>
 }
 
 async fn describe_schema(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT pg_get_userbyid(n.nspowner)::text AS owner,
        obj_description(n.oid, 'pg_namespace') AS comment
 FROM pg_namespace n
 WHERE n.nspname = $1
 "#,
-    )
-    .bind(&reference.name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[(&reference.name, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
     let owner = row.try_get("owner").map_err(read_database_error)?;
     let comment = row.try_get("comment").map_err(read_database_error)?;
     Ok(PgObjectDescription {
@@ -788,7 +842,7 @@ WHERE n.nspname = $1
 }
 
 async fn describe_relation(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
     let schema = reference_schema(&reference)?;
@@ -799,8 +853,9 @@ async fn describe_relation(
         PgObjectKind::ForeignTable => &["f"],
         _ => unreachable!("describe_relation called for a non-relation"),
     };
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT c.oid::bigint AS object_id,
        c.relkind::text AS relation_kind,
        pg_get_userbyid(c.relowner)::text AS owner,
@@ -811,14 +866,15 @@ FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind::text = ANY($3)
 "#,
-    )
-    .bind(schema)
-    .bind(&reference.name)
-    .bind(expected_kinds)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[
+                (&schema, Type::TEXT),
+                (&reference.name, Type::TEXT),
+                (&expected_kinds, Type::TEXT_ARRAY),
+            ],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
     let owner = row.try_get("owner").map_err(read_database_error)?;
     let comment = row.try_get("comment").map_err(read_database_error)?;
 
@@ -894,13 +950,14 @@ fn trim_view_definition(definition: &str) -> String {
         .to_string()
 }
 
-async fn describe_foreign_table(
-    conn: &mut sqlx::PgConnection,
+pub(super) async fn describe_foreign_table(
+    conn: &(impl tokio_postgres::GenericClient + Sync),
     schema: &str,
     table: &str,
 ) -> Result<(String, String), PgObjectError> {
-    let foreign_table = sqlx::query(
-        r#"
+    let foreign_table = conn
+        .query_typed_one(
+            r#"
 SELECT c.oid::bigint AS object_id,
        s.srvname::text AS server,
        f.ftoptions
@@ -910,12 +967,10 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_foreign_server s ON s.oid = f.ftserver
 WHERE n.nspname = $1 AND c.relname = $2
 "#,
-    )
-    .bind(schema)
-    .bind(table)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?;
     let server: String = foreign_table
         .try_get("server")
         .map_err(read_database_error)?;
@@ -925,8 +980,9 @@ WHERE n.nspname = $1 AND c.relname = $2
     let table_options: Option<Vec<String>> = foreign_table
         .try_get("ftoptions")
         .map_err(read_database_error)?;
-    let columns = sqlx::query(
-        r#"
+    let columns = conn
+        .query_typed(
+            r#"
 SELECT a.attname::text AS name,
        format_type(a.atttypid, a.atttypmod)::text AS data_type,
        a.attnotnull,
@@ -949,12 +1005,10 @@ WHERE n.nspname = $1 AND c.relname = $2
   AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum
 "#,
-    )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?;
     let mut definitions = Vec::with_capacity(columns.len());
     for column in columns {
         let name: String = column.try_get("name").map_err(read_database_error)?;
@@ -992,8 +1046,9 @@ ORDER BY a.attnum
         }
         definitions.push(definition);
     }
-    let checks = sqlx::query(
-        r#"
+    let checks = conn
+        .query_typed(
+            r#"
 SELECT constraint_row.conname::text AS name,
        pg_get_constraintdef(constraint_row.oid, true)::text AS definition
 FROM pg_constraint constraint_row
@@ -1001,11 +1056,10 @@ WHERE constraint_row.conrelid = $1::oid
   AND constraint_row.contype = 'c'
 ORDER BY constraint_row.conname
 "#,
-    )
-    .bind(object_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&object_id, Type::INT8)],
+        )
+        .await
+        .map_err(read_database_error)?;
     for check in checks {
         let name: String = check.try_get("name").map_err(read_database_error)?;
         let definition: String = check.try_get("definition").map_err(read_database_error)?;
@@ -1083,12 +1137,13 @@ fn read_string_error(message: String) -> PgObjectError {
 }
 
 async fn describe_sequence(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
     let schema = reference_schema(&reference)?;
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT pg_get_userbyid(c.relowner)::text AS owner,
        obj_description(c.oid, 'pg_class') AS comment,
        s.data_type::text,
@@ -1121,13 +1176,11 @@ LEFT JOIN LATERAL (
 ) owned ON true
 WHERE s.schemaname = $1 AND s.sequencename = $2
 "#,
-    )
-    .bind(schema)
-    .bind(&reference.name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[(&schema, Type::TEXT), (&reference.name, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
 
     let owner = row.try_get("owner").map_err(read_database_error)?;
     let comment = row.try_get("comment").map_err(read_database_error)?;
@@ -1195,7 +1248,7 @@ fn render_sequence_owner(schema: &str, table: &str, column: &str) -> String {
 }
 
 async fn describe_routine(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
     let schema = reference_schema(&reference)?;
@@ -1205,7 +1258,7 @@ async fn describe_routine(
         PgObjectKind::Aggregate => "a",
         _ => unreachable!("describe_routine called for a non-routine"),
     };
-    let row = sqlx::query(
+    let row = conn.query_typed_opt(
         r#"
 SELECT p.oid::bigint AS object_id,
        pg_get_userbyid(p.proowner)::text AS owner,
@@ -1229,15 +1282,7 @@ WHERE n.nspname = $1
   AND p.proname = $2
   AND p.prokind::text = $3
   AND pg_get_function_identity_arguments(p.oid) = $4
-"#,
-    )
-    .bind(schema)
-    .bind(&reference.name)
-    .bind(prokind)
-    .bind(reference.identity_args.as_deref().unwrap_or_default())
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
+"#, &[(&schema,Type::TEXT), (&reference.name,Type::TEXT), (&prokind,Type::TEXT), (&reference.identity_args.as_deref().unwrap_or_default(),Type::TEXT)]).await.map_err(read_database_error)?
     .ok_or_else(|| object_not_found(&reference))?;
     let definition_sql = row.try_get("definition").map_err(read_database_error)?;
     Ok(PgObjectDescription {
@@ -1261,12 +1306,13 @@ WHERE n.nspname = $1
 }
 
 async fn describe_type(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
     let schema = reference_schema(&reference)?;
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT t.oid::bigint AS object_id,
        t.typtype::text AS type_kind,
        pg_get_userbyid(t.typowner)::text AS owner,
@@ -1278,13 +1324,11 @@ WHERE n.nspname = $1 AND t.typname = $2
   AND t.typtype IN ('c', 'e', 'r', 'm')
   AND (t.typtype <> 'c' OR type_relation.relkind = 'c')
 "#,
-    )
-    .bind(schema)
-    .bind(&reference.name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[(&schema, Type::TEXT), (&reference.name, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
     let object_id: i64 = row.try_get("object_id").map_err(read_database_error)?;
     let type_kind: String = row.try_get("type_kind").map_err(read_database_error)?;
     let owner = row.try_get("owner").map_err(read_database_error)?;
@@ -1292,13 +1336,8 @@ WHERE n.nspname = $1 AND t.typname = $2
 
     let (class, enum_labels, attributes, subtype, definition_sql) = match type_kind.as_str() {
         "e" => {
-            let labels = sqlx::query_scalar::<_, String>(
-                "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = $1::oid ORDER BY enumsortorder",
-            )
-            .bind(object_id)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(read_database_error)?;
+            let labels = conn.query_typed(
+                "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = $1::oid ORDER BY enumsortorder", &[(&object_id,Type::INT8)]).await.map_err(read_database_error)?.into_iter().map(|row| row.try_get::<_, String>(0)).collect::<Result<Vec<_>,_>>().map_err(read_database_error)?;
             let definition = format!(
                 "CREATE TYPE {} AS ENUM ({});",
                 qualified(schema, &reference.name),
@@ -1311,8 +1350,9 @@ WHERE n.nspname = $1 AND t.typname = $2
             (PgTypeClass::Enum, Some(labels), None, None, definition)
         }
         "c" => {
-            let rows = sqlx::query(
-                r#"
+            let rows = conn
+                .query_typed(
+                    r#"
 SELECT a.attname::text AS name,
        format_type(a.atttypid, a.atttypmod)::text AS data_type,
        NOT a.attnotnull AS nullable
@@ -1321,11 +1361,10 @@ JOIN pg_attribute a ON a.attrelid = t.typrelid
 WHERE t.oid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
 ORDER BY a.attnum
 "#,
-            )
-            .bind(object_id)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(read_database_error)?;
+                    &[(&object_id, Type::INT8)],
+                )
+                .await
+                .map_err(read_database_error)?;
             let mut values = Vec::with_capacity(rows.len());
             for row in rows {
                 values.push(PgTypeAttribute {
@@ -1398,10 +1437,11 @@ WHERE ($2 = 'r' AND range_type.rngtypid = $1::oid)
    OR {multirange_filter}
 "#
             );
-            let range = sqlx::query(&range_sql)
-                .bind(object_id)
-                .bind(&type_kind)
-                .fetch_one(&mut *conn)
+            let range = conn
+                .query_typed_one(
+                    &range_sql,
+                    &[(&object_id, Type::INT8), (&type_kind, Type::TEXT)],
+                )
                 .await
                 .map_err(read_database_error)?;
             let subtype: String = range.try_get("subtype").map_err(read_database_error)?;
@@ -1432,40 +1472,40 @@ WHERE ($2 = 'r' AND range_type.rngtypid = $1::oid)
                 &mut options,
                 "SUBTYPE_OPCLASS",
                 range
-                    .try_get::<Option<String>, _>("operator_class_schema")
+                    .try_get::<_, Option<String>>("operator_class_schema")
                     .map_err(read_database_error)?,
                 range
-                    .try_get::<Option<String>, _>("operator_class_name")
+                    .try_get::<_, Option<String>>("operator_class_name")
                     .map_err(read_database_error)?,
             );
             push_qualified_range_option(
                 &mut options,
                 "COLLATION",
                 range
-                    .try_get::<Option<String>, _>("collation_schema")
+                    .try_get::<_, Option<String>>("collation_schema")
                     .map_err(read_database_error)?,
                 range
-                    .try_get::<Option<String>, _>("collation_name")
+                    .try_get::<_, Option<String>>("collation_name")
                     .map_err(read_database_error)?,
             );
             push_qualified_range_option(
                 &mut options,
                 "CANONICAL",
                 range
-                    .try_get::<Option<String>, _>("canonical_schema")
+                    .try_get::<_, Option<String>>("canonical_schema")
                     .map_err(read_database_error)?,
                 range
-                    .try_get::<Option<String>, _>("canonical_name")
+                    .try_get::<_, Option<String>>("canonical_name")
                     .map_err(read_database_error)?,
             );
             push_qualified_range_option(
                 &mut options,
                 "SUBTYPE_DIFF",
                 range
-                    .try_get::<Option<String>, _>("subtype_diff_schema")
+                    .try_get::<_, Option<String>>("subtype_diff_schema")
                     .map_err(read_database_error)?,
                 range
-                    .try_get::<Option<String>, _>("subtype_diff_name")
+                    .try_get::<_, Option<String>>("subtype_diff_name")
                     .map_err(read_database_error)?,
             );
             let multirange_identity = multirange_schema
@@ -1511,10 +1551,11 @@ WHERE ($2 = 'r' AND range_type.rngtypid = $1::oid)
     })
 }
 
-async fn server_version_num(conn: &mut sqlx::PgConnection) -> Result<i64, PgObjectError> {
-    sqlx::query_scalar::<_, String>("SELECT current_setting('server_version_num')")
-        .fetch_one(&mut *conn)
+async fn server_version_num(conn: &Transaction<'_>) -> Result<i64, PgObjectError> {
+    conn.query_typed_one("SELECT current_setting('server_version_num')", &[])
         .await
+        .map_err(read_database_error)?
+        .try_get::<_, String>(0)
         .map_err(read_database_error)?
         .parse::<i64>()
         .map_err(|error| PgObjectError::Connection {
@@ -1534,12 +1575,13 @@ fn push_qualified_range_option(
 }
 
 async fn describe_domain(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
     let schema = reference_schema(&reference)?;
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT t.oid::bigint AS object_id,
        pg_get_userbyid(t.typowner)::text AS owner,
        obj_description(t.oid, 'pg_type') AS comment,
@@ -1550,30 +1592,32 @@ FROM pg_type t
 JOIN pg_namespace n ON n.oid = t.typnamespace
 WHERE n.nspname = $1 AND t.typname = $2 AND t.typtype = 'd'
 "#,
-    )
-    .bind(schema)
-    .bind(&reference.name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[(&schema, Type::TEXT), (&reference.name, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
     let object_id: i64 = row.try_get("object_id").map_err(read_database_error)?;
     let base_type: String = row.try_get("base_type").map_err(read_database_error)?;
     let not_null: bool = row.try_get("not_null").map_err(read_database_error)?;
     let default_value: Option<String> =
         row.try_get("default_value").map_err(read_database_error)?;
-    let checks = sqlx::query_scalar::<_, String>(
-        r#"
+    let checks = conn
+        .query_typed(
+            r#"
 SELECT pg_get_constraintdef(c.oid, true)::text
 FROM pg_constraint c
 WHERE c.contypid = $1::oid
 ORDER BY c.conname
 "#,
-    )
-    .bind(object_id)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[(&object_id, Type::INT8)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .into_iter()
+        .map(|row| row.try_get::<_, String>(0))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(read_database_error)?;
     let mut definition = format!(
         "CREATE DOMAIN {} AS {}",
         qualified(schema, &reference.name),
@@ -1604,11 +1648,12 @@ ORDER BY c.conname
 }
 
 async fn describe_extension(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: PgObjectRef,
 ) -> Result<PgObjectDescription, PgObjectError> {
-    let row = sqlx::query(
-        r#"
+    let row = conn
+        .query_typed_opt(
+            r#"
 SELECT pg_get_userbyid(e.extowner)::text AS owner,
        obj_description(e.oid, 'pg_extension') AS comment,
        e.extversion::text AS version,
@@ -1617,12 +1662,11 @@ FROM pg_extension e
 JOIN pg_namespace n ON n.oid = e.extnamespace
 WHERE e.extname = $1
 "#,
-    )
-    .bind(&reference.name)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(read_database_error)?
-    .ok_or_else(|| object_not_found(&reference))?;
+            &[(&reference.name, Type::TEXT)],
+        )
+        .await
+        .map_err(read_database_error)?
+        .ok_or_else(|| object_not_found(&reference))?;
     let version: String = row.try_get("version").map_err(read_database_error)?;
     let schema: String = row.try_get("schema_name").map_err(read_database_error)?;
     Ok(PgObjectDescription {
@@ -1721,7 +1765,7 @@ LIMIT $7
 "#;
 
 async fn load_drop_candidates(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     frontier: &[DropAddress],
     visited: &BTreeSet<DropAddress>,
     limit: usize,
@@ -1741,28 +1785,34 @@ async fn load_drop_candidates(
         .map(|item| item.object_id)
         .collect::<Vec<_>>();
     let visited_sub = visited.iter().map(|item| item.sub_id).collect::<Vec<_>>();
-    let rows = sqlx::query_as::<_, (i64, i64, i64, bool)>(DROP_CANDIDATES_SQL)
-        .bind(frontier_class)
-        .bind(frontier_object)
-        .bind(frontier_sub)
-        .bind(visited_class)
-        .bind(visited_object)
-        .bind(visited_sub)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&mut *conn)
+    let rows = conn
+        .query_typed(
+            DROP_CANDIDATES_SQL,
+            &[
+                (&frontier_class, Type::INT8_ARRAY),
+                (&frontier_object, Type::INT8_ARRAY),
+                (&frontier_sub, Type::INT8_ARRAY),
+                (&visited_class, Type::INT8_ARRAY),
+                (&visited_object, Type::INT8_ARRAY),
+                (&visited_sub, Type::INT8_ARRAY),
+                (&i64::try_from(limit).unwrap_or(i64::MAX), Type::INT8),
+            ],
+        )
         .await
         .map_err(read_database_error)?;
-    Ok(rows
-        .into_iter()
-        .map(|(class_id, object_id, sub_id, reported)| DropCandidate {
-            address: DropAddress {
-                class_id,
-                object_id,
-                sub_id,
-            },
-            reported,
+    rows.into_iter()
+        .map(|row| {
+            Ok(DropCandidate {
+                address: DropAddress {
+                    class_id: row.try_get(0)?,
+                    object_id: row.try_get(1)?,
+                    sub_id: row.try_get(2)?,
+                },
+                reported: row.try_get(3)?,
+            })
         })
-        .collect())
+        .collect::<Result<_, tokio_postgres::Error>>()
+        .map_err(read_database_error)
 }
 
 pub(crate) async fn load_pg_drop_impact(
@@ -1771,21 +1821,20 @@ pub(crate) async fn load_pg_drop_impact(
 ) -> Result<PgDropImpact, PgObjectError> {
     ensure_postgres(connection)?;
     validate_read_reference(&reference)?;
-    let mut conn = super::connect(connection)
+    let mut session = super::query::session(connection)
         .await
-        .map_err(|message| PgObjectError::Connection { message })?;
-    let mut transaction = conn.begin().await.map_err(read_database_error)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *transaction)
+        .map_err(connection_error)?;
+    let conn = super::query::snapshot(&mut session)
         .await
-        .map_err(read_database_error)?;
-    let result = load_pg_drop_impact_snapshot(&mut transaction, &reference).await?;
-    transaction.commit().await.map_err(read_database_error)?;
+        .map_err(read_string_error)?;
+    let result = load_pg_drop_impact_snapshot(&conn, &reference).await?;
+    conn.commit().await.map_err(read_database_error)?;
+    session.close().await;
     Ok(result)
 }
 
 async fn load_pg_drop_impact_snapshot(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: &PgObjectRef,
 ) -> Result<PgDropImpact, PgObjectError> {
     let (class_id, object_id) = resolve_object_address(conn, reference).await?;
@@ -1856,8 +1905,9 @@ async fn load_pg_drop_impact_snapshot(
         .iter()
         .map(|(_, depth)| i64::from(*depth))
         .collect::<Vec<_>>();
-    let rows = sqlx::query(
-        r#"
+    let rows = conn
+        .query_typed(
+            r#"
 WITH addresses(class_id, object_id, sub_id, depth) AS MATERIALIZED (
   SELECT * FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[])
 ),
@@ -1882,14 +1932,15 @@ FROM identified
 ORDER BY depth, identity COLLATE "C"
 LIMIT 201
 "#,
-    )
-    .bind(classes)
-    .bind(objects)
-    .bind(sub_ids)
-    .bind(depths)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(read_database_error)?;
+            &[
+                (&classes, Type::INT8_ARRAY),
+                (&objects, Type::INT8_ARRAY),
+                (&sub_ids, Type::INT8_ARRAY),
+                (&depths, Type::INT8_ARRAY),
+            ],
+        )
+        .await
+        .map_err(read_database_error)?;
 
     truncated |= rows.len() > DROP_IMPACT_RESULT_CAP;
     let dependents = rows
@@ -1911,16 +1962,14 @@ LIMIT 201
 }
 
 async fn resolve_object_address(
-    conn: &mut sqlx::PgConnection,
+    conn: &Transaction<'_>,
     reference: &PgObjectRef,
 ) -> Result<(i64, i64), PgObjectError> {
     let schema = reference.schema.as_deref();
-    let query = match reference.kind {
+    let row = match reference.kind {
         PgObjectKind::Schema => {
-            sqlx::query_as::<_, (i64, i64)>(
-                "SELECT 'pg_namespace'::regclass::oid::bigint, oid::bigint FROM pg_namespace WHERE nspname = $1",
-            )
-            .bind(&reference.name)
+            conn.query_typed_opt(
+                "SELECT 'pg_namespace'::regclass::oid::bigint, oid::bigint FROM pg_namespace WHERE nspname = $1", &[(&reference.name,Type::TEXT)]).await
         }
         PgObjectKind::Table
         | PgObjectKind::View
@@ -1935,17 +1984,13 @@ async fn resolve_object_address(
                 PgObjectKind::Sequence => vec!["S"],
                 _ => unreachable!(),
             };
-            sqlx::query_as::<_, (i64, i64)>(
+            conn.query_typed_opt(
                 r#"
 SELECT 'pg_class'::regclass::oid::bigint, c.oid::bigint
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind::text = ANY($3)
-"#,
-            )
-            .bind(schema.unwrap_or_default())
-            .bind(&reference.name)
-            .bind(relkinds)
+"#, &[(&schema.unwrap_or_default(),Type::TEXT), (&reference.name,Type::TEXT), (&relkinds,Type::TEXT_ARRAY)]).await
         }
         PgObjectKind::Function | PgObjectKind::Procedure | PgObjectKind::Aggregate => {
             let prokind = match reference.kind {
@@ -1954,19 +1999,14 @@ WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind::text = ANY($3)
                 PgObjectKind::Aggregate => "a",
                 _ => unreachable!(),
             };
-            sqlx::query_as::<_, (i64, i64)>(
+            conn.query_typed_opt(
                 r#"
 SELECT 'pg_proc'::regclass::oid::bigint, p.oid::bigint
 FROM pg_proc p
 JOIN pg_namespace n ON n.oid = p.pronamespace
 WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind::text = $3
   AND pg_get_function_identity_arguments(p.oid) = $4
-"#,
-            )
-            .bind(schema.unwrap_or_default())
-            .bind(&reference.name)
-            .bind(prokind)
-            .bind(reference.identity_args.as_deref().unwrap_or_default())
+"#, &[(&schema.unwrap_or_default(),Type::TEXT), (&reference.name,Type::TEXT), (&prokind,Type::TEXT), (&reference.identity_args.as_deref().unwrap_or_default(),Type::TEXT)]).await
         }
         PgObjectKind::Type | PgObjectKind::Domain => {
             let kinds: Vec<&str> = if reference.kind == PgObjectKind::Domain {
@@ -1974,7 +2014,7 @@ WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind::text = $3
             } else {
                 vec!["c", "e", "r", "m"]
             };
-            sqlx::query_as::<_, (i64, i64)>(
+            conn.query_typed_opt(
                 r#"
 SELECT 'pg_type'::regclass::oid::bigint, t.oid::bigint
 FROM pg_type t
@@ -1982,22 +2022,15 @@ JOIN pg_namespace n ON n.oid = t.typnamespace
 LEFT JOIN pg_class type_relation ON type_relation.oid = t.typrelid
 WHERE n.nspname = $1 AND t.typname = $2 AND t.typtype::text = ANY($3)
   AND (t.typtype <> 'c' OR type_relation.relkind = 'c')
-"#,
-            )
-            .bind(schema.unwrap_or_default())
-            .bind(&reference.name)
-            .bind(kinds)
+"#, &[(&schema.unwrap_or_default(),Type::TEXT), (&reference.name,Type::TEXT), (&kinds,Type::TEXT_ARRAY)]).await
         }
-        PgObjectKind::Extension => sqlx::query_as::<_, (i64, i64)>(
-            "SELECT 'pg_extension'::regclass::oid::bigint, oid::bigint FROM pg_extension WHERE extname = $1",
-        )
-        .bind(&reference.name),
-    };
-    query
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(read_database_error)?
-        .ok_or_else(|| object_not_found(reference))
+        PgObjectKind::Extension => conn.query_typed_opt(
+            "SELECT 'pg_extension'::regclass::oid::bigint, oid::bigint FROM pg_extension WHERE extname = $1", &[(&reference.name,Type::TEXT)]).await,
+    }.map_err(read_database_error)?.ok_or_else(|| object_not_found(reference))?;
+    Ok((
+        row.try_get(0).map_err(read_database_error)?,
+        row.try_get(1).map_err(read_database_error)?,
+    ))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]

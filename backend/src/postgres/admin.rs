@@ -59,8 +59,10 @@ pub async fn load_relation_stats(
 ) -> Result<Vec<crate::RelationInfo>, String> {
     let conn = session(connection).await?;
 
-    let rows = conn.client.query_typed(
-        r#"
+    let rows = conn
+        .client
+        .query_typed(
+            r#"
         SELECT
             n.nspname AS schema,
             c.relname AS name,
@@ -89,14 +91,13 @@ pub async fn load_relation_stats(
           AND n.nspname NOT LIKE 'pg_toast%'
         ORDER BY n.nspname, c.relname
         "#,
-        &[],
-    )
-    .await
-    .map_err(database_error)?;
+            &[],
+        )
+        .await
+        .map_err(database_error)?;
 
     conn.close().await;
-    rows
-        .into_iter()
+    rows.into_iter()
         .map(|row| {
             Ok(crate::RelationInfo {
                 schema: field(&row, "schema")?,
@@ -114,8 +115,10 @@ pub async fn load_server_details(
 ) -> Result<crate::ServerDetails, String> {
     let conn = session(connection).await?;
 
-    let summary = conn.client.query_typed_one(
-        r#"
+    let summary = conn
+        .client
+        .query_typed_one(
+            r#"
         SELECT
             pg_catalog.version() AS server_version,
             pg_catalog.current_setting('server_encoding') AS encoding,
@@ -124,10 +127,10 @@ pub async fn load_server_details(
         FROM pg_catalog.pg_database d
         WHERE d.datname = pg_catalog.current_database()
         "#,
-        &[],
-    )
-    .await
-    .map_err(database_error)?;
+            &[],
+        )
+        .await
+        .map_err(database_error)?;
 
     let settings_rows = conn.client.query_typed(
         r#"
@@ -140,8 +143,10 @@ pub async fn load_server_details(
     .await
     .map_err(database_error)?;
 
-    let extension_rows = conn.client.query_typed(
-        r#"
+    let extension_rows = conn
+        .client
+        .query_typed(
+            r#"
         SELECT
             e.extname AS name,
             e.extversion AS version,
@@ -151,10 +156,10 @@ pub async fn load_server_details(
         JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
         ORDER BY e.extname
         "#,
-        &[],
-    )
-    .await
-    .map_err(database_error)?;
+            &[],
+        )
+        .await
+        .map_err(database_error)?;
 
     conn.close().await;
     let settings = settings_rows
@@ -197,8 +202,10 @@ pub async fn load_server_details(
 
 pub async fn load_admin_snapshot(connection: &StoredConnection) -> Result<PgAdminSnapshot, String> {
     let conn = session(connection).await?;
-    let session_rows = conn.client.query_typed(
-        r#"
+    let session_rows = conn
+        .client
+        .query_typed(
+            r#"
         SELECT pid, COALESCE(usename::text, '') AS usename, datname,
                COALESCE(application_name, '') AS application_name, client_addr::text, state,
                wait_event_type, wait_event,
@@ -209,10 +216,10 @@ pub async fn load_admin_snapshot(connection: &StoredConnection) -> Result<PgAdmi
         WHERE datname = pg_catalog.current_database() OR datname IS NULL
         ORDER BY state NULLS LAST, query_start NULLS LAST
         "#,
-        &[],
-    )
-    .await
-    .map_err(database_error)?;
+            &[],
+        )
+        .await
+        .map_err(database_error)?;
     let sessions = session_rows
         .into_iter()
         .map(|row| {
@@ -315,7 +322,10 @@ pub async fn cancel_backend(
     let conn = session(connection).await?;
     let row = conn
         .client
-        .query_typed_one("SELECT pg_catalog.pg_cancel_backend($1) AS ok", &[(&pid, Type::INT4)])
+        .query_typed_one(
+            "SELECT pg_catalog.pg_cancel_backend($1) AS ok",
+            &[(&pid, Type::INT4)],
+        )
         .await
         .map_err(database_error)?;
     conn.close().await;
@@ -330,7 +340,10 @@ pub async fn terminate_backend(
     let conn = write_session(connection).await?;
     let row = conn
         .client
-        .query_typed_one("SELECT pg_catalog.pg_terminate_backend($1) AS ok", &[(&pid, Type::INT4)])
+        .query_typed_one(
+            "SELECT pg_catalog.pg_terminate_backend($1) AS ok",
+            &[(&pid, Type::INT4)],
+        )
         .await
         .map_err(database_error)?;
     conn.close().await;
@@ -353,7 +366,10 @@ pub async fn run_maintenance(
     };
     let conn = write_session(connection).await?;
     let start = Instant::now();
-    conn.client.batch_execute(&sql).await.map_err(database_error)?;
+    conn.client
+        .batch_execute(&sql)
+        .await
+        .map_err(database_error)?;
     let runtime_ms = start.elapsed().as_millis() as u64;
     conn.close().await;
     Ok(ExecuteDdlResult { runtime_ms })

@@ -234,6 +234,12 @@ impl Drop for DriverTask {
 }
 
 impl DedicatedConnection {
+    /// Transaction builders require an exclusive handle. A shared query
+    /// session must never start an unrelated transaction on the same client.
+    pub(crate) fn client_mut(&mut self) -> Result<&mut Client, String> {
+        Arc::get_mut(&mut self.client).ok_or_else(|| "PostgreSQL session is in use".into())
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.client.is_closed()
     }

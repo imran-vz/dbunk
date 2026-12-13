@@ -15,8 +15,9 @@ pub async fn fetch_table_schema_relationships(
     let mut connection = session(connection).await?;
     let tx = snapshot(&mut connection).await?;
     let client = tx.client();
-    let foreign_keys = client.query_typed(
-        r#"
+    let foreign_keys = client
+        .query_typed(
+            r#"
         WITH focus AS (
           SELECT c.oid
           FROM pg_class c
@@ -63,10 +64,10 @@ pub async fn fetch_table_schema_relationships(
           )
         ORDER BY nsp.nspname, cls.relname, con.conname
         "#,
-        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-    )
-    .await
-    .map_err(database_error)?;
+            &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+        )
+        .await
+        .map_err(database_error)?;
 
     // The focus and the endpoints of its incoming and outgoing keys are
     // exactly the nodes of this map.
@@ -76,7 +77,9 @@ pub async fn fetch_table_schema_relationships(
         tables.insert((field(row, "to_schema")?, field(row, "to_table")?));
     }
     let columns = involved(
-        client, schema, table,
+        client,
+        schema,
+        table,
         r#"
         SELECT n.nspname::text AS schema_name,
                cls.relname::text AS table_name,
@@ -109,7 +112,9 @@ pub async fn fetch_table_schema_relationships(
     )
     .await?;
     let unique_indexes = involved(
-        client, schema, table,
+        client,
+        schema,
+        table,
         r#"
         SELECT n.nspname::text AS schema_name,
                cls.relname::text AS table_name,
@@ -133,7 +138,9 @@ pub async fn fetch_table_schema_relationships(
     )
     .await?;
     let triggers = involved(
-        client, schema, table,
+        client,
+        schema,
+        table,
         r#"
         SELECT n.nspname::text AS schema_name,
                cls.relname::text AS table_name,
@@ -204,7 +211,8 @@ async fn involved(
         )
     "#;
     let sql = format!("{INVOLVED}{select}");
-    client.query_typed(&sql, &[(&schema, Type::TEXT), (&table, Type::TEXT)])
+    client
+        .query_typed(&sql, &[(&schema, Type::TEXT), (&table, Type::TEXT)])
         .await
         .map_err(database_error)
 }

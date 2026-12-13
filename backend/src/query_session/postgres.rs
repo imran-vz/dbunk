@@ -247,7 +247,7 @@ const PARAMETERS_RETURN_ROWS: &str = "parametersReturnRows";
 
 /// A value sent in text format; the server infers its type from context.
 /// `Debug` never prints it, because the driver logs parameters at Debug.
-struct TextParameter<'a>(&'a Option<String>);
+pub(crate) struct TextParameter<'a>(pub(crate) &'a Option<String>);
 
 impl fmt::Debug for TextParameter<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
