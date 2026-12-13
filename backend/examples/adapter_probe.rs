@@ -572,9 +572,9 @@ async fn main() -> Result<(), String> {
         | "mariadb-sjis" => {
             json!({"engine":"MySQL","database":"dbunk","ssl":kind=="mysql-tls","options":{"mysqlTls":if kind=="mysql-tls" {"required"} else {"disabled"}}})
         }
-        "redis" | "redis8" | "redis-unix" | "redis-json" | "redis-tls" | "redis-cluster"
-        | "sentinel" => {
-            json!({"engine":"Redis","user":"","dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":kind!="redis-unix","redisCluster":kind=="redis-cluster"}})
+        "redis" | "redis-watch" | "redis8-watch" | "redis8" | "redis-unix" | "redis-json"
+        | "redis-tls" | "redis-cluster" | "sentinel" => {
+            json!({"engine":"Redis","user":if kind.ends_with("-watch") {"watcher"} else {""},"dbNumber":0,"useTls":kind=="redis-tls","verifyTlsCert":true,"options":{"redisResp3":!matches!(kind.as_str(),"redis-unix"|"redis8-watch"),"redisCluster":kind=="redis-cluster"}})
         }
         "clickhouse"
         | "clickhouse-tcp"
@@ -1165,6 +1165,12 @@ async fn main() -> Result<(), String> {
             }
             exercise_grid(Grid::Mysql(&session), "dbunk", &table).await?;
             if matches!(kind.as_str(), "mysql" | "mariadb") {
+                conflict_on_last_page(
+                    grid_changes::Driver::MySql(session.clone(), session.data_epoch()),
+                    "dbunk",
+                    &table,
+                )?;
+                assert_eq!(Grid::Mysql(&session).export("dbunk", &table)?.rows, 1001);
                 import_generated(
                     grid_changes::Driver::MySql(session.clone(), session.data_epoch()),
                     "dbunk",
@@ -1539,6 +1545,17 @@ async fn main() -> Result<(), String> {
                 assert_eq!(json(1), serde_json::json!({"x":[1,2]}));
                 assert_eq!(row[2].as_deref(), Some("2025-02-03T01:02:03.123456+00:00"));
                 assert_eq!(json(3), serde_json::json!({"items":[{"k":1},{"k":2}]}));
+                for (query, expected) in [
+                    ("SELECT quantileExactInclusiveState(0.5)(toUInt16(number)),quantileExactExclusiveState(0.5)(toUInt16(number)),quantileTimingState(0.5)(toUInt16(number)),quantileTimingWeightedState(0.5)(toUInt16(42),toUInt64(50)),toUInt16(9876) FROM numbers(4)",
+                      json!([{"samples":[0,1,2,3]},{"samples":[0,1,2,3]},{"samples":[0,1,2,3]},{"count":200,"buckets":[[42,200]],"overflow":0},9876])),
+                    ("SELECT quantileTimingState(0.5)(toUInt32(1026 + number%2)),toUInt8(7) FROM numbers(12000)",json!([{"count":12000,"buckets":[[1024,12000]],"overflow":0},7])),
+                    ("SELECT quantileExactWeightedState(0.5)(toUInt16(42),toUInt16(number+1)),quantileBFloat16State(0.5)(toFloat32(1.5)),sumArrayState([number,number+1]),sumForEachState([number,number+1]),toUInt8(7) FROM numbers(4)",json!([{"weightedSamples":[[42,10]]},{"weightedSamples":[[1.5,4]]},{"sum":16},{"forEach":[{"sum":6},{"sum":10}]},7])),
+                    ("SELECT histogramState(3)(number),toUInt8(7) FROM numbers(3)",json!([{"lower":0,"upper":2,"points":[[0,1],[1,1],[2,1]]},7]))
+                ] {
+                    let ClickHouseQueryOutcome::Rows(values) = session.query(query,true,&id()).await.map_err(|e|format!("{query}: {}",e.message))? else {return Err("Missing aggregate results".into())};
+                    let cells = values.rows[0].iter().map(|v|serde_json::from_str::<serde_json::Value>(v.as_deref().unwrap()).unwrap()).collect();
+                    assert_eq!(serde_json::Value::Array(cells), expected,"{query}");
+                }
                 let ClickHouseQueryOutcome::Rows(states) = session.query(
                     "SELECT countState(), sumState(toInt32(number)-2), avgState(number), minState(toString(number)), maxState(number), groupArrayState(number), sumSimpleState(number), toUInt8(77) FROM numbers(3)",
                     true,&id()
@@ -2184,9 +2201,10 @@ async fn main() -> Result<(), String> {
                 "SQL Server"
             };
             if kind == "cassandra" {
+                exercise_partition_batch(&session).await?;
                 for ddl in [
                     "CREATE KEYSPACE dbunk_target WITH replication = {'class':'SimpleStrategy','replication_factor':1}",
-                    "CREATE TABLE dbunk.events (tenant int, seq int, note text STATIC, payload text, PRIMARY KEY(tenant,seq))",
+                    "CREATE TABLE dbunk.events (tenant int, seq int, note text STATIC, payload text, points map<text,frozen<list<int>>>, coords tuple<int,text>, embedding vector<float,3>, PRIMARY KEY(tenant,seq))",
                     "CREATE CUSTOM INDEX ix_payload ON dbunk.events(payload) USING 'StorageAttachedIndex'",
                     "CREATE TABLE dbunk_target.events (tenant int, seq int, payload text, PRIMARY KEY(tenant,seq))"
                 ] {
@@ -2201,7 +2219,11 @@ async fn main() -> Result<(), String> {
                 .migration
                 .ok_or("No Cassandra static column or index preview")?;
                 assert!(
-                    preview.contains("text STATIC") && preview.contains("StorageAttachedIndex"),
+                    preview.contains("text STATIC")
+                        && preview.contains("StorageAttachedIndex")
+                        && ["points", "coords", "embedding"]
+                            .iter()
+                            .all(|c| preview.contains(c)),
                     "{preview}"
                 );
                 for statement in preview.lines() {
@@ -2342,15 +2364,32 @@ async fn main() -> Result<(), String> {
             let file = stream_fixture(false, |sink| session.export_table(db, table, sink))?;
             assert_eq!(file.rows, 3);
             if matches!(kind.as_str(), "cassandra" | "sqlserver") {
+                let rows = if kind == "sqlserver" {
+                    conflict_on_last_page(
+                        grid_changes::Driver::Remote(
+                            session.clone(),
+                            session.data_epoch().unwrap(),
+                        ),
+                        db,
+                        table,
+                    )?;
+                    assert_eq!(
+                        stream_fixture(false, |sink| session.export_table(db, table, sink))?.rows,
+                        3
+                    );
+                    1001
+                } else {
+                    11
+                };
                 import_generated(
                     grid_changes::Driver::Remote(session.clone(), session.data_epoch().unwrap()),
                     db,
                     table,
-                    11,
+                    rows,
                 )?;
                 assert_eq!(
                     stream_fixture(false, |sink| session.export_table(db, table, sink))?.rows,
-                    14
+                    rows as u64 + 3
                 );
             }
             if engine == "Cassandra" {
@@ -2436,7 +2475,9 @@ async fn main() -> Result<(), String> {
                     ddl.contains("ix_hash")
                         && ddl.contains("score")
                         && ddl.contains("DEFAULT 7")
-                        && ddl.contains("tags"),
+                        && ddl.contains("tags")
+                        && ddl.contains("due")
+                        && ddl.contains("flags"),
                     "{ddl}"
                 );
                 assert!(ddl.contains("pg_catalog.text") && ddl.contains("shape_target"));
@@ -2753,6 +2794,54 @@ fn verify_file_import(
     Ok(())
 }
 
+fn conflict_on_last_page(
+    driver: grid_changes::Driver,
+    namespace: &str,
+    table: &str,
+) -> Result<(), String> {
+    let tds = matches!(&driver, grid_changes::Driver::Remote(..));
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = root.path().join("rollback.csv");
+    let mut body = String::from("id,label\n");
+    for key in 100_000..101_000 {
+        body.push_str(&format!("{key},first\n"));
+    }
+    body.push_str("100000,duplicate\n");
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    tokio::task::block_in_place(|| {
+        let cancel = result_files::Cancellation::default();
+        let review = grid_changes::FileImport::review(
+            driver,
+            namespace.into(),
+            table.into(),
+            &path,
+            false,
+            "",
+            &cancel,
+        )?;
+        assert!(review.atomic());
+        assert_eq!(review.batches(), 2);
+        if tds {
+            let first = review.page(0)?.sql;
+            let last = review.page(1)?.sql;
+            assert!(first.contains("BEGIN TRANSACTION") && !first.contains("COMMIT TRANSACTION"));
+            assert!(last.contains("COMMIT TRANSACTION") && !last.contains("BEGIN TRANSACTION"));
+        }
+        let outcome =
+            review.apply_with_progress(&cancel, |_| panic!("Published rows before COMMIT"))?;
+        assert!(
+            outcome.applied == 0
+                && !outcome.uncertain
+                && outcome
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.contains("rolled back")),
+            "{outcome:?}"
+        );
+        Ok(())
+    })
+}
+
 fn import_generated(
     driver: grid_changes::Driver,
     namespace: &str,
@@ -2928,6 +3017,21 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         };
         let (first, stale) = (review()?, review()?);
+        if kind.ends_with("-watch") && args[0] == b"SADD" {
+            assert!(session.apply_entry(first).await.is_err());
+            assert_eq!(
+                session
+                    .inspect_bytes(0, binary)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .entry(0)
+                    .unwrap()
+                    .1,
+                original
+            );
+            run(session, &[b"DEL", binary]).await?;
+            continue;
+        }
         assert!(first.command().contains(r#""item:\xff\x00""#));
         session
             .apply_entry(first)
@@ -3109,7 +3213,7 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
             run(session, &[b"DEL", binary]).await?;
         }
     }
-    if matches!(kind, "redis-json" | "redis8") {
+    if matches!(kind, "redis-json" | "redis8" | "redis8-watch") {
         run(session, &[b"HSET", binary, b"f", b"protected"]).await?;
         let saved = session
             .inspect_bytes(0, binary)
@@ -3145,7 +3249,7 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
         };
         let before = get_expiry(deadline().await)?;
         let result = session.apply_entry(review).await;
-        let expected = if kind == "redis8" {
+        let expected = if kind.starts_with("redis8") {
             result.map_err(|e| e.to_string())?;
             "overwrite"
         } else {
@@ -3160,6 +3264,35 @@ async fn binary_keys(session: &RedisSession, kind: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         assert_eq!(check.entry(0).unwrap().1, expected);
         assert_eq!(get_expiry(deadline().await)?, before);
+        run(session, &[b"DEL", binary]).await?;
+    }
+    if kind.ends_with("-watch") {
+        run(session, &[b"XADD", binary, b"*", b"k", b"before"]).await?;
+        let stream = session
+            .inspect_bytes(0, binary)
+            .await
+            .map_err(|e| e.to_string())?;
+        let review =
+            || session.review_module(&stream, r#"[["field","x"],["field","y"]]"#.into(), None);
+        let first = review().await.map_err(|e| e.to_string())?;
+        let stale = review().await.map_err(|e| e.to_string())?;
+        assert!(session
+            .apply_module_with_id(first)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some());
+        assert!(matches!(
+            session.apply_module(stale).await,
+            Err(RedisSessionError::Failed(_))
+        ));
+        assert_eq!(
+            session
+                .inspect_bytes(0, binary)
+                .await
+                .map_err(|e| e.to_string())?
+                .length,
+            Some(2)
+        );
         run(session, &[b"DEL", binary]).await?;
     }
     if kind == "redis-json" {
@@ -3694,6 +3827,47 @@ fn stream_fixture<F: std::future::Future<Output = Result<(), String>>>(
         }
     }
     Ok(file)
+}
+
+async fn exercise_partition_batch(session: &RemoteSession) -> Result<(), String> {
+    remote_ddl(session, "CREATE TABLE dbunk.partition_edits(tenant text, bucket int, id int, label text, PRIMARY KEY ((tenant,bucket),id))").await?;
+    let review = |ids: &[i32]| {
+        session.review_rows(RowsChange {
+            epoch: session.data_epoch().unwrap(),
+            database: "dbunk".into(),
+            table: "partition_edits".into(),
+            columns: ["id", "tenant", "label", "bucket"]
+                .map(str::to_string)
+                .to_vec(),
+            rows: ids
+                .iter()
+                .map(|id| {
+                    vec![
+                        Some(id.to_string()),
+                        Some("west".into()),
+                        Some("same;value".into()),
+                        Some("7".into()),
+                    ]
+                })
+                .collect(),
+            action: RowsAction::Insert,
+        })
+    };
+    let initial = review(&[1, 2, 3]).await?;
+    assert!(initial.partition_batch());
+    let result = session.apply_rows(initial, &id()).await?;
+    assert_eq!(result.applied, 3, "{result:?}");
+    let conflict = review(&[4, 1, 2, 3]).await?;
+    let result = session.apply_rows(conflict, &id()).await?;
+    assert!(
+        result.applied == 0 && !result.uncertain && result.error.is_some(),
+        "{result:?}"
+    );
+    let page = session
+        .browse("dbunk", "partition_edits", None, 0, 10, &id())
+        .await?;
+    assert_eq!(page.rows.len(), 3);
+    Ok(())
 }
 
 async fn exercise_collections(session: &RemoteSession) -> Result<(), String> {

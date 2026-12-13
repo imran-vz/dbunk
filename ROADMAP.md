@@ -12,8 +12,8 @@ All six network engines support TLS version bounds. Connection options include P
 
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.
 - PostgreSQL catalog, admin, DDL, copy and edit helpers now use the dedicated driver. A transaction pooler cannot carry session-specific settings between transactions. Debugging requires a session-bound connection and access to the installed pldbgapi extension. MySQL uses UTF-8 on the wire even for legacy expression settings. Some authentication plugins require a different driver.
-- Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. SQL Server rolls back an entire reviewed batch on conflict. Larger imports still commit by batch. Cassandra commits by row.
-- SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse can finalize or hex-encode opaque aggregate columns for browsing and export. Editor queries still need explicit conversion of unsupported states. Redis module edits depend on scripting permissions. See the [connection guide](docs/CONNECTIONS.md) for details.
+- Migration suggestions leave destructive, ambiguous and unsupported expressions for manual review. SQLite, InnoDB and SQL Server roll back a reviewed file on conflict. ClickHouse can commit earlier batches. Cassandra uses conditional batches for small single-partition changes and separate statements for other writes.
+- SQLite attachments with nonstandard page formats use read-only snapshots. ClickHouse can finalize or hex-encode opaque aggregate columns for browsing and export. Editor queries still need explicit conversion of unsupported states. Redis set replacements and module edits depend on scripting permissions. Strings, hashes, lists and sorted-set scores also support WATCH. See the [connection guide](docs/CONNECTIONS.md) for details.
 
 ## Historical PostgreSQL baseline
 

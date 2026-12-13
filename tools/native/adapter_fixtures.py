@@ -65,8 +65,8 @@ CASES = {
     ),
     "cassandra-tls": ("cassandra:5.0", [9042], ["cassandra-tls"]),
     "sentinel": ("redis:7-alpine", [26379], ["sentinel"]),
-    "redis": ("redis:7-alpine", [6379], ["redis", "redis-unix"]),
-    "redis8": ("redis:8-alpine", [6379], ["redis8"]),
+    "redis": ("redis:7-alpine", [6379], ["redis", "redis-unix", "redis-watch"]),
+    "redis8": ("redis:8-alpine", [6379], ["redis8", "redis8-watch"]),
     "redis-json": ("redis/redis-stack-server:7.4.0-v8", [6379], ["redis-json"]),
     "redis-tls": ("redis:7-alpine", [6379], ["redis-tls"]),
     "redis-multi": ("redis:7-alpine", [], ["redis-cluster"]),
@@ -684,7 +684,7 @@ client_encryption_options:
                     "-v",
                     "ON_ERROR_STOP=1",
                     "-c",
-                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,4),label text,score integer DEFAULT 7,tags text[]); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0 AND id < 100); "
+                    "CREATE TABLE public.shape_source(id int PRIMARY KEY,amount numeric(18,4),label text,score integer DEFAULT 7,tags text[],due date DEFAULT '2024-02-29',flags jsonb DEFAULT '{}'::jsonb); CREATE INDEX ix_hash ON public.shape_source USING hash (id); CREATE TABLE public.shape_target(id int PRIMARY KEY,amount numeric(10,2)); CREATE INDEX ix_amount ON public.shape_source(amount DESC); ALTER TABLE public.shape_source ADD CONSTRAINT qty_ok CHECK (id >= 0 AND id < 100); "
                     "CREATE TABLE public.stream_source AS SELECT id, CASE WHEN id % 2 = 0 THEN '雪' END AS label FROM generate_series(1,50001) AS id; "
                     "CREATE TABLE public.stream_target(id int PRIMARY KEY, label text); "
                     "CREATE TABLE public.stream_copy(id int PRIMARY KEY, label text); "
@@ -805,6 +805,11 @@ client_encryption_options:
                 env["DBUNK_REDIS_PEERS"] = ",".join(
                     f"127.0.0.1:{port}=127.0.0.1:{published}"
                     for port, published in zip(ports[1:], mapped[1:], strict=True)
+                )
+            if kind in ("redis", "redis8"):
+                docker(
+                    "exec", container, "sh", "-ec",
+                    'redis-cli ACL SETUSER watcher on ">$REDISCLI_AUTH" "~*" "+@all" -eval -eval_ro',
                 )
             if kind == "redis-cluster":
                 announced = reserved_port()
