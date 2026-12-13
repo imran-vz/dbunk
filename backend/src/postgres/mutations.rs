@@ -1,15 +1,18 @@
 //! Cell edits, row inserts, row deletes, and bulk imports.
 
+use std::io::Cursor;
 use std::time::Instant;
 
-use sqlx::Acquire;
+use futures_util::SinkExt;
+use tokio_postgres::Transaction;
 
 use crate::{
     quote_double, CellEdit, CellEditKeyValue, CommitCellEditsResult, DeleteRowsResult,
     ImportRowsResult, InsertRowResult, StoredConnection,
 };
 
-use super::connect;
+use super::query::{database_error, write_session};
+use crate::query_session::postgres::TextParameter;
 
 // ---------------------------------------------------------------------------
 // Pure SQL builders
@@ -77,61 +80,83 @@ fn build_insert(
     (sql, params)
 }
 
+/// Keep the same batch bound for both imported and generated rows. PostgreSQL
+/// encodes the number of bind parameters in two bytes.
+pub(super) fn batch_limit(width: usize) -> Result<usize, String> {
+    if width == 0 || width > 60_000 {
+        return Err("Expected 1 to 60000 mapped columns".to_owned());
+    }
+    Ok((60_000 / width).min(500))
+}
+
 fn build_bulk_insert(
     schema: &str,
     table: &str,
     columns: &[String],
-    rows: &[Vec<Option<String>>],
-) -> (String, Vec<Option<String>>) {
+    row_count: usize,
+) -> String {
     let qualified = format!("{}.{}", quote_double(schema), quote_double(table));
     let column_list = columns
         .iter()
         .map(|column| quote_double(column))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut params = Vec::with_capacity(columns.len() * rows.len());
-    let values = rows
-        .iter()
-        .enumerate()
-        .map(|(row_index, row)| {
-            let placeholders = columns
-                .iter()
-                .enumerate()
-                .map(|(column_index, _)| {
-                    params.push(row.get(column_index).cloned().unwrap_or(None));
-                    format!("${}", row_index * columns.len() + column_index + 1)
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("({})", placeholders)
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (
-        format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            qualified, column_list, values
-        ),
-        params,
-    )
+    let mut sql = format!("INSERT INTO {qualified} ({column_list}) VALUES ");
+    for row in 0..row_count {
+        if row != 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for column in 0..columns.len() {
+            if column != 0 {
+                sql.push_str(", ");
+            }
+            sql.push('$');
+            sql.push_str(&(row * columns.len() + column + 1).to_string());
+        }
+        sql.push(')');
+    }
+    sql
 }
 
-fn csv_copy_field(value: &Option<String>) -> String {
-    match value {
-        None => "\\N".to_string(),
-        Some(value) => {
-            let escaped = value.replace('"', "\"\"");
-            format!("\"{}\"", escaped)
+pub(super) async fn insert_batch(
+    tx: &Transaction<'_>,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<u64, String> {
+    if rows.iter().any(|row| row.len() != columns.len()) {
+        return Err("Row width does not match the mapped columns".to_owned());
+    }
+    let sql = build_bulk_insert(schema, table, columns, rows.len());
+    // PostgreSQL infers each parameter's destination type from INSERT.
+    // Bind text directly without interpolating catalog type names in SQL.
+    let values = rows.iter().flatten().map(TextParameter).collect::<Vec<_>>();
+    tx.execute_raw(&sql, values).await.map_err(database_error)
+}
+
+fn copy_record(row: &[Option<String>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (index, value) in row.iter().enumerate() {
+        if index != 0 {
+            bytes.push(b',');
+        }
+        if let Some(text) = value {
+            bytes.push(b'"');
+            for byte in text.bytes() {
+                if byte == b'"' {
+                    bytes.push(b'"');
+                }
+                bytes.push(byte);
+            }
+            bytes.push(b'"');
+        } else {
+            bytes.extend_from_slice(b"\\N");
         }
     }
-}
-
-fn build_copy_csv(rows: &[Vec<Option<String>>]) -> Vec<u8> {
-    rows.iter()
-        .map(|row| row.iter().map(csv_copy_field).collect::<Vec<_>>().join(","))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
+    bytes.push(b'\n');
+    bytes
 }
 
 fn build_delete(
@@ -164,16 +189,46 @@ fn build_delete(
 // Public mutation operations
 // ---------------------------------------------------------------------------
 
+// The transaction owns the entire operation. Dropping it before commit
+// rolls back the batch, including a non-unique or stale identity match.
+async fn edit_one(
+    tx: &Transaction<'_>,
+    (sql, values): (String, Vec<Option<String>>),
+) -> Result<(), String> {
+    let count = tx
+        .execute_raw(&sql, values.iter().map(TextParameter))
+        .await
+        .map_err(database_error)?;
+    match count {
+        1 => Ok(()),
+        0 => Err("Row not found. Refresh and try again".to_owned()),
+        _ => Err("The row identity matched more than one row".to_owned()),
+    }
+}
+
+pub(super) async fn commit(tx: Transaction<'_>) -> Result<(), String> {
+    tx.commit().await.map_err(|error| {
+        if error.as_db_error().is_none() {
+            "Could not confirm the PostgreSQL commit. Check the table before retrying".to_owned()
+        } else {
+            database_error(error)
+        }
+    })
+}
+
 pub async fn commit_cell_edits(
     connection: &StoredConnection,
     schema: &str,
     table: &str,
     edits: &[CellEdit],
 ) -> Result<CommitCellEditsResult, String> {
-    let mut conn = connect(connection).await?;
-    let mut tx = conn.begin().await.map_err(|error| error.to_string())?;
+    let mut conn = write_session(connection).await?;
+    let tx = conn
+        .client_mut()?
+        .transaction()
+        .await
+        .map_err(database_error)?;
     let start = Instant::now();
-    let mut total_rows_affected: u64 = 0;
 
     for edit in edits {
         if edit.set.is_empty() {
@@ -182,32 +237,14 @@ pub async fn commit_cell_edits(
         if edit.identity.is_empty() {
             return Err("edit has no identity columns".to_string());
         }
-        let (sql, params) = build_update(schema, table, &edit.set, &edit.identity);
-        let mut query = sqlx::query(&sql);
-        for param in &params {
-            query = query.bind(param.as_deref());
-        }
-        let result = query
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-        let affected = result.rows_affected();
-        if affected == 0 {
-            let identity_desc = edit
-                .identity
-                .iter()
-                .map(|kv| format!("{}={}", kv.column, kv.value.as_deref().unwrap_or("NULL")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!("row not found: {}", identity_desc));
-        }
-        total_rows_affected += affected;
+        edit_one(&tx, build_update(schema, table, &edit.set, &edit.identity)).await?;
     }
 
-    tx.commit().await.map_err(|error| error.to_string())?;
+    commit(tx).await?;
+    conn.close().await;
 
     Ok(CommitCellEditsResult {
-        rows_affected: total_rows_affected,
+        rows_affected: edits.len() as u64,
         runtime_ms: start.elapsed().as_millis() as u64,
         state: "committed".to_string(),
         database: String::new(),
@@ -222,22 +259,22 @@ pub async fn insert_row(
     table: &str,
     values: &[CellEditKeyValue],
 ) -> Result<InsertRowResult, String> {
-    let mut conn = connect(connection).await?;
-    let mut tx = conn.begin().await.map_err(|error| error.to_string())?;
+    let mut conn = write_session(connection).await?;
+    let tx = conn
+        .client_mut()?
+        .transaction()
+        .await
+        .map_err(database_error)?;
     let start = Instant::now();
 
     let (sql, params) = build_insert(schema, table, values);
-    let mut query = sqlx::query(&sql);
-    for param in &params {
-        query = query.bind(param.as_deref());
-    }
-    let rows_affected = query
-        .execute(&mut *tx)
+    let rows_affected = tx
+        .execute_raw(&sql, params.iter().map(TextParameter))
         .await
-        .map_err(|error| error.to_string())?
-        .rows_affected();
+        .map_err(database_error)?;
 
-    tx.commit().await.map_err(|error| error.to_string())?;
+    commit(tx).await?;
+    conn.close().await;
 
     Ok(InsertRowResult {
         rows_affected,
@@ -261,23 +298,19 @@ pub async fn import_rows(
             rows_affected: 0,
         });
     }
-    let mut conn = connect(connection).await?;
-    let mut tx = conn.begin().await.map_err(|error| error.to_string())?;
+    let mut conn = write_session(connection).await?;
+    let tx = conn
+        .client_mut()?
+        .transaction()
+        .await
+        .map_err(database_error)?;
     let start = Instant::now();
     let mut rows_affected = 0;
-    for chunk in rows.chunks(500) {
-        let (sql, params) = build_bulk_insert(schema, table, columns, chunk);
-        let mut query = sqlx::query(&sql);
-        for param in &params {
-            query = query.bind(param.as_deref());
-        }
-        rows_affected += query
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?
-            .rows_affected();
+    for chunk in rows.chunks(batch_limit(columns.len())?) {
+        rows_affected += insert_batch(&tx, schema, table, columns, chunk).await?;
     }
-    tx.commit().await.map_err(|error| error.to_string())?;
+    commit(tx).await?;
+    conn.close().await;
     Ok(ImportRowsResult {
         runtime_ms: start.elapsed().as_millis() as u64,
         rows_affected,
@@ -300,7 +333,15 @@ pub async fn copy_import_rows(
             rows_affected: 0,
         });
     }
-    let mut conn = connect(connection).await?;
+    if rows.iter().any(|row| row.len() != columns.len()) {
+        return Err("Row width does not match the mapped columns".to_owned());
+    }
+    let mut conn = write_session(connection).await?;
+    let tx = conn
+        .client_mut()?
+        .transaction()
+        .await
+        .map_err(database_error)?;
     let start = Instant::now();
     let qualified = format!("{}.{}", quote_double(schema), quote_double(table));
     let column_list = columns
@@ -309,18 +350,23 @@ pub async fn copy_import_rows(
         .collect::<Vec<_>>()
         .join(", ");
     let statement = format!(
-        "COPY {} ({}) FROM STDIN WITH (FORMAT csv, NULL '\\N')",
-        qualified, column_list
+        r"COPY {qualified} ({column_list}) FROM STDIN WITH (FORMAT csv, NULL E'\\N')"
     );
-    let payload = build_copy_csv(rows);
-    let mut copy = conn
-        .copy_in_raw(&statement)
-        .await
-        .map_err(|error| error.to_string())?;
-    copy.send(payload)
-        .await
-        .map_err(|error| error.to_string())?;
-    let rows_affected = copy.finish().await.map_err(|error| error.to_string())?;
+    let rows_affected = {
+        let copy = tx.copy_in(&statement).await.map_err(database_error)?;
+        tokio::pin!(copy);
+        // Feed complete CSV records with backpressure. The sink coalesces
+        // small records, and a failed stream never reaches COMMIT.
+        for row in rows {
+            copy.as_mut()
+                .feed(Cursor::new(copy_record(row)))
+                .await
+                .map_err(database_error)?;
+        }
+        copy.as_mut().finish().await.map_err(database_error)?
+    };
+    commit(tx).await?;
+    conn.close().await;
     Ok(ImportRowsResult {
         runtime_ms: start.elapsed().as_millis() as u64,
         rows_affected,
@@ -333,40 +379,26 @@ pub async fn delete_rows(
     table: &str,
     rows: &[Vec<CellEditKeyValue>],
 ) -> Result<DeleteRowsResult, String> {
-    let mut conn = connect(connection).await?;
-    let mut tx = conn.begin().await.map_err(|error| error.to_string())?;
+    let mut conn = write_session(connection).await?;
+    let tx = conn
+        .client_mut()?
+        .transaction()
+        .await
+        .map_err(database_error)?;
     let start = Instant::now();
-    let mut total_rows_affected: u64 = 0;
 
     for identity in rows {
         if identity.is_empty() {
             return Err("missing identity".to_string());
         }
-        let (sql, params) = build_delete(schema, table, identity);
-        let mut query = sqlx::query(&sql);
-        for param in &params {
-            query = query.bind(param.as_deref());
-        }
-        let result = query
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| error.to_string())?;
-        let affected = result.rows_affected();
-        if affected == 0 {
-            let identity_desc = identity
-                .iter()
-                .map(|kv| format!("{}={}", kv.column, kv.value.as_deref().unwrap_or("NULL")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(format!("row not found: {}", identity_desc));
-        }
-        total_rows_affected += affected;
+        edit_one(&tx, build_delete(schema, table, identity)).await?;
     }
 
-    tx.commit().await.map_err(|error| error.to_string())?;
+    commit(tx).await?;
+    conn.close().await;
 
     Ok(DeleteRowsResult {
-        rows_affected: total_rows_affected,
+        rows_affected: rows.len() as u64,
         runtime_ms: start.elapsed().as_millis() as u64,
         state: "committed".to_string(),
         database: String::new(),
@@ -388,6 +420,47 @@ mod tests {
             column: column.to_string(),
             value: value.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn copy_keeps_null_text_empty_strings_and_multiline_cells_distinct() {
+        let row = [
+            None,
+            Some(r"\N".into()),
+            Some(String::new()),
+            Some("quoted \"text\",\r\n雪".into()),
+        ];
+        assert_eq!(
+            copy_record(&row),
+            "\\N,\"\\N\",\"\",\"quoted \"\"text\"\",\r\n雪\"\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn wide_imports_fit_the_bind_limit_and_keep_row_order() {
+        assert!(batch_limit(0).is_err());
+        assert!(batch_limit(1_600).unwrap() * 1_600 <= 65_535);
+        let sql = build_bulk_insert("public", "order", &["id".into(), "a\"b".into()], 2);
+        assert_eq!(
+            sql,
+            r#"INSERT INTO "public"."order" ("id", "a""b") VALUES ($1, $2), ($3, $4)"#
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_copy_rows_fail_before_opening_a_session() {
+        let connection =
+            crate::app::test_postgres_connection("copy", crate::SafeMode::Protected, true);
+        let message = copy_import_rows(
+            &connection,
+            "public",
+            "items",
+            &["id".into()],
+            &[vec![Some("42".into()), Some("extra".into())]],
+        )
+        .await
+        .unwrap_err();
+        assert!(message.contains("width"));
     }
 
     #[test]
