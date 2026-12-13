@@ -16,6 +16,90 @@ impl SchemaMapView {
     fn button(&self, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         self.button_as(index, false, cx)
     }
+    fn menu_button(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let enabled = self.menu_enabled();
+        let open = self.menu.is_some();
+        let weak = cx.weak_entity();
+        crate::ui::tool_button("map-actions", "Actions", None, enabled, false)
+            .aria_expanded(open)
+            .relative()
+            .when(open, |button| button.bg(crate::style::hover()))
+            .child(
+                gpui::svg()
+                    .path("icons/chevron_down.svg")
+                    .size(px(crate::style::ICON))
+                    .flex_none()
+                    .text_color(if enabled {
+                        crate::style::dim()
+                    } else {
+                        crate::style::faint()
+                    }),
+            )
+            .child(crate::ui::popover::probe(self.menu_anchor.clone()))
+            .track_focus(&self.menu_trigger)
+            .tab_index(0)
+            .tab_stop(enabled)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx)))
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                weak.update(cx, |this, cx| this.toggle_menu(window, cx))
+                    .ok();
+            })
+            .into_any_element()
+    }
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let nav = self.menu?;
+        let anchor = self.menu_anchor.get()?;
+        let mut panel = crate::ui::popover::panel("map-actions-menu", Role::Menu, "Actions")
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(Self::menu_key))
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    // The trigger's own click toggles; closing here would reopen it.
+                    if !anchor.contains(&event.position) {
+                        this.menu = None;
+                        cx.notify();
+                    }
+                }),
+            );
+        let mut index = 0;
+        for entry in MENU {
+            let Some((action, danger)) = entry else {
+                panel = panel.child(crate::ui::popover::divider());
+                continue;
+            };
+            let default = ACTIONS
+                .iter()
+                .find(|(listed, _)| *listed == action)
+                .map_or("", |(_, label)| *label);
+            let label = self.label(action, default);
+            let enabled = self.enabled(action);
+            let highlighted = nav.highlighted == index;
+            let id = ("map-menu-item", index);
+            let item = if danger {
+                crate::ui::popover::danger_item(id, label, None, highlighted, enabled)
+            } else {
+                crate::ui::popover::item(id, label, None, None, highlighted, enabled)
+            };
+            let weak = cx.weak_entity();
+            panel = panel.child(
+                item.on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_menu(action, window, cx)),
+                )
+                .on_a11y_action(
+                    gpui::accesskit::Action::Click,
+                    move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.choose_menu(action, window, cx))
+                            .ok();
+                    },
+                ),
+            );
+            index += 1;
+        }
+        Some(
+            crate::ui::popover::layer(anchor, crate::ui::popover::Placement::BelowEnd, panel)
+                .into_any_element(),
+        )
+    }
     /// A map control. On/off options are check boxes (their AX label keeps
     /// the `Types: true` form); `page` renders the empty state's primary.
     fn button_as(&self, index: usize, page: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -126,13 +210,37 @@ impl SchemaMapView {
                         let is_selected = selected == Some(index);
                         let selection = this.selection_at(index);
                         let weak = cx.weak_entity();
-                        crate::ui::list_row(("map-object", index), is_selected, focused)
+                        let (icon, color, title, meta) = this.row_parts(index).unwrap_or((
+                            "icons/circle.svg",
+                            crate::style::dim(),
+                            label.clone(),
+                            String::new(),
+                        ));
+                        let item = crate::ui::list_row(("map-object", index), is_selected, focused)
                             .role(Role::ListBoxOption)
-                            .aria_label(label.clone())
+                            .aria_label(label)
                             .aria_selected(is_selected)
-                            .font_family(crate::style::MONO)
-                            .text_size(px(crate::style::FONT_DATA))
-                            .child(crate::ui::row_label(label))
+                            .child(
+                                gpui::svg()
+                                    .path(icon)
+                                    .size(px(crate::style::ICON))
+                                    .flex_none()
+                                    .text_color(color),
+                            )
+                            .child(
+                                crate::ui::row_label(title)
+                                    .font_family(crate::style::MONO)
+                                    .text_size(px(crate::style::FONT_DATA)),
+                            )
+                            .when(!meta.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(crate::style::FONT_SMALL))
+                                        .text_color(crate::style::dim())
+                                        .child(meta),
+                                )
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.scene.as_ref().map(Scene::key) == key {
                                     this.select(selection);
@@ -140,16 +248,22 @@ impl SchemaMapView {
                                     cx.notify();
                                 }
                             }))
-                            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
-                                weak.update(cx, |this, cx| {
-                                    if this.scene.as_ref().map(Scene::key) == key {
-                                        this.select(selection);
-                                        window.focus(&this.list, cx);
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
-                            })
+                            .on_a11y_action(
+                                gpui::accesskit::Action::Click,
+                                move |_, window, cx| {
+                                    weak.update(cx, |this, cx| {
+                                        if this.scene.as_ref().map(Scene::key) == key {
+                                            this.select(selection);
+                                            window.focus(&this.list, cx);
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                },
+                            );
+                        // A full-width column parent, so the highlight spans
+                        // the row.
+                        div().w_full().flex().flex_col().child(item)
                     })
                     .collect()
             }),
@@ -163,6 +277,17 @@ impl SchemaMapView {
             .flex().flex_col()
             .child(rows)
     }
+}
+/// Splits a detail line into a short label and its value. Indented or
+/// long-labelled lines are prose or list items, not properties.
+pub(super) fn detail_pair(line: &str) -> Option<(&str, &str)> {
+    const MAX_LABEL: usize = 28;
+    let (label, value) = line.split_once(": ")?;
+    (!label.is_empty()
+        && !label.starts_with(char::is_whitespace)
+        && label.chars().count() <= MAX_LABEL
+        && !value.is_empty())
+    .then_some((label, value))
 }
 /// Width of the map's table and foreign-key list.
 const OBJECT_LIST: f32 = 340.;
@@ -241,12 +366,15 @@ impl Render for SchemaMapView {
                 .enumerate()
                 .map(|(i, (scope, label))| self.scope_button(i, scope, label, cx)),
             );
-        let setup_actions = [12, 13, 14, 3]
+        // Save shows only with unsaved settings; resets, viewport files,
+        // the glossary and Clear live in the Actions menu.
+        let setup_actions = [12]
             .into_iter()
             .filter(|index| shown(*index))
             .map(|index| self.button(index, cx))
             .collect::<Vec<_>>();
-        let glossary = self.button(22, cx);
+        let menu_button = self.menu_button(cx);
+        let menu = self.render_menu(cx);
         let field_well = |field: Option<Entity<Field>>, label: &'static str, focused: bool| {
             field.map(|field| {
                 crate::ui::labelled(
@@ -281,10 +409,9 @@ impl Render for SchemaMapView {
                 .children([9, 10, 11].map(|index| self.button(index, cx)))
                 .child(crate::ui::grow())
                 .children([4, 6, 5].map(|index| self.button(index, cx)))
-                .child(crate::ui::separator())
+                // Only while a viewport file is being written.
                 .children(
-                    [19, 21, 20]
-                        .into_iter()
+                    [20].into_iter()
                         .filter(|index| shown(*index))
                         .map(|index| self.button(index, cx)),
                 )
@@ -312,10 +439,30 @@ impl Render for SchemaMapView {
             .track_scroll(&self.detail_scroll)
             .px(px(style::INSET_CONTENT))
             .py(px(style::S3))
-            .font_family(style::MONO)
-            .text_size(px(style::FONT_DATA))
             .focus(|s| s.bg(style::row_hover()))
-            .child(self.detail_text.clone());
+            .child(
+                // `Label: value` lines become property rows; anything else
+                // (lists, the glossary) stays monospace text as written.
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.detail_text.lines().map(|line| {
+                        match detail_pair(line) {
+                            Some((label, value)) => crate::ui::property_row(
+                                label.to_owned(),
+                                crate::ui::mono(value.to_owned()),
+                            ),
+                            // Prose wraps, as it did as one text block.
+                            None => div()
+                                .flex_none()
+                                .min_h(px(style::GRID_ROW))
+                                .py(px(style::S1))
+                                .font_family(style::MONO)
+                                .text_size(px(style::FONT_DATA))
+                                .child(line.to_owned()),
+                        }
+                    })),
+            );
         let empty = (!has_map).then(|| {
             let (title, body) = if self.controls.is_none() {
                 (
@@ -450,8 +597,9 @@ impl Render for SchemaMapView {
                         )
                     })
                     .children(setup_actions)
-                    .child(glossary),
+                    .child(menu_button),
             )
+            .children(menu)
             .when(self.dirty, |view| {
                 view.child(
                     div()

@@ -131,6 +131,12 @@ fn transaction_actions_visible(
 
 /// Short visible transaction state beside the selects. `None` when the
 /// selects already say everything (an idle, direct session).
+/// A transaction select is shown while it can be changed or has a known
+/// value to report.
+fn transaction_select_visible(enabled: bool, value: &str) -> bool {
+    enabled || value != "Unknown"
+}
+
 fn transaction_note(
     connected: bool,
     pending: bool,
@@ -2410,7 +2416,13 @@ impl Render for Workbench {
                     .flex_none()
                     .h(px(crate::style::CONTROL + crate::style::S1))
                     .pl(px(crate::style::INSET_BAR))
-                    .pr(px(crate::style::S2))
+                    // The Export icon button brings its own padding; bare
+                    // status text needs the bar inset.
+                    .pr(px(if can_export {
+                        crate::style::S2
+                    } else {
+                        crate::style::INSET_BAR
+                    }))
                     .flex()
                     .items_center()
                     .gap(px(crate::style::S4))
@@ -2521,9 +2533,34 @@ impl Render for Workbench {
                     .id("result-content")
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .when(!self.show_notices && !self.show_plan, |pane| {
                         pane.child(self.grid.clone())
                     })
+                    // Painted over the (empty) grid, which stays mounted so
+                    // its focus handle and keys keep working.
+                    .when(
+                        no_results && !self.show_notices && !self.show_plan,
+                        |pane| {
+                            pane.child(
+                                div().absolute().top_0().left_0().size_full().child(
+                                    crate::ui::empty_state(
+                                        "icons/play_outlined.svg",
+                                        "No results yet",
+                                        Some(
+                                            if self.connected {
+                                                "Run a statement with ⌘↵."
+                                            } else {
+                                                "Connect, then run a statement with ⌘↵."
+                                            }
+                                            .into(),
+                                        ),
+                                        None,
+                                    ),
+                                ),
+                            )
+                        },
+                    )
                     .when(self.show_plan, |pane| pane.children(self.plan.clone()))
                     .when(self.show_notices, |pane| {
                         pane.overflow_y_scroll()
@@ -2672,8 +2709,19 @@ impl Render for Workbench {
                                 .child(div().id("transaction-state").role(Role::Status).aria_label("Transaction state")
                                     .a11y_synthetic_children(move |builder| { builder.parent_node().set_value(transaction_label.clone()); })
                                     .when_some(note, |state, note| state.pr(px(crate::style::S2)).text_size(px(crate::style::FONT_SMALL)).text_color(crate::style::dim()).child(note)))
-                                .child(self.transaction_select(TransactionMenu::Mode, cx))
-                                .child(self.transaction_select(TransactionMenu::Isolation, cx))
+                                // Without a session there is no mode or isolation
+                                // to show; two disabled "Unknown" selects say nothing.
+                                .children(
+                                    [TransactionMenu::Mode, TransactionMenu::Isolation]
+                                        .into_iter()
+                                        .filter(|menu| {
+                                            transaction_select_visible(
+                                                self.transaction_menu_enabled(*menu),
+                                                self.transaction_value(*menu),
+                                            )
+                                        })
+                                        .map(|menu| self.transaction_select(menu, cx).into_any_element()),
+                                )
                                 .when(actions, |group| {
                                     group.children(Self::transaction_controls().into_iter().filter(|(_, control, _)| matches!(
                                         control,
@@ -2884,6 +2932,13 @@ mod transaction_chrome_tests {
         // Recheck stays reachable before the first snapshot arrives.
         assert!(transaction_actions_visible(true, None));
         assert!(!transaction_actions_visible(false, None));
+    }
+
+    #[test]
+    fn transaction_selects_hide_only_when_disabled_and_unknown() {
+        assert!(!transaction_select_visible(false, "Unknown"));
+        assert!(transaction_select_visible(true, "Unknown"));
+        assert!(transaction_select_visible(false, "Read committed"));
     }
 
     #[test]

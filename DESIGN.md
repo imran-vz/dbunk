@@ -208,8 +208,10 @@ inset `S6` (`INSET_CONTENT`). A tool form is one column of at most 720 pt
   name), sized to their content up to ~40 % of the sidebar; the object tree
   follows directly.
 - **Tab bar**: one row of tabs, 88–180 pt wide, label ellipsized, each with
-  its tool's own icon and a reserved close slot (glyph on hover and on the
-  active tab) so widths never jump. The active tab scrolls into view on
+  its tool's own icon. The active tab keeps its close button in the row; on
+  the others it floats over the end of the label on hover, so a compressed
+  tab spends its width on the title and widths never change on hover. The
+  active tab scrolls into view on
   activation and resize; when tabs overflow, a `⌄` button lists them all.
   New query (`+`) and the Tools menu sit at the right.
 - **Status bar**: `env_tag`, connection name, host in `dim`, console toggle.
@@ -240,9 +242,13 @@ style.
   buttons).
 - **Pressed**: `ui::press`, the face darkens with a 1 pt inset shadow; solid
   buttons only sink.
-- **Focus**: `ui::ring()`, a 2 pt `accent` ring at 60 % drawn *outside* the
-  control. Never a border-colour change, so a focused secondary never looks
-  primary. `ui::focus_ring(control)` adds it.
+- **Focus**: a 2 pt `accent` ring at 60 %, shown only for keyboard focus
+  (`.focus_visible`); a pointer click never leaves a ring behind. Never a
+  border-colour change, so a focused secondary never looks primary.
+  `ui::ring()` is a hollow inset ring and is the default: it suits
+  transparent controls (ghost buttons, rows, cards, tabs), whose face a
+  drop shadow would flood. `ui::ring_outer()` draws outside the edge and is
+  only for opaque solid faces (primary, danger, secondary buttons).
 - **Selected row**: `select` in the focused pane, `raised` in an unfocused
   pane (`ui::list_row_fill`).
 - **Disabled**: `faint` text, 50 % opacity on filled controls, not
@@ -268,6 +274,13 @@ style.
   `TableColumn::flex(label)` (the ellipsized last column), optionally
   `.end()` (right-aligned) and `.mono()`; `fit_track` sizes a fixed column
   from its header and a bounded sample of values.
+- **Truncation order**: identifiers are cut last. A structure table gives
+  each column a shrink weight (`SHRINK_HOLD` for names and short facts,
+  `SHRINK_EARLY` for types, `SHRINK_FIRST` for defaults and fill columns),
+  so a default expression ellipsizes before a column name does. A grid
+  header shows the type hint only when at least five characters of it fit
+  beside the full name (`type_hint_fits`); otherwise the tooltip carries the
+  type. A menu row's hint gives way before its label.
 - **`property_list(pairs)`** / **`property_row(label, value)`**: a 120 pt
   `dim` label column and a `text` value, `GRID_ROW` rows. Admin details, the
   structure Details panel, job details. Raw OIDs and timestamps go behind a
@@ -288,6 +301,22 @@ style.
   `FONT_HEADING` title, one `dim` line and one button. First run: "No
   connections yet" + primary "New connection". Tools with nothing loaded
   name their next step ("Load map").
+- **Object lists** (the Objects catalog): a `data_table` with a kind icon
+  in the Name cell, unquoted names, and schema, kind and comment as their
+  own `dim` columns. The exact quoted identity sits in the selection panel,
+  not in every row. Actions on the selected row stay in the toolbar with
+  icons; drafts and tools that are not row actions go in one "Actions"
+  menu (create, change, tools, then destructive rows after a divider). A
+  session control (Connect, Cancel) shows only while it applies, and with
+  nothing loaded Connect is the `empty_state` action.
+- **Rows in a `uniform_list`** are wrapped in a full-width flex column
+  (`div().w_full().flex().flex_col().child(row)`); otherwise the row and
+  its highlight shrink to the content.
+- **Tool forms** (Table copy, CSV transfer): `tool_header`, then a
+  scrolling body of `heading` groups with `labelled` fields under each. A
+  search or filter well shows its purpose as placeholder text. Actions that
+  need a selection or a running job appear with their list, not as a
+  disabled row in the header.
 - **`info_hint(id, text)`**: an info icon whose tooltip and AX label carry a
   caveat, instead of a paragraph above the work.
 - **`status_line`**: the `FOOTER` document footer, sans `FONT_SMALL` `dim`.
@@ -302,7 +331,9 @@ style.
 
 - **`tool_button`**: `CONTROL` flat toolbar button, label `dim`, `text` on
   hover. Repeated actions prefer **`icon_button`** (`CONTROL` square; its
-  label is the AX name and tooltip). `tool_button(primary = true)` is legacy;
+  label is the AX name and tooltip). A trigger that opens a menu is an
+  **`icon_menu_button`**: it stays pressed while open and drops its tooltip
+  then, so the tip never covers the menu. `tool_button(primary = true)` is legacy;
   a toolbar's primary action is **`tool_button_accent`** (accent tint,
   optional shortcut), at most one per bar.
 - **`button(variant)`**: `FIELD` page and dialog button, `R_MD`, `S5`
@@ -441,8 +472,9 @@ which leads to a red confirmation before credential storage is reset.
 
 ## 8. Keyboard and accessibility
 
-- Every control is reachable by Tab, shows the focus ring (`ui::ring`) and
-  has an AX role and label; toggles report their state.
+- Every control is reachable by Tab, shows the focus ring on keyboard focus
+  (`ui::ring`, or `ui::ring_outer` on a solid face) and has an AX role and
+  label; toggles report their state.
 - Escape dismisses a dismissable page; gates ignore it.
 - Shortcuts: `⌘K` palette, `⌘O` open table, `⌘P` switch project (Projects
   menu), `⌘⇧C` focus connection search, `⌘T` new query, `⌘W` close tab, `⌘\`

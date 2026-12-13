@@ -254,6 +254,32 @@ impl SchemaMapView {
                 .map(|i| i + scene.nodes().len()),
         }
     }
+    /// What a list row shows: kind icon, the identifier, and quiet facts.
+    /// OIDs stay in the AX label (`row_label`) and the Details pane.
+    pub(super) fn row_parts(
+        &self,
+        index: usize,
+    ) -> Option<(&'static str, gpui::Rgba, String, String)> {
+        let scene = self.scene.as_ref()?;
+        if let Some(node) = scene.nodes().get(index) {
+            let (icon, color) = crate::style::kind_icon(crate::style::TreeKind::Table);
+            return Some((
+                icon,
+                color,
+                node.title.clone(),
+                row_meta(node.external, node.junction, node.trigger_count),
+            ));
+        }
+        let edge = scene
+            .edges()
+            .get(index.saturating_sub(scene.nodes().len()))?;
+        Some((
+            "icons/link.svg",
+            crate::style::dim(),
+            edge.label.clone(),
+            "foreign key".into(),
+        ))
+    }
     pub(super) fn row_label(&self, index: usize) -> String {
         let Some(scene) = &self.scene else {
             return String::new();
@@ -285,13 +311,17 @@ impl SchemaMapView {
         }
     }
     pub(super) fn focus_order(&self, cx: &gpui::App) -> Vec<FocusHandle> {
+        // Menu actions have no button of their own; their trigger stands in.
         let mut order = self
             .buttons
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.enabled(ACTIONS[*i].0))
+            .filter(|(i, _)| !in_menu(ACTIONS[*i].0) && self.enabled(ACTIONS[*i].0))
             .map(|(_, f)| f.clone())
             .collect::<Vec<_>>();
+        if self.menu_enabled() {
+            order.push(self.menu_trigger.clone());
+        }
         order.extend(
             self.scope_buttons
                 .iter()
@@ -352,6 +382,15 @@ impl SchemaMapView {
         }
         let m = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        if self.menu.is_some() {
+            if key != "tab" {
+                // The open menu's own handler takes arrows, Enter and Escape.
+                return;
+            }
+            // Tab leaves the menu; it never strands focus there.
+            self.menu = None;
+            cx.notify();
+        }
         if m.platform
             && !m.alt
             && !m.control
@@ -467,6 +506,96 @@ impl SchemaMapView {
         self.select(self.selection_at(next));
         self.scroll.scroll_to_item(next, gpui::ScrollStrategy::Top);
         cx.notify();
+        cx.stop_propagation();
+    }
+}
+
+/// A table row's trailing facts; empty for an ordinary table.
+pub(super) fn row_meta(external: bool, junction: bool, triggers: usize) -> String {
+    let mut facts = Vec::new();
+    if external {
+        facts.push("external".to_owned());
+    }
+    if junction {
+        facts.push("junction".to_owned());
+    }
+    match triggers {
+        0 => {}
+        1 => facts.push("1 trigger".to_owned()),
+        count => facts.push(format!("{count} triggers")),
+    }
+    facts.join(" · ")
+}
+
+impl SchemaMapView {
+    /// The menu's rows without dividers, in `MenuNav` order.
+    pub(super) fn menu_actions() -> Vec<(Action, bool)> {
+        MENU.iter().flatten().copied().collect()
+    }
+    pub(super) fn menu_enabled(&self) -> bool {
+        Self::menu_actions()
+            .iter()
+            .any(|(action, _)| self.enabled(*action))
+    }
+    pub(super) fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+            return;
+        }
+        if !self.menu_enabled() || self.composing(window, cx) {
+            return;
+        }
+        let actions = Self::menu_actions();
+        let mut nav = crate::ui::popover::MenuNav::new(actions.len());
+        nav.highlighted = actions
+            .iter()
+            .position(|(action, _)| self.enabled(*action))
+            .unwrap_or(0);
+        self.menu = Some(nav);
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+    pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            if self.menu_focus.contains_focused(window, cx) {
+                window.focus(&self.menu_trigger, cx);
+            }
+            cx.notify();
+        }
+    }
+    /// Runs a menu row. The trigger takes focus first, so an action that
+    /// does not move focus leaves it on a live control.
+    pub(super) fn choose_menu(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled(action) {
+            return;
+        }
+        self.close_menu(window, cx);
+        self.activate(action, window, cx);
+    }
+    pub(super) fn menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(nav) = self.menu.as_mut() else {
+            return;
+        };
+        match nav.key(&event.keystroke.key) {
+            crate::ui::popover::MenuKey::Moved => cx.notify(),
+            crate::ui::popover::MenuKey::Dismiss => self.close_menu(window, cx),
+            crate::ui::popover::MenuKey::Activate(index) => {
+                if let Some((action, _)) = Self::menu_actions().get(index).copied() {
+                    self.choose_menu(action, window, cx);
+                }
+            }
+            crate::ui::popover::MenuKey::Ignored => return,
+        }
         cx.stop_propagation();
     }
 }

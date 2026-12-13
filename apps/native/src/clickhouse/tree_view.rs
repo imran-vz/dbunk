@@ -333,7 +333,7 @@ impl ClickHouseTree {
             .items_center()
             .justify_center()
             .rounded(px(style::R_SM))
-            .focus(|s| s.shadow(vec![crate::ui::ring()]))
+            .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
             .when(enabled, |button| {
                 crate::ui::press(button.cursor_pointer().hover(|s| s.bg(style::hover())))
                     .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))

@@ -78,6 +78,7 @@ impl FilterInput {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_read_only(true);
+            editor.set_placeholder_text("Setting name", window, cx);
             editor
         });
         let accessible = cx.new(|cx| {
@@ -229,7 +230,9 @@ impl Render for FilterInput {
             .w_full()
             .child(
                 div()
-                    .h(gpui::px(crate::style::FIELD - 2.))
+                    // One editor line, centred by its `CONTROL` well in the
+                    // section tab row (as the navigator filter is).
+                    .h(gpui::px(crate::style::CONTROL - crate::style::S3))
                     .flex()
                     .flex_col()
                     .justify_center()

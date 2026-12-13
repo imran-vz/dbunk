@@ -205,7 +205,7 @@ impl SchemaCompareView {
                                             } == Some(id.as_str());
                                             let weak = cx.weak_entity();
                                             let accessible_id = id.clone();
-                                            crate::ui::list_row(
+                                            let item = crate::ui::list_row(
                                                 ("comparison-connection-row", position),
                                                 selected,
                                                 true,
@@ -251,14 +251,23 @@ impl SchemaCompareView {
                                                     })
                                                     .ok();
                                                 },
-                                            )
-                                            .into_any_element()
+                                            );
+                                            // A full-width column parent, so
+                                            // the highlight spans the row.
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .flex_col()
+                                                .child(item)
+                                                .into_any_element()
                                         })
                                         .collect()
                                 }),
                             )
                             .track_scroll(&self.connection_scroll[index])
-                            .h(px(3. * crate::style::ROW)),
+                            // As tall as its rows, up to three; one stored
+                            // connection does not leave two rows of void.
+                            .h(px(count.clamp(1, 3) as f32 * crate::style::ROW)),
                         ),
                 )
             })

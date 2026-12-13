@@ -177,8 +177,18 @@ pub(super) fn fitted_columns(capture: &Capture) -> Vec<ColumnSpec> {
                     _ => None,
                 });
                 ColumnSpec {
-                    width: crate::ui::fit_track(spec.title, samples, spec.mono, FIT_MIN, FIT_MAX),
+                    // `fit_track` assumes `data_table` padding; section
+                    // cells are inset one step more on each side.
+                    width: crate::ui::fit_track(spec.title, samples, spec.mono, FIT_MIN, FIT_MAX)
+                        + 2. * (crate::style::S4 - crate::style::S3),
                     fill: false,
+                    // A name is never cut to make room for a default
+                    // expression; Details shows the full value.
+                    shrink: match spec.title {
+                        "Default" => crate::structure_table::SHRINK_FIRST,
+                        "Type" => crate::structure_table::SHRINK_EARLY,
+                        _ => crate::structure_table::SHRINK_HOLD,
+                    },
                     ..*spec
                 }
             }

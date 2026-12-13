@@ -107,6 +107,22 @@ pub(super) fn sort_badge(
     Some((sort[index].direction, (sort.len() > 1).then_some(index + 1)))
 }
 
+/// Whether a header `width` points wide has room for a readable type hint
+/// after its column `name`: the whole type when it is short, otherwise its
+/// first `TYPE_HINT_MIN_CHARS` characters before the ellipsis. Widths are
+/// estimated from character counts, like the default column widths.
+pub(super) fn type_hint_fits(width: f32, name: &str, cast_type: &str) -> bool {
+    /// Average advance of the 12 pt medium header name and the 11 pt hint.
+    const NAME_CHAR: f32 = 6.8;
+    const HINT_CHAR: f32 = 6.;
+    const TYPE_HINT_MIN_CHARS: usize = 5;
+    // Cell padding, the gap before the hint, and the sort indicator slot.
+    let chrome = 2. * style::S4 + 2. * style::S2 + 9.;
+    let name = name.chars().count() as f32 * NAME_CHAR;
+    let hint = cast_type.chars().count().min(TYPE_HINT_MIN_CHARS) as f32 * HINT_CHAR;
+    width - chrome - name >= hint
+}
+
 impl ResultGrid {
     fn cast_type(&self, source: usize) -> Option<&str> {
         self.table
@@ -168,11 +184,15 @@ impl ResultGrid {
             .into_owned()
             .into();
         let cast_type = self.cast_type(source).map(str::to_owned);
-        // The inline type hint truncates first; hovering the header shows the
-        // full name and type.
+        // Hovering the header shows the full name and type, so the inline
+        // type hint is dropped when the column is too narrow to show a
+        // readable part of it; a lone ellipsis says nothing.
         let header_tooltip: Option<SharedString> = cast_type
             .as_ref()
             .map(|cast_type| format!("{label} · {cast_type}").into());
+        let cast_type = cast_type.filter(|cast_type| {
+            type_hint_fits(f32::from(self.column_width(column)), &label, cast_type)
+        });
         let table_mode = self.table_mode();
         let sort = sort_badge(&self.sort_keys, &label);
         let interactive = self.sortable || table_mode;
@@ -642,6 +662,27 @@ impl ResultGrid {
 mod tests {
     use super::*;
     use dbunk_lib::backend::data::BrowseNulls;
+
+    #[test]
+    fn narrow_headers_drop_the_type_hint_instead_of_a_lone_ellipsis() {
+        // The fitted width of a short key column has no room for "integer".
+        let narrow = crate::column_widths::header_width("id", 320.);
+        assert!(!type_hint_fits(narrow, "id", "integer"));
+        assert!(!type_hint_fits(72., "active", "boolean"));
+        // A short type fits whole beside its name; a long one needs only
+        // its readable prefix.
+        assert!(type_hint_fits(106., "name", "text"));
+        assert!(type_hint_fits(
+            200.,
+            "created_at",
+            "timestamp with time zone"
+        ));
+        assert!(!type_hint_fits(
+            96.,
+            "created_at",
+            "timestamp with time zone"
+        ));
+    }
 
     #[test]
     fn declared_types_win_and_untyped_results_only_promote_plain_decimals() {

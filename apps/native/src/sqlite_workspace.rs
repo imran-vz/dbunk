@@ -937,7 +937,7 @@ impl Render for SqliteTree {
                             .items_center()
                             .justify_center()
                             .rounded(px(style::R_SM))
-                            .focus(|s| s.shadow(vec![crate::ui::ring()]))
+                            .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
                             .tooltip(crate::ui::tooltip("Refresh objects"))
                             .tooltip_show_delay(crate::ui::tooltip_delay())
                             .child(

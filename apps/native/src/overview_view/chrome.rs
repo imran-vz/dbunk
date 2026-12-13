@@ -354,7 +354,7 @@ pub(crate) fn check_row(
         .when(enabled, |row| {
             row.cursor_pointer().hover(|s| s.bg(style::hover()))
         })
-        .focus(|s| s.shadow(vec![crate::ui::ring()]))
+        .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
         .child(crate::ui::check_box(checked).mt(px(0.)))
         .child(label)
 }

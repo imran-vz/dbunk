@@ -252,3 +252,51 @@ fn refused_movement_preserves_geometry_and_record_for_all_failure_boundaries() {
     assert_eq!(scene.nodes()[0].bounds, bounds);
     assert!(value.positions.is_empty());
 }
+
+#[test]
+fn list_rows_show_only_the_facts_that_apply() {
+    use super::actions::row_meta;
+    assert_eq!(row_meta(false, false, 0), "");
+    assert_eq!(row_meta(false, false, 1), "1 trigger");
+    assert_eq!(row_meta(true, true, 3), "external · junction · 3 triggers");
+}
+
+#[test]
+fn detail_lines_split_only_on_short_unindented_labels() {
+    use super::render::detail_pair;
+    assert_eq!(detail_pair("Kind: Table"), Some(("Kind", "Table")));
+    assert_eq!(
+        detail_pair("Captured: 2026-10-03T00:00:00Z"),
+        Some(("Captured", "2026-10-03T00:00:00Z"))
+    );
+    assert_eq!(detail_pair("  id: integer"), None);
+    assert_eq!(detail_pair("No separator here"), None);
+    assert_eq!(detail_pair("Empty: "), None);
+    assert_eq!(
+        detail_pair("A sentence that happens to contain a colon: later"),
+        None
+    );
+}
+
+#[test]
+fn menu_actions_are_listed_once_and_end_with_the_destructive_row() {
+    let actions = SchemaMapView::menu_actions();
+    for (index, (action, _)) in actions.iter().enumerate() {
+        assert!(in_menu(*action));
+        assert!(ACTIONS.iter().any(|(listed, _)| listed == action));
+        assert!(
+            !actions[..index]
+                .iter()
+                .any(|(earlier, _)| earlier == action)
+        );
+    }
+    // Bar actions keep their own buttons.
+    assert!(!in_menu(Action::Refresh) && !in_menu(Action::Save) && !in_menu(Action::Fit));
+    let danger: Vec<_> = actions.iter().filter(|(_, danger)| *danger).collect();
+    assert!(
+        danger.len() == 1
+            && actions
+                .last()
+                .is_some_and(|(action, danger)| *danger && *action == Action::Clear)
+    );
+}

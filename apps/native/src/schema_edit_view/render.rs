@@ -655,7 +655,7 @@ impl SchemaEditView {
                             .hover(|s| s.bg(style::hover()))
                             .on_click(cx.listener(move |this, _, _, cx| this.choose(choice, cx)))
                     })
-                    .focus(|s| s.shadow(vec![ui::ring()]))
+                    .focus_visible(|s| s.shadow(vec![ui::ring()]))
                     .child(ui::check_box(checked))
                     .child(label),
             )

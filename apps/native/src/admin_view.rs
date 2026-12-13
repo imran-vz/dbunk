@@ -1132,7 +1132,10 @@ impl Render for AdminView {
                         |bar| {
                             let focused = self.filter.focus_handle(cx).contains_focused(window, cx);
                             bar.child(
-                                crate::ui::input_well(false, focused)
+                                // A `CONTROL` well: a `FIELD` one is taller than
+                                // the section tabs and shifts the row by 2 pt.
+                                crate::ui::field()
+                                    .border_color(crate::ui::input_border(false, focused))
                                     .flex_1()
                                     .min_w(px(160.))
                                     .max_w(px(360.))

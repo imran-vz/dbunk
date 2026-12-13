@@ -291,6 +291,36 @@ pub fn data_cell(column: &TableColumn, value: Option<SharedString>) -> Div {
     }
 }
 
+/// A `data_table` cell that leads with a kind icon (object lists): the icon
+/// keeps its size and the text ellipsizes.
+pub fn data_cell_with_icon(
+    column: &TableColumn,
+    icon: &'static str,
+    color: gpui::Rgba,
+    value: SharedString,
+) -> Div {
+    cell_frame(column)
+        .gap(px(style::S3))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(style::ICON))
+                .flex_none()
+                .text_color(color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .when(column.mono, |text| {
+                    text.font_family(style::MONO)
+                        .text_size(px(style::FONT_DATA))
+                })
+                .child(value),
+        )
+}
+
 /// A `data_table` body row: `GRID_ROW` high, `line_soft` separator,
 /// `list_row` hover and selection fills (`select` in the focused pane,
 /// `raised` otherwise). `cells` come from `data_cell` (or custom elements
@@ -319,7 +349,7 @@ pub fn data_table_row(
         .when(fill.is_none(), |row| {
             row.hover(|s| s.bg(style::row_hover()))
         })
-        .focus(|s| s.shadow(vec![ring()]))
+        .focus_visible(|s| s.shadow(vec![ring()]))
         .children(cells)
 }
 

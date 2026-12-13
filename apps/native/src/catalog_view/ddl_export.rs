@@ -65,7 +65,7 @@ impl CatalogView {
                         DdlExportEvent::Back => {
                             this.ddl_export.show = false;
                             this.previous_focus = None;
-                            window.focus(&this.buttons[12], cx);
+                            window.focus(&this.menu_trigger, cx);
                         }
                         DdlExportEvent::Connect => this.begin_connect(cx),
                         DdlExportEvent::Refresh(request) => this.load_ddl_export(request.clone()),

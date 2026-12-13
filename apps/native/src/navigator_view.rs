@@ -465,7 +465,7 @@ impl NavigatorView {
             .when(enabled, |button| {
                 button.cursor_pointer().hover(|s| s.bg(style::hover()))
             })
-            .focus(|s| s.shadow(vec![crate::ui::ring()]))
+            .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
             .tooltip(crate::ui::tooltip(label))
             .tooltip_show_delay(crate::ui::tooltip_delay())
             .child(

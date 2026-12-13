@@ -371,7 +371,7 @@ pub(crate) fn check_row(
                 b.cursor_pointer().hover(|s| s.bg(crate::style::hover()))
             })
             .when(!enabled, |b| b.opacity(0.5))
-            .focus(|s| s.shadow(vec![crate::ui::ring()]))
+            .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
             .a11y_synthetic_children(move |b| {
                 if !enabled {
                     b.parent_node().set_disabled();

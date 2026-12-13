@@ -7,7 +7,7 @@ use super::menus::LegacyAction;
 use super::{Action, TableView, menus::Popover};
 use crate::{accessible_editor::AccessibleEditor, grid::ColumnEntry, grid_columns::ColumnAction};
 use editor::{Editor, EditorEvent};
-use gpui::{AnyElement, Context, Focusable, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Focusable, Role, Window, div, prelude::*, px};
 
 /// Footer actions of the popover; per-column toggles are generated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +71,11 @@ impl TableView {
         let Some(anchor) = self.anchors.columns.get() else {
             return;
         };
-        let search = cx.new(|cx| Editor::single_line(window, cx));
+        let search = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Search columns", window, cx);
+            editor
+        });
         let field =
             cx.new(|cx| AccessibleEditor::field(search.clone(), "Search columns", false, cx));
         let edits = cx.subscribe(&search, |_, _, event: &EditorEvent, cx| {
@@ -148,7 +152,6 @@ impl TableView {
             // Hiding the last visible column is refused by the grid model; the
             // toggle is disabled so the refusal is visible up front.
             let toggle_enabled = enabled && (show || visible > 1);
-            let label = SharedString::from(format!("{} {}", entry.name, entry.cast_type));
             let weak = cx.weak_entity();
             let pin_weak = cx.weak_entity();
             list = list.child(
@@ -157,9 +160,10 @@ impl TableView {
                     .items_center()
                     .gap(px(crate::style::S1))
                     .child(
-                        crate::ui::popover::check_item(
+                        crate::ui::popover::check_item_hinted(
                             ("column-visible", source),
-                            label,
+                            entry.name.clone(),
+                            entry.cast_type.clone(),
                             entry.visible,
                             false,
                             toggle_enabled,

@@ -972,7 +972,7 @@ impl Workspace {
                 .whitespace_nowrap()
                 .text_color(style::dim())
                 .hover(|s| s.bg(style::hover()).text_color(style::text()))
-                .focus(|s| s.text_color(style::text()).shadow(vec![ui::ring()]))
+                .focus_visible(|s| s.text_color(style::text()).shadow(vec![ui::ring()]))
                 .cursor_pointer()
                 .active(|s| s.bg(style::pressed())),
             operation,
@@ -1007,10 +1007,19 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let label = label.into();
+        // A trigger drops its tooltip while its menu is open, so the tip
+        // never covers the menu.
+        let menu_open = matches!(
+            &operation,
+            Operation::ShellMenu(menu) if self.shell.menu.as_ref() == Some(menu)
+        );
         self.shell_button(id, label.clone(), operation, cx)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .tooltip(ui::tooltip(label))
-            .tooltip_show_delay(ui::tooltip_delay())
+            .when(!menu_open, |button| {
+                button
+                    .tooltip(ui::tooltip(label))
+                    .tooltip_show_delay(ui::tooltip_delay())
+            })
             .size(px(16.))
             .px_0()
             .justify_center()
@@ -1791,9 +1800,11 @@ impl Workspace {
                     closable,
                 } = tab;
                 let group = SharedString::from(format!("tab-group-{id}"));
-                // The close slot is reserved on every tab so widths never
-                // jump; its glyph shows on hover and on the active tab.
-                let close = if closable {
+                // The active tab keeps its close button in the row. On the
+                // others it floats over the end of the label on hover, so a
+                // compressed tab spends its width on the title, not on an
+                // empty slot; widths still never change on hover.
+                let close: Option<gpui::AnyElement> = if closable {
                     let close = self
                         .row_button(
                             SharedString::from(format!("close-tab-{id}")),
@@ -1804,16 +1815,30 @@ impl Workspace {
                             cx,
                         )
                         .flex_none();
-                    if active {
+                    Some(if active {
                         close.into_any_element()
                     } else {
-                        close
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .pl(px(style::S2))
+                            .pr(px(style::S2))
+                            .flex()
+                            .items_center()
+                            // The tab's own hover fill, so the label ends
+                            // cleanly under the button.
+                            .bg(style::hover())
                             .invisible()
                             .group_hover(group.clone(), |s| s.visible())
+                            .child(close)
                             .into_any_element()
-                    }
+                    })
+                } else if active {
+                    Some(div().flex_none().w(px(TAB_CLOSE)).into_any_element())
                 } else {
-                    div().flex_none().w(px(TAB_CLOSE)).into_any_element()
+                    None
                 };
                 self.shell_button(
                     SharedString::from(format!("tab-{id}")),
@@ -1836,7 +1861,7 @@ impl Workspace {
                 // toward the minimum before the strip scrolls.
                 .when(active, |tab| tab.flex_shrink_0())
                 .pl(px(style::S4))
-                .pr(px(style::S2))
+                .pr(px(if active { style::S2 } else { style::S4 }))
                 .gap(px(style::S3))
                 .border_r_1()
                 .border_color(style::line_soft())
@@ -1866,7 +1891,7 @@ impl Workspace {
                         .text_ellipsis()
                         .child(name),
                 )
-                .child(close)
+                .children(close)
                 .into_any_element()
             })
             .collect();

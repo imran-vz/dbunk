@@ -14,9 +14,63 @@ use gpui::{
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-/// Width of the catalog search field and of the kind column in object rows.
+/// Width of the catalog search field.
 const CATALOG_SEARCH: f32 = 260.;
-const CATALOG_KIND: f32 = 120.;
+
+/// Name, schema, kind, then the comment in the remaining width.
+fn catalog_columns() -> [crate::ui::TableColumn; 4] {
+    use crate::ui::TableColumn;
+    [
+        TableColumn::fixed("Name", 320.).mono(),
+        TableColumn::fixed("Schema", 160.).mono(),
+        TableColumn::fixed("Kind", 150.),
+        TableColumn::flex("Comment"),
+    ]
+}
+/// The unquoted object name, with a routine's argument list.
+fn display_name(row: &crate::catalog::Row) -> String {
+    match &row.entry.identity_args {
+        Some(args) => format!("{}({args})", row.entry.name),
+        None => row.entry.name.clone(),
+    }
+}
+/// A comment's first line, bounded for a single table cell.
+fn one_line(comment: &str) -> String {
+    const MAX: usize = 200;
+    let line = comment.lines().next().unwrap_or_default();
+    let mut chars = line.chars();
+    let mut text: String = chars.by_ref().take(MAX).collect();
+    if chars.next().is_some() || comment.lines().nth(1).is_some() {
+        text.push('…');
+    }
+    text
+}
+/// The row's kind icon. Cluster-level kinds the navigator tree has no
+/// glyph for get their own, so no row falls back to a bare dot.
+fn row_icon(kind: crate::catalog::Kind) -> (&'static str, gpui::Rgba) {
+    match kind {
+        crate::catalog::Kind::Role => ("icons/user_check.svg", crate::style::dim()),
+        crate::catalog::Kind::Tablespace => ("icons/server.svg", crate::style::dim()),
+        kind => crate::style::kind_icon(tree_kind(kind)),
+    }
+}
+fn tree_kind(kind: crate::catalog::Kind) -> crate::style::TreeKind {
+    use crate::{catalog::Kind, style::TreeKind as T};
+    use dbunk_lib::backend::objects::PgObjectKind as K;
+    match kind {
+        Kind::Object(K::Schema) => T::Schema,
+        Kind::Object(K::Table) => T::Table,
+        Kind::Object(K::View) => T::View,
+        Kind::Object(K::MaterializedView) => T::MaterializedView,
+        Kind::Object(K::ForeignTable) => T::ForeignTable,
+        Kind::Object(K::Function | K::Procedure | K::Aggregate) => T::Routine,
+        Kind::Object(K::Sequence) => T::Sequence,
+        Kind::Object(K::Type | K::Domain) => T::Type,
+        Kind::Object(K::Extension) => T::Extension,
+        Kind::EventTrigger => T::Event,
+        Kind::Role | Kind::Tablespace => T::Other,
+    }
+}
 
 mod ddl_export;
 mod maintenance;
@@ -125,6 +179,11 @@ pub struct CatalogView {
     root: FocusHandle,
     list: FocusHandle,
     buttons: Vec<FocusHandle>,
+    /// The open Actions menu's keyboard state.
+    menu: Option<crate::ui::popover::MenuNav>,
+    menu_anchor: crate::ui::popover::AnchorSlot,
+    menu_focus: FocusHandle,
+    menu_trigger: FocusHandle,
     scroll: UniformListScrollHandle,
     previous_focus: Option<FocusHandle>,
     editable: bool,
@@ -145,7 +204,11 @@ impl CatalogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| Editor::single_line(window, cx));
+        let search = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Search objects", window, cx);
+            editor
+        });
         let accessible = cx.new(|cx| {
             AccessibleEditor::field(
                 search.clone(),
@@ -217,6 +280,10 @@ impl CatalogView {
             root: cx.focus_handle(),
             list: cx.focus_handle(),
             buttons: (0..20).map(|_| cx.focus_handle()).collect(),
+            menu: None,
+            menu_anchor: crate::ui::popover::anchor_slot(),
+            menu_focus: cx.focus_handle(),
+            menu_trigger: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             previous_focus: None,
             editable: true,
@@ -929,6 +996,233 @@ impl CatalogView {
         let _ = window;
         cx.notify();
     }
+    /// The Actions menu: drafts and tools that are not a direct action on
+    /// the selected row, grouped create / change / tools / drop. `None` is a
+    /// divider; the flag marks a destructive row.
+    fn menu_entries(&self, cx: &gpui::App) -> Vec<Option<(&'static str, Action, bool)>> {
+        let schema_draft = self.schema_recovery.is_some()
+            || self
+                .schema
+                .as_ref()
+                .is_some_and(|schema| schema.read(cx).has_changes());
+        vec![
+            Some((
+                if schema_draft {
+                    "Schema draft"
+                } else {
+                    "Create schema"
+                },
+                Action::Schema,
+                false,
+            )),
+            Some(("Create view", Action::CreateView, false)),
+            Some(("Create index", Action::CreateIndex, false)),
+            Some(("Add enum value", Action::AddEnumValue, false)),
+            None,
+            Some((
+                if self.has_schema_alter_changes(cx) {
+                    "Schema change draft"
+                } else {
+                    "Alter schema"
+                },
+                Action::SchemaAlter,
+                false,
+            )),
+            Some(("Table change draft", Action::TableDdl, false)),
+            Some(("Sequence", Action::Sequence, false)),
+            None,
+            Some(("Export DDL", Action::DdlExport, false)),
+            Some(("Maintenance", Action::Maintenance, false)),
+            None,
+            Some(("Drop impact", Action::DropImpact, false)),
+            Some(("Drop object", Action::DropObject, true)),
+        ]
+    }
+    /// The menu's rows without dividers, in `MenuNav` order.
+    fn menu_actions(&self, cx: &gpui::App) -> Vec<(&'static str, Action, bool)> {
+        self.menu_entries(cx).into_iter().flatten().collect()
+    }
+    fn menu_enabled(&self, cx: &gpui::App) -> bool {
+        self.menu_actions(cx)
+            .iter()
+            .any(|(_, action, _)| self.enabled(*action))
+    }
+    fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            self.close_menu(window, cx);
+            return;
+        }
+        if !self.menu_enabled(cx) {
+            return;
+        }
+        let actions = self.menu_actions(cx);
+        let mut nav = crate::ui::popover::MenuNav::new(actions.len());
+        nav.highlighted = actions
+            .iter()
+            .position(|(_, action, _)| self.enabled(*action))
+            .unwrap_or(0);
+        self.menu = Some(nav);
+        window.focus(&self.menu_focus, cx);
+        cx.notify();
+    }
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            if self.menu_focus.contains_focused(window, cx) {
+                window.focus(&self.menu_trigger, cx);
+            }
+            cx.notify();
+        }
+    }
+    /// Runs a menu row. The trigger takes focus first so a tool that does
+    /// not claim focus leaves it on a live control, not the closed panel.
+    fn choose_menu(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.enabled(action) {
+            return;
+        }
+        self.close_menu(window, cx);
+        self.activate(action, window, cx);
+    }
+    fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(nav) = self.menu.as_mut() else {
+            return;
+        };
+        match nav.key(&event.keystroke.key) {
+            crate::ui::popover::MenuKey::Moved => cx.notify(),
+            crate::ui::popover::MenuKey::Dismiss => self.close_menu(window, cx),
+            crate::ui::popover::MenuKey::Activate(index) => {
+                if let Some((_, action, _)) = self.menu_actions(cx).get(index).copied() {
+                    self.choose_menu(action, window, cx);
+                }
+            }
+            crate::ui::popover::MenuKey::Ignored => return,
+        }
+        cx.stop_propagation();
+    }
+    /// Shown in place of the list while no catalog is loaded: what is
+    /// missing and, when disconnected, the one action that fixes it.
+    fn empty_list(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let (title, body, connect) = if self.controls.is_none() && self.busy {
+            (
+                "Connecting…",
+                "Opening a session for this connection.",
+                false,
+            )
+        } else if self.controls.is_none() {
+            (
+                "Not connected",
+                "Connect to list schemas, tables and other objects.",
+                true,
+            )
+        } else if self.busy {
+            (
+                "Loading objects…",
+                "Reading the catalog from the server.",
+                false,
+            )
+        } else {
+            ("No objects loaded", "Refresh to read the catalog.", false)
+        };
+        let action = connect.then(|| {
+            let weak = cx.entity().downgrade();
+            let enabled = self.enabled(Action::Connect);
+            crate::ui::button(
+                ("catalog-action", 0usize),
+                "Connect",
+                crate::ui::Variant::Primary,
+                enabled,
+            )
+            .track_focus(&self.buttons[0])
+            .tab_stop(enabled)
+            .tab_index(0)
+            .on_click(cx.listener(|this, _, window, cx| this.activate(Action::Connect, window, cx)))
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                weak.update(cx, |this, cx| this.activate(Action::Connect, window, cx))
+                    .ok();
+            })
+            .into_any_element()
+        });
+        crate::ui::empty_state("icons/database_zap.svg", title, Some(body.into()), action)
+            .into_any_element()
+    }
+    fn menu_button(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        let enabled = self.menu_enabled(cx);
+        let open = self.menu.is_some();
+        let weak = cx.entity().downgrade();
+        crate::ui::tool_button("catalog-actions", "Actions", None, enabled, false)
+            .aria_expanded(open)
+            .relative()
+            .when(open, |button| button.bg(crate::style::hover()))
+            .child(
+                gpui::svg()
+                    .path("icons/chevron_down.svg")
+                    .size(px(crate::style::ICON))
+                    .flex_none()
+                    .text_color(if enabled {
+                        crate::style::dim()
+                    } else {
+                        crate::style::faint()
+                    }),
+            )
+            .child(crate::ui::popover::probe(self.menu_anchor.clone()))
+            .track_focus(&self.menu_trigger)
+            .tab_stop(enabled)
+            .tab_index(0)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx)))
+            .on_a11y_action(gpui::accesskit::Action::Click, move |_, window, cx| {
+                weak.update(cx, |this, cx| this.toggle_menu(window, cx))
+                    .ok();
+            })
+            .into_any_element()
+    }
+    fn render_menu(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let nav = self.menu?;
+        let anchor = self.menu_anchor.get()?;
+        let mut panel = crate::ui::popover::panel("catalog-actions-menu", Role::Menu, "Actions")
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(Self::menu_key))
+            .on_mouse_down_out(
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    // The trigger's own click toggles; closing here would reopen it.
+                    if !anchor.contains(&event.position) {
+                        this.menu = None;
+                        cx.notify();
+                    }
+                }),
+            );
+        let mut index = 0;
+        for entry in self.menu_entries(cx) {
+            let Some((label, action, danger)) = entry else {
+                panel = panel.child(crate::ui::popover::divider());
+                continue;
+            };
+            let enabled = self.enabled(action);
+            let highlighted = nav.highlighted == index;
+            let id = ("catalog-menu-item", index);
+            let item = if danger {
+                crate::ui::popover::danger_item(id, label, None, highlighted, enabled)
+            } else {
+                crate::ui::popover::item(id, label, None, None, highlighted, enabled)
+            };
+            let weak = cx.entity().downgrade();
+            panel = panel.child(
+                item.on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_menu(action, window, cx)),
+                )
+                .on_a11y_action(
+                    gpui::accesskit::Action::Click,
+                    move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.choose_menu(action, window, cx))
+                            .ok();
+                    },
+                ),
+            );
+            index += 1;
+        }
+        Some(
+            crate::ui::popover::layer(anchor, crate::ui::popover::Placement::BelowEnd, panel)
+                .into_any_element(),
+        )
+    }
     fn button(
         &self,
         index: usize,
@@ -940,7 +1234,21 @@ impl CatalogView {
         let enabled = self.enabled(action);
         // The shared toolbar button: label is the AX name, disabled state is
         // exposed by the primitive.
-        crate::ui::tool_button(("catalog-action", index), label, None, enabled, false)
+        // Row and session actions carry their icon; the label stays the AX
+        // name.
+        let icon = match action {
+            Action::Search => Some("icons/magnifying_glass.svg"),
+            Action::Clear => Some("icons/eraser.svg"),
+            Action::Open => Some("icons/arrow_up_right.svg"),
+            Action::Structure => Some("icons/list_tree.svg"),
+            Action::Describe => Some("icons/info.svg"),
+            Action::Copy => Some("icons/copy.svg"),
+            Action::Connect => Some("icons/power.svg"),
+            Action::Refresh => Some("icons/rotate_cw.svg"),
+            Action::Cancel => Some("icons/stop.svg"),
+            _ => None,
+        };
+        crate::ui::tool_button(("catalog-action", index), label, icon, enabled, false)
             .track_focus(&self.buttons[index])
             .tab_stop(enabled)
             .tab_index(0)
@@ -1043,17 +1351,21 @@ impl Render for CatalogView {
         let properties: Vec<(SharedString, Option<SharedString>)> = selected
             .map(|row| {
                 vec![
-                    ("Kind".into(), Some(row.kind.label().into())),
-                    ("Name".into(), Some(row.qualified().into())),
-                    (
-                        "Comment".into(),
-                        row.entry
-                            .comment
-                            .clone()
-                            .filter(|comment| !comment.is_empty())
-                            .map(Into::into),
-                    ),
+                    // The list shows the readable name; this is the exact
+                    // quoted identity that Copy identity copies.
+                    ("Identity".into(), Some(row.qualified().into())),
                 ]
+                .into_iter()
+                // The row shows a comment's first line; the full text
+                // appears here only when there is one.
+                .chain(
+                    row.entry
+                        .comment
+                        .clone()
+                        .filter(|comment| !comment.is_empty())
+                        .map(|comment| ("Comment".into(), Some(comment.into()))),
+                )
+                .collect::<Vec<_>>()
             })
             .unwrap_or_default();
         let truncated = self
@@ -1148,34 +1460,34 @@ impl Render for CatalogView {
                     && !modifiers.alt
                     && !modifiers.platform
                 {
+                    // Tab leaves an open menu; it never strands focus there.
+                    this.menu = None;
+                    // Visual order: search, row actions, the menu, session
+                    // controls, then the list.
                     let handles = std::iter::once(this.search.focus_handle(cx))
                         .chain(
-                            this.buttons
-                                .iter()
-                                .zip([
-                                    Action::Connect,
-                                    Action::Refresh,
-                                    Action::Cancel,
-                                    Action::Search,
-                                    Action::Open,
-                                    Action::Copy,
-                                    Action::Clear,
-                                    Action::Describe,
-                                    Action::DropImpact,
-                                    Action::Schema,
-                                    Action::Maintenance,
-                                    Action::Structure,
-                                    Action::DdlExport,
-                                    Action::TableDdl,
-                                    Action::Sequence,
-                                    Action::SchemaAlter,
-                                    Action::DropObject,
-                                    Action::CreateView,
-                                    Action::CreateIndex,
-                                    Action::AddEnumValue,
-                                ])
-                                .filter(|(_, action)| this.enabled(*action))
-                                .map(|(focus, _)| focus.clone()),
+                            [
+                                (3, Action::Search),
+                                (6, Action::Clear),
+                                (4, Action::Open),
+                                (11, Action::Structure),
+                                (7, Action::Describe),
+                                (5, Action::Copy),
+                            ]
+                            .into_iter()
+                            .filter(|(_, action)| this.enabled(*action))
+                            .map(|(index, _)| this.buttons[index].clone()),
+                        )
+                        .chain(this.menu_enabled(cx).then(|| this.menu_trigger.clone()))
+                        .chain(
+                            [
+                                (0, Action::Connect),
+                                (2, Action::Cancel),
+                                (1, Action::Refresh),
+                            ]
+                            .into_iter()
+                            .filter(|(_, action)| this.enabled(*action))
+                            .map(|(index, _)| this.buttons[index].clone()),
                         )
                         .chain(std::iter::once(this.list.clone()))
                         .collect::<Vec<_>>();
@@ -1243,51 +1555,21 @@ impl Render for CatalogView {
                     .child(self.button(7, "Describe", Action::Describe, cx))
                     .child(self.button(5, "Copy identity", Action::Copy, cx))
                     .child(crate::ui::grow())
-                    .child(self.button(0, "Connect", Action::Connect, cx))
-                    .child(self.button(1, "Refresh", Action::Refresh, cx))
-                    .child(self.button(2, "Cancel", Action::Cancel, cx)),
-            )
-            .child(
-                // Change drafts; destructive actions last, after a rule.
-                crate::ui::toolbar()
-                    .child(
-                        self.button(
-                            9,
-                            if self.schema_recovery.is_some()
-                                || self
-                                    .schema
-                                    .as_ref()
-                                    .is_some_and(|schema| schema.read(cx).has_changes())
-                            {
-                                "Schema draft"
-                            } else {
-                                "Create schema"
-                            },
-                            Action::Schema,
-                            cx,
-                        ),
-                    )
-                    .child(self.button(
-                        15,
-                        if self.has_schema_alter_changes(cx) {
-                            "Schema change draft"
-                        } else {
-                            "Alter schema"
-                        },
-                        Action::SchemaAlter,
-                        cx,
-                    ))
-                    .child(self.button(17, "Create view", Action::CreateView, cx))
-                    .child(self.button(18, "Create index", Action::CreateIndex, cx))
-                    .child(self.button(19, "Add enum value", Action::AddEnumValue, cx))
-                    .child(self.button(14, "Sequence", Action::Sequence, cx))
-                    .child(self.button(13, "Table change draft", Action::TableDdl, cx))
-                    .child(self.button(12, "Export DDL", Action::DdlExport, cx))
-                    .child(self.button(10, "Maintenance", Action::Maintenance, cx))
+                    // Drafts and tools live in one menu; a session control
+                    // shows only while it applies.
+                    .child(self.menu_button(cx))
                     .child(crate::ui::separator())
-                    .child(self.button(8, "Drop impact", Action::DropImpact, cx))
-                    .child(self.button(16, "Drop object", Action::DropObject, cx)),
+                    // With nothing loaded, Connect is the page's primary
+                    // action in the empty state instead.
+                    .when(self.controls.is_none() && self.catalog.is_some(), |bar| {
+                        bar.child(self.button(0, "Connect", Action::Connect, cx))
+                    })
+                    .when(self.controls.is_some() && self.busy, |bar| {
+                        bar.child(self.button(2, "Cancel", Action::Cancel, cx))
+                    })
+                    .child(self.button(1, "Refresh", Action::Refresh, cx)),
             )
+            .children(self.render_menu(cx))
             .children(self.schema_edit_banner(cx))
             .when(!truncated.is_empty(), |root| {
                 root.child(
@@ -1318,74 +1600,112 @@ impl Render for CatalogView {
                     .tab_index(0)
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        uniform_list(
-                            "catalog-rows",
-                            self.visible.len(),
-                            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
-                                let focused = this.list.is_focused(window);
-                                range
-                                    .map(|position| {
-                                        let index = this.visible[position];
-                                        let row = &this.catalog.as_ref().unwrap().rows[index];
-                                        let label = row.label();
-                                        let kind = row.kind.label();
-                                        let name = row.qualified();
-                                        let selected = position == this.selected;
-                                        crate::ui::list_row(
-                                            ("catalog-object", index),
-                                            selected,
-                                            focused,
-                                        )
-                                        .role(Role::ListBoxOption)
-                                        .aria_label(label)
-                                        .aria_selected(selected)
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .w(px(CATALOG_KIND))
-                                                .truncate()
-                                                .text_color(crate::style::dim())
-                                                .child(kind),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_family(crate::style::MONO)
-                                                .text_size(px(crate::style::FONT_DATA))
-                                                .child(SharedString::from(name)),
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.selected = position;
-                                                window.focus(&this.list, cx);
-                                                cx.notify();
-                                            }),
-                                        )
-                                    })
-                                    .collect()
-                            }),
-                        )
-                        .track_scroll(&self.scroll)
-                        .h_full(),
-                    ),
+                    .child(if self.catalog.is_none() {
+                        self.empty_list(cx)
+                    } else {
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .child(crate::ui::data_table_header(&catalog_columns()))
+                            .child(
+                                div().flex_1().min_h_0().child(
+                                    uniform_list(
+                                        "catalog-rows",
+                                        self.visible.len(),
+                                        cx.processor(
+                                            |this, range: std::ops::Range<usize>, window, cx| {
+                                                let focused = this.list.is_focused(window);
+                                                range
+                                                    .map(|position| {
+                                                        let index = this.visible[position];
+                                                        let row =
+                                                            &this.catalog.as_ref().unwrap().rows
+                                                                [index];
+                                                        let label = row.label();
+                                                        let selected = position == this.selected;
+                                                        let (icon, color) = row_icon(row.kind);
+                                                        let columns = catalog_columns();
+                                                        let item = crate::ui::data_table_row(
+                                                            ("catalog-object", index),
+                                                            [
+                                                                crate::ui::data_cell_with_icon(
+                                                                    &columns[0],
+                                                                    icon,
+                                                                    color,
+                                                                    display_name(row).into(),
+                                                                ),
+                                                                crate::ui::data_cell(
+                                                                    &columns[1],
+                                                                    row.schema
+                                                                        .clone()
+                                                                        .map(Into::into),
+                                                                )
+                                                                .text_color(crate::style::dim()),
+                                                                crate::ui::data_cell(
+                                                                    &columns[2],
+                                                                    Some(row.kind.label().into()),
+                                                                )
+                                                                .text_color(crate::style::dim()),
+                                                                crate::ui::data_cell(
+                                                                    &columns[3],
+                                                                    row.entry
+                                                                        .comment
+                                                                        .as_deref()
+                                                                        .filter(|comment| {
+                                                                            !comment.is_empty()
+                                                                        })
+                                                                        .map(|comment| {
+                                                                            one_line(comment).into()
+                                                                        }),
+                                                                )
+                                                                .text_color(crate::style::dim()),
+                                                            ],
+                                                            selected,
+                                                            focused,
+                                                        )
+                                                        .role(Role::ListBoxOption)
+                                                        .aria_label(label)
+                                                        .aria_selected(selected)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.selected = position;
+                                                                window.focus(&this.list, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ));
+                                                        // A full-width column parent, so the
+                                                        // row and its highlight span the list.
+                                                        div().w_full().flex().flex_col().child(item)
+                                                    })
+                                                    .collect()
+                                            },
+                                        ),
+                                    )
+                                    .track_scroll(&self.scroll)
+                                    .h_full(),
+                                ),
+                            )
+                            .into_any_element()
+                    }),
             )
-            .child(
-                div()
-                    .id("catalog-selection")
-                    .role(Role::Label)
-                    .aria_label(details.clone())
-                    .flex_none()
-                    .max_h(px(140.))
-                    .overflow_y_scroll()
-                    .px(px(crate::style::INSET_CONTENT))
-                    .py(px(crate::style::S4))
-                    .border_t_1()
-                    .border_color(crate::style::line_soft())
-                    .child(crate::ui::property_list(properties)),
-            )
+            .when(!properties.is_empty(), |root| {
+                root.child(
+                    div()
+                        .id("catalog-selection")
+                        .role(Role::Label)
+                        .aria_label(details.clone())
+                        .flex_none()
+                        .max_h(px(140.))
+                        .overflow_y_scroll()
+                        .px(px(crate::style::INSET_CONTENT))
+                        .py(px(crate::style::S4))
+                        .border_t_1()
+                        .border_color(crate::style::line_soft())
+                        .child(crate::ui::property_list(properties.clone())),
+                )
+            })
             .child(
                 crate::ui::status_line().child(
                     div()
@@ -1428,5 +1748,36 @@ impl Render for CatalogView {
                 |root, view| root.child(div().h(px(330.)).flex_shrink_0().child(view)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_cell_is_one_bounded_line() {
+        assert_eq!(one_line("short"), "short");
+        assert_eq!(one_line(""), "");
+        // A later line or an over-long first line is marked as cut.
+        assert_eq!(one_line("first\nsecond"), "first…");
+        let long = one_line(&"é".repeat(500));
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn every_kind_has_an_icon_and_only_the_comment_column_flexes() {
+        use crate::catalog::Kind;
+        for kind in [Kind::Role, Kind::Tablespace, Kind::EventTrigger] {
+            assert_ne!(row_icon(kind).0, "icons/circle.svg");
+        }
+        let columns = catalog_columns();
+        let flexible = columns
+            .iter()
+            .filter(|column| matches!(column.track, crate::ui::Track::Flex))
+            .count();
+        assert_eq!(flexible, 1);
+        assert!(matches!(columns[3].track, crate::ui::Track::Flex));
     }
 }

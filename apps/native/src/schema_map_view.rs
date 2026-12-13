@@ -67,6 +67,24 @@ enum Action {
     CancelFile,
     Scope(Scope),
 }
+/// Occasional map actions, kept in the Actions menu instead of the bars:
+/// layout resets, viewport files, the glossary, then clearing the map.
+/// `None` is a divider; the flag marks the destructive row.
+const MENU: [Option<(Action, bool)>; 9] = [
+    Some((Action::ResetLayout, false)),
+    Some((Action::Defaults, false)),
+    None,
+    Some((Action::Svg, false)),
+    Some((Action::Png, false)),
+    None,
+    Some((Action::Glossary, false)),
+    None,
+    Some((Action::Clear, true)),
+];
+/// True for an action that lives in the Actions menu, not on a bar.
+fn in_menu(action: Action) -> bool {
+    MENU.iter().flatten().any(|(entry, _)| *entry == action)
+}
 const ACTIONS: [(Action, &str); 23] = [
     (Action::Connect, "Connect"),
     (Action::Refresh, "Refresh map"),
@@ -215,6 +233,11 @@ pub struct SchemaMapView {
     canvas_focus: FocusHandle,
     details: FocusHandle,
     buttons: Vec<FocusHandle>,
+    /// The open Actions menu's keyboard state.
+    menu: Option<crate::ui::popover::MenuNav>,
+    menu_anchor: crate::ui::popover::AnchorSlot,
+    menu_focus: FocusHandle,
+    menu_trigger: FocusHandle,
     scope_buttons: Vec<FocusHandle>,
     previous_focus: Option<FocusHandle>,
     scroll: UniformListScrollHandle,
@@ -278,6 +301,10 @@ impl SchemaMapView {
             canvas_focus: cx.focus_handle(),
             details: cx.focus_handle(),
             buttons: ACTIONS.iter().map(|_| cx.focus_handle()).collect(),
+            menu: None,
+            menu_anchor: crate::ui::popover::anchor_slot(),
+            menu_focus: cx.focus_handle(),
+            menu_trigger: cx.focus_handle(),
             scope_buttons: (0..3).map(|_| cx.focus_handle()).collect(),
             previous_focus: None,
             scroll: UniformListScrollHandle::new(),

@@ -3,12 +3,23 @@ impl TableCopyView {
     fn button(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let (action, default) = ACTIONS[index];
         let store = self.store.read(cx);
-        let label = match action {
-            Action::Source => format!("Source: {}", self.connection_label(self.source.as_deref())),
-            Action::Destination => format!(
+        // Each connection picker sits under its own Source or Destination
+        // heading, so its face shows only the connection; the AX name keeps
+        // the side.
+        let side_name = match action {
+            Action::Source => Some(format!(
+                "Source: {}",
+                self.connection_label(self.source.as_deref())
+            )),
+            Action::Destination => Some(format!(
                 "Destination: {}",
                 self.connection_label(self.destination.as_deref())
-            ),
+            )),
+            _ => None,
+        };
+        let label = match action {
+            Action::Source => self.connection_label(self.source.as_deref()),
+            Action::Destination => self.connection_label(self.destination.as_deref()),
             Action::Apply
                 if self
                     .selected
@@ -23,12 +34,20 @@ impl TableCopyView {
         };
         let enabled = self.enabled(action, cx);
         let weak = cx.weak_entity();
+        // Apply is the one accent action; the setup steps (pick connections,
+        // prepare) are raised so they read as the way forward, and the
+        // per-job actions stay quiet.
         let button = if matches!(action, Action::Apply) {
             crate::ui::tool_button_accent(("table-copy-action", index), label, None, enabled)
         } else {
-            crate::ui::tool_button(("table-copy-action", index), label, None, enabled, false)
+            let raised = matches!(
+                action,
+                Action::Source | Action::Destination | Action::Prepare
+            );
+            crate::ui::tool_button(("table-copy-action", index), label, None, enabled, raised)
         };
         button
+            .when_some(side_name, |button, name| button.aria_label(name))
             .track_focus(&self.buttons[index])
             .tab_stop(enabled)
             .tab_index(0)
@@ -277,55 +296,60 @@ impl TableCopyView {
 impl Render for TableCopyView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_fields(window, cx);
+        // Tool scaffold shared with CSV transfer and Backup / Restore: a
+        // header row, then one `TOOL_COLUMN` of headed sections.
+        let header = crate::ui::tool_header(
+            "Table copy",
+            None,
+            vec![
+                self.button(REFRESH, cx),
+                crate::ui::info_hint(
+                    "table-copy-boundaries",
+                    "Append matching columns in one destination transaction. No table creation or replacement. Identity values are copied; destination defaults and generated expressions remain authoritative. Cancellation after COMMIT cannot undo copied rows. Jobs survive tab closure.",
+                )
+                .into_any_element(),
+            ],
+        );
         let mut content = div()
             .flex()
             .flex_col()
-            .gap(px(crate::style::S4))
-            .pb(px(crate::style::INSET_CONTENT))
-            .child(
-                crate::ui::toolbar()
-                    .children((0..ACTIONS.len()).map(|index| self.button(index, cx)))
-                    .child(crate::ui::grow())
-                    .child(crate::ui::info_hint(
-                        "table-copy-boundaries",
-                        "Append matching columns in one destination transaction. No table creation or replacement. Identity values are copied; destination defaults and generated expressions remain authoritative. Cancellation after COMMIT cannot undo copied rows. Jobs survive tab closure.",
-                    )),
-            )
+            .gap(px(crate::style::S5))
+            .py(px(crate::style::S5))
             .child(label("table-copy-status", self.status.clone()).text_color(crate::style::dim()));
         if let Some(message) = self.store.read(cx).message() {
             content = content.child(label("table-copy-store-message", message.to_owned()));
         }
-        // Source and destination side by side: schema over table in each.
-        if !self.fields.is_empty() {
-            let column = |range: std::ops::Range<usize>| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(crate::style::S5))
-                    .children(range.filter_map(|index| {
-                        let field = self.fields.get(index)?;
-                        Some(crate::ui::labelled(
-                            FIELD_LABELS[index],
-                            crate::object_ddl_view::well(field.clone()),
-                            None,
-                        ))
-                    }))
-            };
-            content = content.child(
-                div()
-                    .w_full()
-                    .max_w(px(
-                        crate::style::TOOL_COLUMN + 2. * crate::style::INSET_CONTENT
+        // Source and destination side by side: connection, schema, table.
+        let side = |title: &'static str, button: usize, range: std::ops::Range<usize>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(crate::style::S5))
+                .child(crate::ui::heading(title))
+                .child(div().flex().child(self.button(button, cx)))
+                .children(range.filter_map(|index| {
+                    let field = self.fields.get(index)?;
+                    Some(crate::ui::labelled(
+                        SIDE_LABELS[index],
+                        crate::object_ddl_view::well(field.clone()),
+                        None,
                     ))
-                    .px(px(crate::style::INSET_CONTENT))
-                    .flex()
-                    .gap(px(crate::style::S5))
-                    .child(column(0..2))
-                    .child(column(2..4)),
-            );
-        }
+                }))
+        };
+        content = content.child(
+            div()
+                .w_full()
+                .max_w(px(
+                    crate::style::TOOL_COLUMN + 2. * crate::style::INSET_CONTENT
+                ))
+                .px(px(crate::style::INSET_CONTENT))
+                .flex()
+                .gap(px(crate::style::S6))
+                .child(side("Source", SOURCE, 0..2))
+                .child(side("Destination", DESTINATION, 2..4)),
+        );
         if self.choosing.is_some() {
             content = content.child(
                 div()
@@ -342,7 +366,33 @@ impl Render for TableCopyView {
                     .child(self.choices(cx)),
             );
         }
-        if !self.ids(cx).is_empty() {
+        content = content.child(
+            div()
+                .px(px(crate::style::INSET_CONTENT))
+                .flex()
+                .child(self.button(PREPARE, cx)),
+        );
+        // Per-job actions sit with the job list and only once there is a job
+        // (or an action is already possible), so the page never leads with a
+        // row of disabled buttons.
+        let has_jobs = !self.ids(cx).is_empty();
+        let job_actions: Vec<usize> = JOB_ACTIONS
+            .filter(|index| has_jobs || self.enabled(ACTIONS[*index].0, cx))
+            .collect();
+        if !job_actions.is_empty() {
+            content = content.child(
+                div()
+                    .mt(px(crate::style::S4))
+                    .px(px(crate::style::INSET_CONTENT))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(crate::style::S2))
+                    .child(crate::ui::heading("Copy jobs").mr(px(crate::style::S4)))
+                    .children(job_actions.into_iter().map(|index| self.button(index, cx))),
+            );
+        }
+        if has_jobs {
             content = content.child(
                 div()
                     .id("table-copy-jobs")
@@ -414,11 +464,28 @@ impl Render for TableCopyView {
             .text_color(crate::style::text())
             .text_size(px(crate::style::FONT))
             .capture_key_down(cx.listener(Self::key))
-            .overflow_y_scroll()
-            .track_scroll(&self.details_scroll)
-            .child(content)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id("table-copy-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.details_scroll)
+                    .child(content),
+            )
     }
 }
+/// Indices into `ACTIONS`, by where the page places each button.
+const SOURCE: usize = 0;
+const DESTINATION: usize = 1;
+const PREPARE: usize = 2;
+const REFRESH: usize = 3;
+const JOB_ACTIONS: std::ops::Range<usize> = 4..ACTIONS.len();
+/// Field labels under the Source and Destination headings.
+const SIDE_LABELS: [&str; 4] = ["Schema", "Table", "Schema", "Table"];
 /// Fixed heights of the connection, job and column lists.
 const CHOICES_HEIGHT: f32 = 120.;
 const JOBS_HEIGHT: f32 = 140.;

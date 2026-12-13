@@ -17,6 +17,8 @@ const CHECK_GAP: f32 = style::S4;
 const CHECK: f32 = 12.;
 /// Height of the sticky action band of the long editor pages.
 const ACTION_BAND: f32 = 52.;
+/// Top inset of a page that hangs from the top instead of being centred.
+const ANCHORED_TOP: f32 = 72.;
 
 /// One segment of a page's exclusive choice (engine, environment, TLS
 /// mode…) inside a `chip_row`: the selected segment is `raised` with `text`
@@ -55,7 +57,7 @@ pub(super) fn chip(
         } else {
             style::faint()
         })
-        .focus(|s| s.shadow(vec![ui::ring()]))
+        .focus_visible(|s| s.shadow(vec![ui::ring()]))
         .when_some(dot, |chip, color| {
             chip.child(
                 div()
@@ -103,8 +105,10 @@ pub(super) fn toggle_row(
             style::faint()
         })
         .when(enabled, |row| row.cursor_pointer())
-        .focus(|s| s.shadow(vec![ui::ring()]))
-        .child(ui::check_box(checked))
+        .focus_visible(|s| s.shadow(vec![ui::ring()]))
+        // The box centres on the label's first line, which is taller than
+        // `check_box`'s default offset assumes.
+        .child(ui::check_box(checked).mt(px(4.)))
         .child(div().flex_1().min_w_0().child(subject))
 }
 
@@ -539,29 +543,31 @@ impl Form {
                 endpoint = endpoint.child(input.col_span(2));
             }
         }
+        // Sign-in toggles are gathered into one row under the credentials:
+        // a checkbox in a grid cell beside a text field leaves the fields
+        // staggered and the boxes floating at label height.
+        let mut sign_in = Vec::new();
         if engine == Engine::Postgres {
-            endpoint = endpoint.child(div().col_span(2).child(self.button(
+            sign_in.push(self.button(
                 "Kerberos ticket",
                 FormAction::EngineToggle(engine::Toggle::PgTicket),
                 self.toggles.pg_ticket,
                 cx,
-            )));
-            endpoint = endpoint.child(div().col_span(2).child(self.button(
+            ));
+            sign_in.push(self.button(
                 "Use password file",
                 FormAction::EngineToggle(engine::Toggle::PgPassfile),
                 self.toggles.pg_passfile,
                 cx,
-            )));
+            ));
         }
         if engine == Engine::SqlServer {
-            endpoint = endpoint.child(div().col_span(2).child(self.button(
+            sign_in.push(self.button(
                 "Microsoft Entra token",
                 FormAction::EngineToggle(engine::Toggle::EntraToken),
                 self.toggles.aad_token,
                 cx,
-            )));
-        }
-        if engine == Engine::SqlServer {
+            ));
             for (toggle, label) in [
                 (engine::Toggle::AzureCli, "Azure CLI"),
                 (engine::Toggle::ManagedIdentity, "Managed identity"),
@@ -573,12 +579,12 @@ impl Form {
                 if self.toggles.always_encrypted && toggle == engine::Toggle::AzureRedirect {
                     continue;
                 }
-                endpoint = endpoint.child(div().col_span(2).child(self.button(
+                sign_in.push(self.button(
                     label,
                     FormAction::EngineToggle(toggle),
                     self.toggles.get(toggle),
                     cx,
-                )));
+                ));
             }
         }
         for key in ["user", "password"] {
@@ -593,6 +599,17 @@ impl Form {
                     },
                 );
             }
+        }
+        if !sign_in.is_empty() {
+            endpoint = endpoint.child(
+                div()
+                    .col_span_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(style::S7))
+                    .gap_y(px(style::S3))
+                    .children(sign_in),
+            );
         }
         if engine == Engine::SqlServer && self.toggles.always_encrypted {
             let pick = self.button(
@@ -825,18 +842,22 @@ impl Form {
                 "cql-routing",
             ],
         };
+        // Driver options are the long tail of rarely changed settings, so
+        // they follow Safety, Organization and the tunnel instead of
+        // pushing those a screen down.
+        let mut driver_options = None;
         if !driver_fields.is_empty() {
             let mut driver = grid(2);
-            if engine == Engine::Postgres
-                && matches!(self.kind, Kind::Connection { id: None })
-                && let Some(service) = field(self, "pg-service")
-            {
-                driver = driver.child(service).child(self.button(
-                    "Import service file…",
-                    FormAction::ImportService,
-                    false,
-                    cx,
-                ));
+            if engine == Engine::Postgres && matches!(self.kind, Kind::Connection { id: None }) {
+                // The import action rides in the field's row, like a file
+                // picker, instead of filling the neighbouring grid cell.
+                let import =
+                    self.button("Import service file…", FormAction::ImportService, false, cx);
+                if let Some(service) =
+                    self.text_field_with("pg-service", errors, false, Some(import))
+                {
+                    driver = driver.child(service.col_span_full());
+                }
             }
             if engine == Engine::Sqlite {
                 driver=driver.child(hint("Example: temp_store=memory,recursive_triggers=on. Setting synchronous=off risks data loss after a crash."));
@@ -932,7 +953,7 @@ impl Form {
             if engine == Engine::Sqlite {
                 driver=driver.child(hint(r#"Use [{"schema":"archive","path":"/data/archive.db","key":"passphrase"}]. Keys use {"archive":"…"}. Choose main (default), plain, passphrase or raw."#).col_span_full());
             }
-            content = content.child(ui::section("Driver options").child(driver));
+            driver_options = Some(ui::section("Driver options").child(driver));
         }
 
         // Safety
@@ -988,6 +1009,9 @@ impl Form {
             && let Some(view) = self.tunnel_view(cx)
         {
             content = content.child(ui::section("SSH tunnel").child(view));
+        }
+        if let Some(section) = driver_options {
+            content = content.child(section);
         }
         if let Some(view) = self.diagnosis.as_ref().and_then(diagnosis::State::view) {
             content = content.child(ui::section("Connection test").child(view));
@@ -1155,7 +1179,7 @@ impl Form {
                     .text_color(style::dim())
                     .cursor_pointer()
                     .hover(|s| s.bg(style::hover()).text_color(style::text()))
-                    .focus(|s| s.text_color(style::text()).shadow(vec![ui::ring()])),
+                    .focus_visible(|s| s.text_color(style::text()).shadow(vec![ui::ring()])),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(ui::tooltip("Close  esc"))
@@ -1218,6 +1242,7 @@ impl Render for Form {
         let width = self.page_width();
         let gate = matches!(self.kind, Kind::Credentials(_)) && !self.dismissible();
         let sticky = self.sticky_footer();
+        let anchored = matches!(self.kind, Kind::Credentials(_));
         let body = match &self.kind {
             Kind::Credentials(_) => self.credentials_view(&errors, cx),
             Kind::Connection { .. } => self.connection_view(&errors, cx),
@@ -1341,14 +1366,25 @@ impl Render for Form {
                             .w_full()
                             // Short pages sit a little above the optical
                             // centre; long editors start at the top.
-                            .when(!sticky, |column| {
+                            // The storage page changes height with the
+                            // chosen option (password fields come and go);
+                            // centring it would move the title and the
+                            // cards under the pointer, so it hangs from a
+                            // fixed top inset instead.
+                            .when(!sticky && !anchored, |column| {
                                 column.min_h(gpui::relative(1.)).justify_center()
                             })
                             .flex()
                             .flex_col()
                             .items_center()
                             .px(px(style::S7))
-                            .pt(px(if sticky { style::S4 } else { style::S7 }))
+                            .pt(px(if sticky {
+                                style::S4
+                            } else if anchored {
+                                ANCHORED_TOP
+                            } else {
+                                style::S7
+                            }))
                             .pb(px(if sticky { style::S7 } else { 64. }))
                             .child(ui::appear(
                                 SharedString::from(format!("form-page-{}", self.page_key())),

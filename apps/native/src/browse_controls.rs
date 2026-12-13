@@ -96,7 +96,13 @@ struct Field {
 
 impl Field {
     fn new(label: &'static str, window: &mut Window, cx: &mut Context<BrowseControls>) -> Self {
-        let editor = cx.new(|cx| Editor::single_line(window, cx));
+        // The label doubles as the placeholder, so an empty field in a bar
+        // or popover says what it takes.
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(label, window, cx);
+            editor
+        });
         let accessible = cx.new(|cx| AccessibleEditor::field(editor.clone(), label, false, cx));
         Self { editor, accessible }
     }
@@ -193,7 +199,7 @@ impl BrowseControls {
     pub fn new(state: BrowseState, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let raw = Field::new("SQL filter", window, cx);
         let name = Field::new("Preset name", window, cx);
-        let search = Field::new("Search columns to sort", window, cx);
+        let search = Field::new("Search columns", window, cx);
         let subscriptions = vec![
             cx.subscribe(&raw.editor, |_, _, event: &EditorEvent, cx| {
                 if matches!(event, EditorEvent::BufferEdited) {

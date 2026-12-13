@@ -16,14 +16,23 @@ pub const INSET: f32 = style::INSET_CONTENT;
 /// Narrowest a section column shrinks to before its text truncates away.
 const MIN_CELL: f32 = 32.;
 
-/// One column of a section table. `fill` columns share the spare width and
-/// never shrink below `width`; the others are exactly `width` pixels.
+/// How readily a column gives up width on a page narrower than its table.
+/// Short, exact columns (names, flags, keys) hold their width; long prose
+/// and expressions truncate first, since Details shows them in full.
+pub const SHRINK_HOLD: f32 = 1.;
+pub const SHRINK_EARLY: f32 = 4.;
+pub const SHRINK_FIRST: f32 = 20.;
+
+/// One column of a section table. `fill` columns share the spare width;
+/// the others prefer exactly `width` pixels. On a narrow page columns give
+/// way in `shrink` order, so a key column is not cut to save a blank one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColumnSpec {
     pub title: &'static str,
     pub width: f32,
     pub fill: bool,
     pub mono: bool,
+    pub shrink: f32,
 }
 pub const fn fixed(title: &'static str, width: f32) -> ColumnSpec {
     ColumnSpec {
@@ -31,6 +40,7 @@ pub const fn fixed(title: &'static str, width: f32) -> ColumnSpec {
         width,
         fill: false,
         mono: false,
+        shrink: SHRINK_HOLD,
     }
 }
 pub const fn fill(title: &'static str, width: f32) -> ColumnSpec {
@@ -39,6 +49,7 @@ pub const fn fill(title: &'static str, width: f32) -> ColumnSpec {
         width,
         fill: true,
         mono: false,
+        shrink: SHRINK_FIRST,
     }
 }
 pub const fn mono(spec: ColumnSpec) -> ColumnSpec {
@@ -207,8 +218,19 @@ impl SectionTable {
     }
 }
 
+/// Narrowest a column gets: `MIN_CELL`, or enough for its whole header when
+/// that is wider, so no column shrinks to a clipped title ("Co…"). Never
+/// above the column's preferred width.
+fn floor(spec: &ColumnSpec) -> f32 {
+    // Semibold header glyphs, rounded up.
+    const HEADER_CHAR: f32 = 7.6;
+    let header = spec.title.chars().count() as f32 * HEADER_CHAR + 2. * style::S4;
+    spec.width.min(MIN_CELL.max(header))
+}
+
 /// One cell of a section line. `width` is the preferred size, not a floor:
-/// every column shrinks (and truncates) so none is pushed past a narrow page.
+/// every column can shrink (and truncate) so none is pushed past a narrow
+/// page, in the order its `shrink` weight sets.
 pub fn cell(spec: &ColumnSpec, cell: Option<Shown>) -> AnyElement {
     let base = div()
         .h_full()
@@ -219,8 +241,8 @@ pub fn cell(spec: &ColumnSpec, cell: Option<Shown>) -> AnyElement {
         .overflow_hidden()
         .whitespace_nowrap()
         .flex_basis(px(spec.width))
-        .flex_shrink_1()
-        .min_w(px(spec.width.min(MIN_CELL)))
+        .flex_shrink(spec.shrink)
+        .min_w(px(floor(spec)))
         .when(spec.fill, |cell| cell.flex_grow_1())
         .when(!spec.fill, |cell| cell.flex_grow_0())
         .when(spec.mono, |cell| cell.font_family(style::MONO));
@@ -440,6 +462,16 @@ mod tests {
         assert_eq!(long.chars().count(), CELL_CHARS + 1);
         assert!(long.ends_with('…'));
         assert_eq!(clip(&"z".repeat(CELL_CHARS)), "z".repeat(CELL_CHARS));
+    }
+
+    #[test]
+    fn a_column_never_shrinks_below_its_header() {
+        let comment = floor(&fill("Comment", 100.));
+        assert!(comment > MIN_CELL && comment <= 100.);
+        // A short header keeps the shared floor; a narrow column keeps its
+        // own width.
+        assert_eq!(floor(&fixed("#", 200.)), MIN_CELL);
+        assert_eq!(floor(&fixed("Row-level security", 40.)), 40.);
     }
 
     #[test]

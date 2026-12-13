@@ -648,13 +648,11 @@ impl TableView {
         // ⋯
         let overflow = self.control(
             "table-overflow",
-            ui::pressed(
-                ui::icon_button(
-                    "table-overflow",
-                    "More table actions",
-                    "icons/ellipsis.svg",
-                    true,
-                ),
+            ui::icon_menu_button(
+                "table-overflow",
+                "More table actions",
+                "icons/ellipsis.svg",
+                true,
                 overflow_open,
             )
             .relative()

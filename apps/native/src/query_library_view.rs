@@ -71,7 +71,20 @@ impl LibraryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| Editor::single_line(window, cx));
+        let history = document.tool == Some(WorkspaceTool::History);
+        let search = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(
+                if history {
+                    "Search query history"
+                } else {
+                    "Search saved queries"
+                },
+                window,
+                cx,
+            );
+            editor
+        });
         let accessible =
             cx.new(|cx| AccessibleEditor::field(search.clone(), "Search query library", false, cx));
         let opened = host.open_library(document.id.clone(), wake);

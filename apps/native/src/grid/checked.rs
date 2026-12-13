@@ -91,10 +91,12 @@ impl ResultGrid {
             .cursor_pointer()
             .child(
                 // Unchecked boxes stay quiet until the row is hovered, so a
-                // page of empty outlines never competes with the cell focus.
+                // page of empty outlines never competes with the cell focus;
+                // `line` keeps them findable, where `line_soft` vanished
+                // into the row rules.
                 crate::ui::tri_check_box(state).when(state == CheckState::Off, |check| {
                     check
-                        .border_color(crate::style::line_soft())
+                        .border_color(crate::style::line())
                         .group_hover("grid-row", |s| s.border_color(crate::style::faint()))
                 }),
             )

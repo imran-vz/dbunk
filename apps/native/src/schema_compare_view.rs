@@ -469,7 +469,14 @@ impl SchemaCompareView {
             }
             Action::Rerun => self.setup_enabled(cx) && self.selected_job(cx).is_some(),
             Action::Retry => !reader.busy() && state.is_some_and(|state| state.request().is_some()),
-            Action::Clear => true,
+            // Offered only once there is a result, selection or read error
+            // to clear; on a fresh page it would be a lone dead button.
+            Action::Clear => {
+                self.selected.is_some()
+                    || self.selected_request.is_some()
+                    || reader.message().is_some()
+                    || state.is_some_and(|state| state.request().is_some())
+            }
             Action::Coverage => state.is_some_and(|state| state.metadata().is_some()),
             Action::PreviousObjects => {
                 state.is_some_and(|state| state.can_turn_objects(Turn::Previous))

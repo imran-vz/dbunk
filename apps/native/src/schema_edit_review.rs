@@ -849,7 +849,7 @@ impl SchemaEditView {
                         style::faint()
                     })
                     .when(!enabled, |row| row.opacity(0.5))
-                    .focus(|s| s.shadow(vec![ui::ring()]))
+                    .focus_visible(|s| s.shadow(vec![ui::ring()]))
                     .when(enabled, |row| {
                         row.cursor_pointer()
                             .hover(|s| s.bg(style::hover()))

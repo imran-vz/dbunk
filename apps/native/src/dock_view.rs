@@ -196,7 +196,7 @@ impl Render for DockView {
                 .text_color(style::dim())
                 .cursor_pointer()
                 .hover(|s| s.bg(style::hover()).text_color(style::text()))
-                .focus(|s| s.shadow(vec![ui::ring()]))
+                .focus_visible(|s| s.shadow(vec![ui::ring()]))
                 .child(
                     div()
                         .flex()

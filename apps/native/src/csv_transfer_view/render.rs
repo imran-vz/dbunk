@@ -604,7 +604,7 @@ impl Render for CsvTransferView {
                     .child(
                         chrome::tool_column()
                             .child(crate::ui::heading(if xlsx { "Format" } else { "CSV format" }))
-                            .when(!xlsx && import,|column|column.child("JSON, JSONL, XML, Parquet and split ZIP files convert to these settings before review."))
+                            .when(!xlsx && import,|column|column.child(div().text_color(crate::style::dim()).child("JSON, JSONL, XML, Parquet and split ZIP files convert to these settings before review.")))
                             .when(!xlsx, |column| {
                                 column
                                     .child(

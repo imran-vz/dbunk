@@ -20,15 +20,28 @@ pub mod tool;
 // Re-exported so views write `ui::tool_header`, `ui::data_table`, ...
 pub use tool::*;
 
-/// The keyboard focus ring: 2 pt of `accent` at 60 % drawn outside the
-/// control, so focus never reads as a primary border.
+/// The keyboard focus ring: 2 pt of `accent` at 60 % drawn just inside the
+/// control's edge. It is an inset shadow because a drop shadow paints under
+/// the whole control and would fill every transparent face (ghost and tool
+/// buttons, rows, cards) with the ring colour. Solid faces use `ring_outer`.
+/// Apply it with `.focus_visible(...)` so only keyboard focus shows it.
 pub fn ring() -> BoxShadow {
     BoxShadow {
         color: style::focus_ring().into(),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(2.),
+        inset: true,
+    }
+}
+
+/// The focus ring of an opaque face (solid and raised page buttons): 2 pt
+/// outside the control, where an inset ring would vanish into an `accent`
+/// fill. Never put it on a transparent or translucent control.
+pub fn ring_outer() -> BoxShadow {
+    BoxShadow {
         inset: false,
+        ..ring()
     }
 }
 
@@ -98,7 +111,7 @@ pub fn tool_button(
                     .hover(|s| s.bg(style::hover()).text_color(style::text())),
             )
         })
-        .focus(|s| s.text_color(style::text()).shadow(vec![ring()]))
+        .focus_visible(|s| s.text_color(style::text()).shadow(vec![ring()]))
         .when_some(icon, |button, path| {
             button.child(
                 svg()
@@ -141,7 +154,31 @@ pub fn icon_button(
     icon: &'static str,
     enabled: bool,
 ) -> Stateful<Div> {
-    let label = label.into();
+    icon_button_face(id, label.into(), icon, enabled, true)
+}
+
+/// An `icon_button` that opens a menu: held `pressed` while `open`, and
+/// without its tooltip then, so the tip never covers the menu it opened.
+pub fn icon_menu_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: &'static str,
+    enabled: bool,
+    open: bool,
+) -> Stateful<Div> {
+    pressed(
+        icon_button_face(id, label.into(), icon, enabled, !open),
+        open,
+    )
+}
+
+fn icon_button_face(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    icon: &'static str,
+    enabled: bool,
+    tip: bool,
+) -> Stateful<Div> {
     let color = if enabled {
         style::dim()
     } else {
@@ -167,7 +204,7 @@ pub fn icon_button(
                     .hover(|s| s.bg(style::hover()).text_color(style::text())),
             )
         })
-        .focus(|s| s.text_color(style::text()).shadow(vec![ring()]))
+        .focus_visible(|s| s.text_color(style::text()).shadow(vec![ring()]))
         .child(
             svg()
                 .path(icon)
@@ -175,8 +212,11 @@ pub fn icon_button(
                 .flex_none()
                 .text_color(color),
         )
-        .tooltip(tooltip(label))
-        .tooltip_show_delay(tooltip_delay())
+        .when(tip, |button| {
+            button
+                .tooltip(tooltip(label))
+                .tooltip_show_delay(tooltip_delay())
+        })
         .when(!enabled, |button| {
             button.a11y_synthetic_children(|builder| builder.parent_node().set_disabled())
         })
@@ -229,7 +269,7 @@ pub fn tool_button_accent(
             )
         })
         .when(!enabled, |button| button.opacity(0.5))
-        .focus(|s| s.shadow(vec![ring()]))
+        .focus_visible(|s| s.shadow(vec![ring()]))
         .child(label)
         .when_some(shortcut_keys, |button, keys| button.child(shortcut(keys)))
         .when(!enabled, |button| {
@@ -428,7 +468,7 @@ pub fn list_row(id: impl Into<ElementId>, selected: bool, focused: bool) -> Stat
         .cursor_pointer()
         .when_some(fill, |row, fill| row.bg(fill))
         .when(fill.is_none(), |row| row.hover(|s| s.bg(style::hover())))
-        .focus(|s| s.shadow(vec![ring()]))
+        .focus_visible(|s| s.shadow(vec![ring()]))
 }
 
 /// A row's primary label: takes the remaining width and ellipsizes.
@@ -708,12 +748,11 @@ pub fn button(
                 press(b)
             }
         })
-        .focus(move |s| {
-            if variant == Variant::Secondary {
-                s.shadow(vec![lifted(), ring()])
-            } else {
-                s.shadow(vec![ring()])
-            }
+        .focus_visible(move |s| match variant {
+            Variant::Secondary => s.shadow(vec![lifted(), ring_outer()]),
+            Variant::Primary | Variant::Danger => s.shadow(vec![ring_outer()]),
+            // A ghost has no face for an outside ring to sit behind.
+            Variant::Ghost => s.text_color(style::text()).shadow(vec![ring()]),
         })
         .child(label)
         .when(!enabled, |b| {
@@ -1053,7 +1092,7 @@ pub fn choice_card(
         })
         .cursor_pointer()
         .hover(|s| s.border_color(style::faint()))
-        .focus(|s| s.shadow(vec![ring()]))
+        .focus_visible(|s| s.shadow(vec![ring()]))
         .child(
             div()
                 .flex_none()
@@ -1149,7 +1188,10 @@ mod tests {
         // A secondary never takes the accent; focus is the outside ring.
         let (fill, line, _) = button_colors(Variant::Secondary);
         assert!(fill != style::accent() && line != style::accent());
-        assert!(ring().spread_radius > px(0.) && !ring().inset);
+        // The ring is hollow: inset on transparent faces, outside only on
+        // opaque ones, so it never floods a ghost button or a row.
+        assert!(ring().spread_radius > px(0.) && ring().inset);
+        assert!(!ring_outer().inset && ring_outer().color == ring().color);
     }
 
     #[test]

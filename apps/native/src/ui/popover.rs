@@ -185,9 +185,12 @@ fn styled_item(
         .when(highlighted, |row| row.aria_active_descendant())
         .when(danger && enabled, |row| row.text_color(style::bad_text()))
         .child(leading(icon, color))
+        // The label keeps its natural width and the hint gives way first, so
+        // a long hint (a column type) never squeezes the label out of the row.
         .child(
             div()
-                .flex_1()
+                .flex_grow(1.)
+                .flex_shrink(1.)
                 .min_w_0()
                 .overflow_hidden()
                 .text_ellipsis()
@@ -196,8 +199,10 @@ fn styled_item(
         .when_some(hint, |row, hint| {
             row.child(
                 div()
-                    .flex_none()
-                    .pl(px(style::S5))
+                    .flex_shrink(1000.)
+                    .min_w_0()
+                    .truncate()
+                    .ml(px(style::S5))
                     .text_size(px(style::FONT_SMALL))
                     .text_color(style::dim())
                     .child(hint),
@@ -233,7 +238,41 @@ pub fn check_item(
             checked.then_some("icons/check.svg"),
             style::accent(),
         ))
-        .child(div().flex_1().min_w_0().overflow_hidden().child(label))
+        .child(
+            div()
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(label),
+        )
+}
+
+/// A `check_item` whose row also carries a `dim` trailing hint (a column's
+/// type). The hint truncates before the label does; the AX name is
+/// "label hint" so assistive clients still hear both.
+pub fn check_item_hinted(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    checked: bool,
+    highlighted: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let (label, hint) = (label.into(), hint.into());
+    check_item(id, label.clone(), checked, highlighted, enabled)
+        .aria_label(SharedString::from(format!("{label} {hint}")))
+        .child(
+            div()
+                .flex_shrink(1000.)
+                .min_w_0()
+                .truncate()
+                .ml(px(style::S3))
+                .text_size(px(style::FONT_SMALL))
+                .text_color(style::dim())
+                .child(hint),
+        )
 }
 
 /// A rule between groups of a menu.
@@ -299,7 +338,7 @@ pub fn select_trigger(
                 .cursor_pointer()
                 .hover(|s| s.border_color(style::faint()))
         })
-        .focus(|s| s.shadow(vec![crate::ui::ring()]))
+        .focus_visible(|s| s.shadow(vec![crate::ui::ring()]))
         .child(
             div()
                 .flex_1()

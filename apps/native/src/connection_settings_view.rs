@@ -121,10 +121,12 @@ impl ConnectionSettingsView {
         cx.notify();
     }
     fn focus_control(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut order = vec![self.buttons[0].clone()];
+        // Visual order: Edit, then the way back.
+        let mut order = vec![];
         if self.can_edit() {
             order.push(self.buttons[1].clone());
         }
+        order.push(self.buttons[0].clone());
         if self.capture.is_some() {
             order.push(self.list.clone());
         }
@@ -175,7 +177,8 @@ impl ConnectionSettingsView {
         crate::ui::tool_button(
             ("connection-settings-action", index),
             label,
-            None,
+            // The way back carries the arrow, as on the structure page.
+            (index == 0).then_some("icons/arrow_left.svg"),
             enabled,
             false,
         )
@@ -226,12 +229,12 @@ impl Render for ConnectionSettingsView {
             .on_action(cx.listener(|this,_:&NextControl,window,cx|{this.focus_control(false,window,cx);cx.stop_propagation();}))
             .on_action(cx.listener(|this,_:&PreviousControl,window,cx|{this.focus_control(true,window,cx);cx.stop_propagation();}))
             .capture_key_down(cx.listener(|this,event,window,cx|this.key(event,window,cx)))
-            .child(crate::ui::toolbar().child(self.button(0,cx)).child(self.button(1,cx)))
+            .child(crate::ui::tool_header("Connection settings",None,vec![self.button(1,cx),self.button(0,cx)]))
             .child(div().id("connection-settings-status").role(Role::Status).aria_label(self.message).px(px(crate::style::INSET_CONTENT)).py(px(crate::style::S3)).text_color(crate::style::dim()).child(self.message))
             .when(!self.current&&self.capture.is_some(),|view|view.child(div().px(px(crate::style::INSET_CONTENT)).pb(px(crate::style::S3)).text_color(crate::style::warn()).child("Showing the previously loaded settings. Edit is unavailable until they reload.")))
             .child(div().flex().flex_1().min_h_0().border_t_1().border_color(crate::style::line_soft())
                 .child(div().id("connection-settings-fields").role(Role::ListBox).aria_label("Saved connection fields; Up and Down select").track_focus(&self.list).tab_stop(count>0).tab_index(0).w(px(LIST_WIDTH)).min_h_0().py(px(crate::style::S2)).border_r_1().border_color(crate::style::line_soft()).child(
-                    uniform_list("connection-setting-rows",count,cx.processor(|this,range:std::ops::Range<usize>,window,cx|{let focused=this.list.is_focused(window);range.filter_map(|index|{let label=this.capture.as_ref()?.label(index)?;let revision=this.revision;let weak=cx.weak_entity();Some(crate::ui::list_row(("connection-setting",index),this.selected==index,focused).role(Role::ListBoxOption).aria_label(label).aria_selected(this.selected==index).on_click(cx.listener(move |this,_,window,cx|{this.select(revision,index,cx);window.focus(&this.list,cx);})).on_a11y_action(gpui::accesskit::Action::Click,move |_,_,cx|{weak.update(cx,|this,cx|this.select(revision,index,cx)).ok();}).child(crate::ui::row_label(label)))}).collect()})).track_scroll(&self.scroll).h_full()))
+                    uniform_list("connection-setting-rows",count,cx.processor(|this,range:std::ops::Range<usize>,window,cx|{let focused=this.list.is_focused(window);range.filter_map(|index|{let label=this.capture.as_ref()?.label(index)?;let revision=this.revision;let weak=cx.weak_entity();Some(crate::ui::list_row(("connection-setting",index),this.selected==index,focused).role(Role::ListBoxOption).aria_label(label).aria_selected(this.selected==index).on_click(cx.listener(move |this,_,window,cx|{this.select(revision,index,cx);window.focus(&this.list,cx);})).on_a11y_action(gpui::accesskit::Action::Click,move |_,_,cx|{weak.update(cx,|this,cx|this.select(revision,index,cx)).ok();}).child(crate::ui::row_label(label))).map(|item|div().w_full().flex().flex_col().child(item))}).collect()})).track_scroll(&self.scroll).h_full()))
                 .child(div().flex_1().min_w_0().min_h_0().when_some(self.editor.as_ref(),|view,editor|view.child(editor.accessible.clone()))))
     }
 }
