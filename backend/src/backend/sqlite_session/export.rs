@@ -6,7 +6,7 @@ use crate::backend::table_stream::Sink;
 const LARGE: &str = "A table export row exceeds 16 MiB";
 const INVALID: &str = "Could not decode an exact SQLite value for export";
 
-fn values(row: &SqliteRow) -> Result<Vec<Option<String>>, String> {
+fn values(row: &SqliteRow, storage: &mut String) -> Result<Vec<Option<String>>, String> {
     let mut remaining = SQLITE_MAX_RESULT_BYTES
         .checked_sub(row.len() * std::mem::size_of::<Option<String>>())
         .ok_or(LARGE)?;
@@ -14,10 +14,18 @@ fn values(row: &SqliteRow) -> Result<Vec<Option<String>>, String> {
     for i in 0..row.len() {
         let raw = row.try_get_raw(i).map_err(database_error)?;
         if raw.is_null() {
+            storage.push('N');
             cells.push(None);
             continue;
         }
         let kind = raw.type_info().into_owned();
+        storage.push(match kind.name() {
+            "INTEGER" => 'I',
+            "REAL" => 'R',
+            "BLOB" => 'B',
+            "TEXT" => 'T',
+            _ => return Err(INVALID.into()),
+        });
         let value = match kind.name() {
             "INTEGER" => <i64 as Decode<Sqlite>>::decode(raw)
                 .map_err(|_| INVALID)?
@@ -67,8 +75,12 @@ async fn produce(
     }
     {
         let mut stream = sqlx::query(&sql).persistent(false).fetch(&mut *db);
+        let mut storage = String::new();
         while let Some(row) = stream.try_next().await.map_err(database_error)? {
-            writer.push(values(&row)?).await?;
+            storage.clear();
+            writer
+                .push_with_storage(values(&row, &mut storage)?, &storage)
+                .await?;
         }
     }
     if version != grid::version(db, namespace).await? {

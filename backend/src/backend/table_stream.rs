@@ -24,6 +24,8 @@ type Row = Vec<Option<String>>;
 pub struct Batch {
     pub columns: Vec<String>,
     pub rows: Vec<Row>,
+    // Optional row-major SQLite storage classes. Never mixed into cell text.
+    pub(crate) storage: String,
 }
 
 pub struct Sink {
@@ -38,7 +40,7 @@ pub fn channel(cancel: Cancellation) -> (Sink, Receiver) {
     (Sink { output, cancel }, input)
 }
 
-fn validate(columns: &[String]) -> Result<(), String> {
+pub(crate) fn validate(columns: &[String]) -> Result<(), String> {
     let mut names = HashSet::new();
     if columns.is_empty()
         || columns.len() > 4096
@@ -65,11 +67,17 @@ impl Sink {
             sink: self,
             columns,
             rows: Vec::new(),
+            storage: String::new(),
             bytes: 0,
             sent: false,
         })
     }
-    async fn send(&self, columns: &[String], rows: Vec<Row>) -> Result<(), String> {
+    async fn send(
+        &self,
+        columns: &[String],
+        rows: Vec<Row>,
+        storage: String,
+    ) -> Result<(), String> {
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -77,6 +85,7 @@ impl Sink {
             .send(Batch {
                 columns: columns.to_owned(),
                 rows,
+                storage,
             })
             .await
             .map_err(|_| CANCELLED.into())
@@ -87,6 +96,7 @@ pub struct RowWriter {
     sink: Sink,
     columns: Vec<String>,
     rows: Vec<Row>,
+    storage: String,
     bytes: usize,
     sent: bool,
 }
@@ -96,6 +106,24 @@ impl RowWriter {
         self.sink.cancelled()
     }
     pub async fn push(&mut self, row: Row) -> Result<(), String> {
+        self.push_with_storage(row, "").await
+    }
+
+    pub(crate) async fn push_with_storage(
+        &mut self,
+        row: Row,
+        storage: &str,
+    ) -> Result<(), String> {
+        if !storage.is_empty()
+            && (storage.len() != row.len()
+                || !storage.bytes().zip(&row).all(|(tag, cell)| match tag {
+                    b'N' => cell.is_none(),
+                    b'I' | b'R' | b'B' | b'T' => cell.is_some(),
+                    _ => false,
+                }))
+        {
+            return Err(BAD_WIDTH.into());
+        }
         if self.cancelled() {
             return Err(CANCELLED.into());
         }
@@ -114,8 +142,12 @@ impl RowWriter {
         if !self.rows.is_empty() && self.bytes + bytes > 2 * MIB {
             self.flush().await?;
         }
+        if !self.rows.is_empty() && self.storage.is_empty() != storage.is_empty() {
+            return Err(BAD_WIDTH.into());
+        }
         self.rows.push(row);
-        self.bytes += bytes;
+        self.storage.push_str(storage);
+        self.bytes += bytes + storage.len();
         if self.rows.len() >= 128 || self.bytes >= 2 * MIB {
             self.flush().await?;
         }
@@ -123,7 +155,11 @@ impl RowWriter {
     }
     async fn flush(&mut self) -> Result<(), String> {
         self.sink
-            .send(&self.columns, std::mem::take(&mut self.rows))
+            .send(
+                &self.columns,
+                std::mem::take(&mut self.rows),
+                std::mem::take(&mut self.storage),
+            )
             .await?;
         self.bytes = 0;
         self.sent = true;

@@ -13,6 +13,10 @@ const RUN_BYTES: usize = 16 * 1024 * 1024;
 const SCRATCH: &str = "Could not read or write private comparison data. Check temporary disk space";
 const DUPLICATE: &str = "The selected key does not uniquely identify each row";
 const NULL: u32 = u32::MAX;
+// File records fit in 24 bits. The leading byte identifies SQLite storage
+// for comparisons of two SQLite pins. Untyped inputs leave it zero.
+const LENGTH_MASK: u32 = 0x00ff_ffff;
+const _: () = assert!(MAX_ENCODED <= LENGTH_MASK as usize);
 
 /// Key cells come first, in the requested key order, then all other cells
 /// in the first file's order. Lengths distinguish composite key boundaries,
@@ -29,7 +33,17 @@ impl Record {
         keys: usize,
         options: &CsvOptions,
     ) -> Result<Self, String> {
-        if cells.len() != indices.len() {
+        Self::classified(cells, indices, keys, options, "")
+    }
+
+    pub(super) fn classified(
+        cells: Vec<CsvCell>,
+        indices: &[usize],
+        keys: usize,
+        options: &CsvOptions,
+        storage: &str,
+    ) -> Result<Self, String> {
+        if cells.len() != indices.len() || (!storage.is_empty() && storage.len() != cells.len()) {
             return Err("A comparison row does not match the header width".into());
         }
         let size = cells.iter().map(|c| 4 + c.value.len()).sum::<usize>();
@@ -46,7 +60,9 @@ impl Record {
                 }
                 bytes.extend(NULL.to_be_bytes());
             } else {
-                bytes.extend((cell.value.len() as u32).to_be_bytes());
+                let tag = storage.as_bytes().get(index).copied().unwrap_or_default();
+                let size = (u32::from(tag) << 24) | cell.value.len() as u32;
+                bytes.extend(size.to_be_bytes());
                 bytes.extend_from_slice(cell.value.as_bytes());
             }
             if pos + 1 == keys {
@@ -64,7 +80,13 @@ impl Record {
     }
 
     pub(super) fn cells(&self, order: &[usize]) -> Result<Vec<Option<&str>>, String> {
+        Ok(self.decode(order)?.0)
+    }
+
+    pub(super) fn decode(&self, order: &[usize]) -> Result<(Vec<Option<&str>>, String), String> {
         let mut cells = vec![None; order.len()];
+        let mut tags = vec![b'N'; order.len()];
+        let mut typed = false;
         let mut bytes = self.bytes.as_slice();
         for &column in order {
             let Some((size, tail)) = bytes.split_first_chunk::<4>() else {
@@ -73,7 +95,14 @@ impl Record {
             let size = u32::from_be_bytes(*size);
             bytes = tail;
             if size != NULL {
-                let (text, tail) = bytes.split_at_checked(size as usize).ok_or(SCRATCH)?;
+                let tag = (size >> 24) as u8;
+                if tag != 0 {
+                    tags[column] = tag;
+                    typed = true;
+                }
+                let (text, tail) = bytes
+                    .split_at_checked((size & LENGTH_MASK) as usize)
+                    .ok_or(SCRATCH)?;
                 cells[column] = Some(std::str::from_utf8(text).map_err(|_| SCRATCH)?);
                 bytes = tail;
             }
@@ -81,7 +110,12 @@ impl Record {
         if !bytes.is_empty() {
             return Err(SCRATCH.into());
         }
-        Ok(cells)
+        let storage = if typed {
+            String::from_utf8(tags).map_err(|_| SCRATCH)?
+        } else {
+            String::new()
+        };
+        Ok((cells, storage))
     }
 
     fn write(&self, file: &mut BufWriter<File>) -> Result<(), String> {

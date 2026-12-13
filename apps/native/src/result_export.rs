@@ -142,7 +142,9 @@ impl fmt::Display for ExportError {
             Self::DuplicateColumn => "JSON and SQL export require unique column names",
             Self::MissingSqlTarget => "SQL export requires a target table",
             Self::InvalidSqlIdentifier => "SQL export contains an empty or NUL identifier",
-            Self::InvalidNullToken => "Use a NULL token up to 1 KiB without delimiters, quotes, NUL or line breaks",
+            Self::InvalidNullToken => {
+                "Use a NULL token up to 1 KiB without delimiters, quotes, NUL or line breaks"
+            }
             Self::SqlNulValue => "PostgreSQL SQL text cannot contain a NUL value",
         })
     }
@@ -303,9 +305,12 @@ fn render(out: &mut Output, table: &ExportTable<'_>, options: &Options<'_>) -> f
         Format::Json => json(out, table, options.pretty_json),
         Format::Sql => sql(out, table, options.sql_target.ok_or(fmt::Error)?),
         Format::Html => html(out, table, options),
-        Format::Tsv | Format::Csv | Format::FileTsv | Format::FileCsv | Format::Markdown | Format::Txt => {
-            delimited(out, table, options)
-        }
+        Format::Tsv
+        | Format::Csv
+        | Format::FileTsv
+        | Format::FileCsv
+        | Format::Markdown
+        | Format::Txt => delimited(out, table, options),
     }
 }
 
@@ -654,7 +659,13 @@ mod tests {
     fn files_round_trip_through_the_native_reader_without_losing_the_first_row() {
         let cols = ["id", "null", "literal", "empty", "note"];
         let rows = [
-            vec![cell("0001"), None, cell(r"\N"), cell(""), cell("line 1\r\nline 2\t\"雪\"")],
+            vec![
+                cell("0001"),
+                None,
+                cell(r"\N"),
+                cell(""),
+                cell("line 1\r\nline 2\t\"雪\""),
+            ],
             vec![cell("2"), cell("NULL"), None, cell(""), cell("a,b\rc")],
         ];
         for (format, tab) in [(Format::FileCsv, false), (Format::FileTsv, true)] {

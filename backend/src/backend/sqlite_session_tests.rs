@@ -1535,3 +1535,81 @@ async fn streamed_import_is_snapshot_bound_and_reports_only_committed_batches() 
     std::fs::write(&path, "id,note\n1,test\n2,\"unterminated").unwrap();
     assert!(review("1").is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_pins_compare_storage_classes_without_rewriting_cell_text() {
+    use crate::backend::{
+        dataset::{compare_tables, select_rows, TableSubset},
+        grid_changes::TablePin,
+        result_files::Cancellation,
+    };
+    let session = open(":memory:").await;
+    completed(
+        run(
+            &session,
+            r#"
+        CREATE TABLE old_items (id PRIMARY KEY, v);
+        CREATE TABLE new_items (v, id PRIMARY KEY);
+        INSERT INTO old_items VALUES (1,1),('1',x'AA'),(2,NULL);
+        INSERT INTO new_items VALUES ('1',1),('x''AA''','1'),(NULL,2);
+    "#,
+        )
+        .await,
+    );
+    let cancel = Cancellation::default();
+    let runtime = tokio::runtime::Handle::current();
+    let capture = |table: &str| {
+        tokio::task::block_in_place(|| {
+            TablePin::capture(&runtime, &cancel, |sink| async {
+                session
+                    .export_table(session.ticket(), "main".into(), table.into(), sink)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+        .unwrap()
+    };
+    let a = capture("old_items");
+    let b = capture("new_items");
+    let tmp = tempfile::tempdir().unwrap();
+    let report = tmp.path().join("types.json");
+    let keys = ["id".to_string()];
+    let counts = compare_tables(&a, &b, &keys, &report, &cancel).unwrap();
+    assert_eq!(
+        (
+            counts.changed,
+            counts.unchanged,
+            counts.added,
+            counts.missing
+        ),
+        (2, 1, 0, 0)
+    );
+    let output: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    let changes = output["differences"].as_array().unwrap();
+    for change in changes {
+        assert_eq!(change["before"], change["after"]);
+        assert_ne!(change["beforeStorage"], change["afterStorage"]);
+        assert_eq!(change["afterStorage"][1], "text");
+    }
+    let subset = tokio::task::block_in_place(|| {
+        select_rows(
+            &runtime,
+            &a,
+            &b,
+            &keys,
+            TableSubset::ChangedCurrent,
+            &cancel,
+        )
+    })
+    .unwrap();
+    let counts = compare_tables(
+        &subset,
+        &b,
+        &keys,
+        &tmp.path().join("subset.json"),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!((counts.changed, counts.unchanged, counts.added), (0, 2, 1));
+}

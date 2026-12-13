@@ -130,11 +130,13 @@ fn default_xlsx_round_trips_projected_text_null_and_empty_rows() {
     for marker in [r"\N", ""] {
         input.null_as = marker;
         let file = prepare_xlsx(&input, Compression::None, &cancel).unwrap();
-        let mut workbook = crate::xlsx_native::Workbook::open(
-            Cursor::new(file.bytes()), cancel.interrupted(),
-        ).unwrap();
+        let mut workbook =
+            crate::xlsx_native::Workbook::open(Cursor::new(file.bytes()), cancel.interrupted())
+                .unwrap();
         let mut csv = Vec::new();
-        let summary = workbook.write_table(r"\N", &mut csv, cancel.interrupted()).unwrap();
+        let summary = workbook
+            .write_table(r"\N", &mut csv, cancel.interrupted())
+            .unwrap();
         assert_eq!(summary.cached_formula_cells, 0);
         let result = crate::backend::delimited::parse(&csv, false).unwrap();
         assert_eq!(result.columns, headings);

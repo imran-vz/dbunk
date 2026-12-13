@@ -261,7 +261,11 @@ pub fn prepare_xlsx(
 ) -> Result<PreparedFile, Error> {
     validate_xlsx(table, cancel)?;
     if table.native_cells() {
-        let columns: Vec<_> = table.columns.iter().map(|name| (*name).to_owned()).collect();
+        let columns: Vec<_> = table
+            .columns
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         let mut workbook = crate::xlsx_native::stream::Writer::new(&columns)?;
         for row in table.rows {
             cancel.check()?;
@@ -376,7 +380,10 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
         for index in 0..table.columns.len() {
             match table.cell(row, index) {
                 Some(text) if !native && text == table.null_as => {
-                    return Err(Error::Xlsx(r"The NULL token matches a result value. Use \N for distinct blank cells".into()));
+                    return Err(Error::Xlsx(
+                        r"The NULL token matches a result value. Use \N for distinct blank cells"
+                            .into(),
+                    ));
                 }
                 Some(text) => count(text)?,
                 None if !native => count(table.null_as)?,
@@ -385,13 +392,24 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
         }
     }
     if !native {
-        if table.null_as.chars().count() > 64 || table.null_as.contains(['\0', ',', '"', '\r', '\n']) {
-            return Err(Error::Xlsx("Use a NULL token up to 64 characters without commas, quotes, NUL or line breaks".into()));
+        if table.null_as.chars().count() > 64
+            || table.null_as.contains(['\0', ',', '"', '\r', '\n'])
+        {
+            return Err(Error::Xlsx(
+                "Use a NULL token up to 64 characters without commas, quotes, NUL or line breaks"
+                    .into(),
+            ));
         }
         // The standard writer omits an all-empty trailing row entirely.
-        if table.rows.last().is_some_and(|row| (0..table.columns.len()).all(|i| {
-            table.cell(row, i).as_deref().unwrap_or(table.null_as).is_empty()
-        })) {
+        if table.rows.last().is_some_and(|row| {
+            (0..table.columns.len()).all(|i| {
+                table
+                    .cell(row, i)
+                    .as_deref()
+                    .unwrap_or(table.null_as)
+                    .is_empty()
+            })
+        }) {
             return Err(Error::Xlsx(r"Use \N to preserve an empty final row".into()));
         }
     }

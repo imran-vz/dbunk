@@ -57,13 +57,15 @@ impl Spool {
         value[4..].copy_from_slice(&(index as u64).to_be_bytes());
         value.into()
     }
-    fn push(&mut self, first: u64, rows: &Rows, sql: &str) -> Result<(), String> {
+    // Auxiliary data is reviewed SQL for import batches or storage classes
+    // for captured tables. Encrypt and authenticate it together with its rows.
+    fn push(&mut self, first: u64, rows: &Rows, auxiliary: &str) -> Result<(), String> {
         if self.entries.len() >= MAX_BATCHES {
             return Err(
                 "Select a smaller range. An import can contain up to 100,000 batches".into(),
             );
         }
-        let input = Zeroizing::new(serde_json::to_vec(&(rows, sql)).map_err(|_| STORAGE)?);
+        let input = Zeroizing::new(serde_json::to_vec(&(rows, auxiliary)).map_err(|_| STORAGE)?);
         let sealed = self
             .cipher
             .encrypt(&Self::nonce(self.entries.len()), input.as_slice())

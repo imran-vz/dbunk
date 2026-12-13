@@ -7,6 +7,7 @@ use std::{future::Future, ops::RangeInclusive};
 pub struct TablePin {
     columns: Vec<String>,
     rows: u64,
+    pub(in crate::backend) typed: bool,
     spool: Mutex<Spool>,
     pub(in crate::backend) baseline: Option<dataset::Baseline>,
 }
@@ -23,6 +24,7 @@ impl TablePin {
         let mut spool = Spool::new()?;
         let mut columns = Vec::new();
         let mut rows = 0;
+        let mut typed = false;
         runtime.block_on(async {
             let drain = async {
                 while let Some(batch) = input.recv().await {
@@ -35,7 +37,11 @@ impl TablePin {
                     if batch.rows.is_empty() {
                         continue;
                     }
-                    spool.push(rows + 1, &batch.rows, "")?;
+                    if rows > 0 && typed == batch.storage.is_empty() {
+                        return Err(STORAGE.into());
+                    }
+                    typed = !batch.storage.is_empty();
+                    spool.push(rows + 1, &batch.rows, &batch.storage)?;
                     rows += batch.rows.len() as u64;
                 }
                 Ok(())
@@ -57,6 +63,7 @@ impl TablePin {
         Ok(Self {
             columns,
             rows,
+            typed,
             spool: Mutex::new(spool),
             baseline: None,
         })
@@ -108,6 +115,15 @@ impl TablePin {
         cancel: &Cancellation,
         mut visit: impl FnMut(&[String], u64, Vec<Option<String>>) -> Result<(), String>,
     ) -> Result<u64, String> {
+        self.visit_with_storage(range, cancel, |columns, n, row, _| visit(columns, n, row))
+    }
+
+    pub(in crate::backend) fn visit_with_storage(
+        &self,
+        range: Option<RangeInclusive<u64>>,
+        cancel: &Cancellation,
+        mut visit: impl FnMut(&[String], u64, Vec<Option<String>>, &str) -> Result<(), String>,
+    ) -> Result<u64, String> {
         if range.as_ref().is_some_and(|r| *r.end() > self.rows) {
             return Err(format!(
                 "The pinned table has {} rows. Choose a range within the table",
@@ -117,7 +133,7 @@ impl TablePin {
         let mut index = 0;
         loop {
             check(cancel)?;
-            let (first, rows) = {
+            let (first, (rows, storage)) = {
                 let mut spool = self.spool.lock().map_err(|_| STORAGE)?;
                 let Some(entry) = spool.entries.get(index) else {
                     break;
@@ -133,13 +149,20 @@ impl TablePin {
                         continue;
                     }
                 }
-                (first, spool.read(index)?.0)
+                (first, spool.read(index)?)
             };
             for (i, row) in rows.into_iter().enumerate() {
                 check(cancel)?;
                 let number = first + i as u64;
                 if range.as_ref().is_none_or(|r| r.contains(&number)) {
-                    visit(&self.columns, number, row)?;
+                    let tags = if self.typed {
+                        storage
+                            .get(i * self.columns.len()..(i + 1) * self.columns.len())
+                            .ok_or(STORAGE)?
+                    } else {
+                        ""
+                    };
+                    visit(&self.columns, number, row, tags)?;
                 }
             }
             index += 1;

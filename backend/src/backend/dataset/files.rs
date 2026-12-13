@@ -457,6 +457,24 @@ struct Difference<'a> {
     key: Vec<&'a str>,
     before: Option<Vec<Option<&'a str>>>,
     after: Option<Vec<Option<&'a str>>>,
+    #[serde(rename = "beforeStorage", skip_serializing_if = "Option::is_none")]
+    before_storage: Option<Vec<&'static str>>,
+    #[serde(rename = "afterStorage", skip_serializing_if = "Option::is_none")]
+    after_storage: Option<Vec<&'static str>>,
+}
+
+fn storage_names(tags: &str) -> Option<Vec<&'static str>> {
+    (!tags.is_empty()).then(|| {
+        tags.bytes()
+            .map(|tag| match tag {
+                b'I' => "integer",
+                b'R' => "real",
+                b'T' => "text",
+                b'B' => "blob",
+                _ => "null",
+            })
+            .collect()
+    })
 }
 
 fn report(
@@ -506,8 +524,18 @@ fn report(
             (None, None) => unreachable!(),
         };
         if let Some(kind) = kind {
-            let before = left.as_ref().map(|r| r.cells(order)).transpose()?;
-            let after = right.as_ref().map(|r| r.cells(order)).transpose()?;
+            let (before, before_storage) = left
+                .as_ref()
+                .map(|r| r.decode(order))
+                .transpose()?
+                .map(|(cells, tags)| (Some(cells), storage_names(&tags)))
+                .unwrap_or_default();
+            let (after, after_storage) = right
+                .as_ref()
+                .map(|r| r.decode(order))
+                .transpose()?
+                .map(|(cells, tags)| (Some(cells), storage_names(&tags)))
+                .unwrap_or_default();
             let row = before.as_ref().or(after.as_ref()).ok_or(OUTPUT)?;
             let key = order[..keys.len()]
                 .iter()
@@ -524,6 +552,8 @@ fn report(
                     key,
                     before,
                     after,
+                    before_storage,
+                    after_storage,
                 },
             )
             .map_err(|_| OUTPUT)?;
@@ -660,7 +690,7 @@ fn sorted_tables(
     let sort = |table: &TablePin, indices: &[usize]| {
         let options = CsvOptions::default();
         let mut sorter = Sorter::default();
-        table.visit(None, cancel, |_, n, row| {
+        table.visit_with_storage(None, cancel, |_, n, row, storage| {
             let cells = row
                 .into_iter()
                 .map(|value| CsvCell {
@@ -668,7 +698,13 @@ fn sorted_tables(
                     value: value.unwrap_or_else(|| options.null_token.clone()),
                 })
                 .collect();
-            let record = Record::new(cells, indices, keys.len(), &options)
+            // Cross-engine comparisons retain the portable text contract.
+            let tags = if before.typed && after.typed {
+                storage
+            } else {
+                ""
+            };
+            let record = Record::classified(cells, indices, keys.len(), &options, tags)
                 .map_err(|e| format!("Row {n}. {e}"))?;
             sorter.push(record, cancel)
         })?;
@@ -738,12 +774,12 @@ pub fn select_rows(
                     baseline.push(opposite, &order)?;
                 }
                 let record = if current { &b } else { &a }.as_ref().ok_or(OUTPUT)?;
-                let cells = record
-                    .cells(&order)?
+                let (values, storage) = record.decode(&order)?;
+                let cells = values
                     .into_iter()
                     .map(|cell| cell.map(str::to_owned))
                     .collect();
-                writer.push(cells).await?;
+                writer.push_with_storage(cells, &storage).await?;
             }
             if ordering != Ordering::Greater {
                 a = left.next()?;

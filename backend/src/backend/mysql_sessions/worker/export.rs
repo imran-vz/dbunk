@@ -5,7 +5,6 @@ use crate::backend::mysql_sessions::rows::{cell_kind, CellKind};
 use crate::backend::result_files::Cancellation;
 use crate::backend::table_stream::Sink;
 use sqlx::{Decode, MySql, TypeInfo, ValueRef};
-use std::collections::HashMap;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::{sleep, timeout, Duration};
 
@@ -89,37 +88,37 @@ async fn check_charset(db: &mut MySqlConnection) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn kinds(
-    db: &mut MySqlConnection,
-    table: &str,
-    columns: &[sqlx::mysql::MySqlColumn],
-) -> Result<Vec<CellKind>, Failure> {
-    let mut kinds: Vec<_> = columns
-        .iter()
-        .map(|c| cell_kind(c.type_info().name()))
-        .collect();
-    if kinds.contains(&CellKind::Bytes) {
-        // The protocol BINARY flag also appears on TEXT/VARCHAR with a
-        // binary collation. Only true binary columns have no collation.
-        let metadata = db
-            .fetch_all(format!("SHOW FULL COLUMNS FROM {table}").as_str())
-            .await
-            .map_err(Failure::from_sqlx)?;
-        let mut binary = HashMap::new();
-        for row in metadata {
-            let name = text_at(&row, 0).ok_or_else(|| refused(CHANGED))?;
-            let is_binary = row.try_get_raw(2).map_err(Failure::from_sqlx)?.is_null();
-            binary.insert(name, is_binary);
-        }
-        for (column, kind) in columns.iter().zip(&mut kinds) {
-            if *kind == CellKind::Bytes
-                && !*binary.get(column.name()).ok_or_else(|| refused(CHANGED))?
-            {
-                *kind = CellKind::Text;
-            }
-        }
+#[derive(PartialEq)]
+struct Field {
+    name: String,
+    declared: String,
+    collation: Option<String>,
+}
+
+/// SELECT * hides INVISIBLE columns, even when one is the primary key.
+/// Pin the named projection and detect additions or changes before publishing.
+async fn fields(db: &mut MySqlConnection, table: &str) -> Result<Vec<Field>, Failure> {
+    let metadata = db
+        .fetch_all(format!("SHOW FULL COLUMNS FROM {table}").as_str())
+        .await
+        .map_err(Failure::from_sqlx)?;
+    if metadata.is_empty() || metadata.len() > 4096 {
+        return Err(refused(CHANGED));
     }
-    Ok(kinds)
+    metadata
+        .into_iter()
+        .map(|row| {
+            Ok(Field {
+                name: text_at(&row, 0).ok_or_else(|| refused(CHANGED))?,
+                declared: text_at(&row, 1).ok_or_else(|| refused(CHANGED))?,
+                collation: if row.try_get_raw(2).map_err(Failure::from_sqlx)?.is_null() {
+                    None
+                } else {
+                    Some(text_at(&row, 2).ok_or_else(|| refused(CHANGED))?)
+                },
+            })
+        })
+        .collect()
 }
 
 fn value(data: &[u8], kind: CellKind, remaining: usize) -> Result<String, Failure> {
@@ -180,7 +179,15 @@ async fn produce(
     let table = format!("{}.{}", quote_backtick(database), quote_backtick(table));
     // An explicit maximum overrides the session's SQL_SELECT_LIMIT. Prepare
     // only for the header, including an empty table. Execute exactly once.
-    let sql = format!("SELECT * FROM {table} LIMIT 18446744073709551615");
+    let metadata = fields(db, &table).await?;
+    let names: Vec<_> = metadata.iter().map(|f| f.name.clone()).collect();
+    crate::backend::table_stream::validate(&names).map_err(refused)?;
+    let projection = names
+        .iter()
+        .map(|name| quote_backtick(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {projection} FROM {table} LIMIT 18446744073709551615");
     if sink.cancelled() {
         return Err(cancelled());
     }
@@ -189,10 +196,20 @@ async fn produce(
         return Err(cancelled());
     }
     let columns = description.columns();
-    let kinds = kinds(db, &table, columns).await?;
-    let names = columns
+    if columns.len() != names.len() || columns.iter().zip(&names).any(|(c, name)| c.name() != name)
+    {
+        return Err(refused(CHANGED));
+    }
+    let kinds: Vec<_> = columns
         .iter()
-        .map(|column| column.name().to_owned())
+        .zip(&metadata)
+        .map(|(column, field)| {
+            // A TEXT column with a binary collation also carries the BINARY flag.
+            match cell_kind(column.type_info().name()) {
+                CellKind::Bytes if field.collation.is_some() => CellKind::Text,
+                kind => kind,
+            }
+        })
         .collect();
     let mut writer = sink.start(names).map_err(refused)?;
     if writer.cancelled() {
@@ -258,6 +275,9 @@ async fn produce(
                 .columns(),
         )
     {
+        return Err(refused(CHANGED));
+    }
+    if fields(db, &table).await? != metadata {
         return Err(refused(CHANGED));
     }
     tokio::select! {
