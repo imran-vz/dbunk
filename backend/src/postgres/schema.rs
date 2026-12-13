@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use sqlx::Row;
+use tokio_postgres::{types::Type, Client, Row};
 
 use crate::{
     ColumnInfo, ConstraintInfo, ForeignKeyInfo, IndexInfo, PolicyCommand, PolicyInfo,
@@ -11,7 +11,7 @@ use crate::{
     TriggerEnabledState, TriggerInfo,
 };
 
-use super::connect;
+use super::query::{database_error, field, session, snapshot};
 use super::relationship_metadata::{
     classify_cardinality, detect_junction_tables, fk_columns_nullable, trigger_enabled,
     trigger_events, trigger_orientation, trigger_timing, unique_set_covers, OutgoingFk,
@@ -45,9 +45,22 @@ pub async fn fetch_table_structure(
     schema: &str,
     table: &str,
 ) -> Result<TableStructure, String> {
-    let mut conn = connect(connection).await?;
+    let mut connection = session(connection).await?;
+    let tx = snapshot(&mut connection).await?;
+    let structure = fetch_table_structure_on(tx.client(), schema, table).await?;
+    tx.commit().await.map_err(database_error)?;
+    connection.close().await;
+    Ok(structure)
+}
 
-    let pk_rows = sqlx::query(
+/// Seeding reuses its session so host selection and role settings cannot
+/// change between inspecting a table and writing its rows.
+pub(super) async fn fetch_table_structure_on(
+    client: &Client,
+    schema: &str,
+    table: &str,
+) -> Result<TableStructure, String> {
+    let pk_rows = client.query_typed(
         r#"
         SELECT kcu.column_name::text AS column_name
         FROM information_schema.table_constraints tc
@@ -60,51 +73,49 @@ pub async fn fetch_table_structure(
           AND tc.table_name = $2
         ORDER BY kcu.ordinal_position
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
     let primary_key_cols: Vec<String> = pk_rows
         .iter()
-        .map(|row| row.try_get::<String, _>("column_name").unwrap_or_default())
-        .collect();
+        .map(|row| field(row, "column_name"))
+        .collect::<Result<_, _>>()?;
 
-    let column_rows = sqlx::query(
+    let column_rows = client.query_typed(
         r#"
-        SELECT column_name::text AS column_name,
+        SELECT c.column_name::text AS column_name,
                data_type::text AS data_type,
-               udt_name::text AS udt_name,
+               format_type(a.atttypid, a.atttypmod) AS formatted_type,
                is_nullable::text AS is_nullable,
                column_default::text AS column_default,
                ordinal_position::int AS ordinal_position,
                character_maximum_length::int AS character_maximum_length,
                numeric_precision::int AS numeric_precision,
                numeric_scale::int AS numeric_scale
-        FROM information_schema.columns
-        WHERE table_schema = $1 AND table_name = $2
+        FROM information_schema.columns c
+        JOIN pg_namespace n ON n.nspname = c.table_schema
+        JOIN pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = c.ordinal_position
+        WHERE c.table_schema = $1 AND c.table_name = $2
         ORDER BY ordinal_position
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
     let mut columns = Vec::with_capacity(column_rows.len());
     for row in column_rows {
-        let name: String = row.try_get("column_name").unwrap_or_default();
-        let data_type: String = row.try_get("data_type").unwrap_or_default();
-        let udt_name: String = row.try_get("udt_name").unwrap_or_default();
-        let is_nullable: String = row.try_get("is_nullable").unwrap_or_default();
-        let default_value: Option<String> = row.try_get("column_default").ok();
-        let ordinal_position: i32 = row.try_get("ordinal_position").unwrap_or(0);
-        let char_len: Option<i32> = row.try_get("character_maximum_length").ok();
-        let numeric_precision: Option<i32> = row.try_get("numeric_precision").ok();
-        let numeric_scale: Option<i32> = row.try_get("numeric_scale").ok();
+        let name: String = field(&row, "column_name")?;
+        let data_type: String = field(&row, "data_type")?;
+        let is_nullable: String = field(&row, "is_nullable")?;
+        let default_value = field(&row, "column_default")?;
+        let ordinal_position = field(&row, "ordinal_position")?;
+        let char_len: Option<i32> = field(&row, "character_maximum_length")?;
+        let numeric_precision: Option<i32> = field(&row, "numeric_precision")?;
+        let numeric_scale: Option<i32> = field(&row, "numeric_scale")?;
 
         let rendered_type = match data_type.as_str() {
             "character varying" => match char_len {
@@ -116,11 +127,11 @@ pub async fn fetch_table_structure(
                 None => "char".to_string(),
             },
             "numeric" => match (numeric_precision, numeric_scale) {
-                (Some(p), Some(s)) if s > 0 => format!("numeric({},{})", p, s),
+                (Some(p), Some(s)) if s != 0 => format!("numeric({},{})", p, s),
                 (Some(p), _) => format!("numeric({})", p),
                 _ => "numeric".to_string(),
             },
-            "USER-DEFINED" | "ARRAY" => udt_name.clone(),
+            "USER-DEFINED" | "ARRAY" => field(&row, "formatted_type")?,
             other => other.to_string(),
         };
 
@@ -135,7 +146,7 @@ pub async fn fetch_table_structure(
         });
     }
 
-    let fk_rows = sqlx::query(
+    let fk_rows = client.query_typed(
         r#"
         SELECT con.conname::text AS name,
                nsp_ref.nspname::text AS referenced_schema,
@@ -164,37 +175,25 @@ pub async fn fetch_table_structure(
           AND cls.relname = $2
         ORDER BY con.conname
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let foreign_keys = fk_rows
-        .into_iter()
-        .map(|row| {
-            let name: String = row.try_get("name").unwrap_or_default();
-            let referenced_schema: String = row.try_get("referenced_schema").unwrap_or_default();
-            let referenced_table: String = row.try_get("referenced_table").unwrap_or_default();
-            let on_update_code: String = row.try_get("on_update").unwrap_or_default();
-            let on_delete_code: String = row.try_get("on_delete").unwrap_or_default();
-            let columns: Vec<String> = row.try_get("columns").unwrap_or_default();
-            let referenced_columns: Vec<String> =
-                row.try_get("referenced_columns").unwrap_or_default();
-            ForeignKeyInfo {
-                name,
-                columns,
-                referenced_schema,
-                referenced_table,
-                referenced_columns,
-                on_update: fk_action_label(&on_update_code),
-                on_delete: fk_action_label(&on_delete_code),
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut foreign_keys = Vec::with_capacity(fk_rows.len());
+    for row in fk_rows {
+        foreign_keys.push(ForeignKeyInfo {
+            name: field(&row, "name")?,
+            columns: field(&row, "columns")?,
+            referenced_schema: field(&row, "referenced_schema")?,
+            referenced_table: field(&row, "referenced_table")?,
+            referenced_columns: field(&row, "referenced_columns")?,
+            on_update: fk_action_label(&field::<String>(&row, "on_update")?),
+            on_delete: fk_action_label(&field::<String>(&row, "on_delete")?),
+        });
+    }
 
-    let index_rows = sqlx::query(
+    let index_rows = client.query_typed(
         r#"
         SELECT i.relname::text AS index_name,
                ix.indisunique AS is_unique,
@@ -214,25 +213,24 @@ pub async fn fetch_table_structure(
         WHERE n.nspname = $1 AND t.relname = $2
         ORDER BY i.relname
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let indexes = index_rows
-        .into_iter()
-        .map(|row| IndexInfo {
-            name: row.try_get("index_name").unwrap_or_default(),
-            columns: row.try_get("columns").unwrap_or_default(),
-            is_unique: row.try_get("is_unique").unwrap_or(false),
-            is_primary: row.try_get("is_primary").unwrap_or(false),
-            method: row.try_get::<String, _>("method").ok(),
-        })
-        .collect::<Vec<_>>();
+    let mut indexes = Vec::with_capacity(index_rows.len());
+    for row in index_rows {
+        indexes.push(IndexInfo {
+            name: field(&row, "index_name")?,
+            // An expression-only index has no plain attribute names.
+            columns: field::<Option<Vec<String>>>(&row, "columns")?.unwrap_or_default(),
+            is_unique: field(&row, "is_unique")?,
+            is_primary: field(&row, "is_primary")?,
+            method: field(&row, "method")?,
+        });
+    }
 
-    let constraint_rows = sqlx::query(
+    let constraint_rows = client.query_typed(
         r#"
         SELECT con.conname::text AS name,
                con.contype::text AS contype,
@@ -245,29 +243,25 @@ pub async fn fetch_table_structure(
           AND con.contype IN ('c', 'u', 'x')
         ORDER BY con.conname
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let constraints = constraint_rows
-        .into_iter()
-        .map(|row| {
-            let kind_code: String = row.try_get("contype").unwrap_or_default();
-            ConstraintInfo {
-                name: row.try_get("name").unwrap_or_default(),
-                kind: constraint_kind(&kind_code).to_string(),
-                definition: row.try_get("definition").unwrap_or_default(),
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut constraints = Vec::with_capacity(constraint_rows.len());
+    for row in constraint_rows {
+        let kind_code: String = field(&row, "contype")?;
+        constraints.push(ConstraintInfo {
+            name: field(&row, "name")?,
+            kind: constraint_kind(&kind_code).to_string(),
+            definition: field(&row, "definition")?,
+        });
+    }
 
-    let triggers = fetch_table_triggers(&mut conn, schema, table).await?;
-    let policies = fetch_table_policies(&mut conn, schema, table).await?;
-    let privileges = fetch_table_privileges(&mut conn, schema, table).await?;
-    let row_security = fetch_row_security(&mut conn, schema, table).await?;
+    let triggers = fetch_table_triggers(client, schema, table).await?;
+    let policies = fetch_table_policies(client, schema, table).await?;
+    let privileges = fetch_table_privileges(client, schema, table).await?;
+    let row_security = fetch_row_security(client, schema, table).await?;
 
     let primary_key = if primary_key_cols.is_empty() {
         None
@@ -317,21 +311,11 @@ pub async fn fetch_table_structure(
 /// hidden. Rows decode into typed records so a catalog surprise is an error,
 /// never a plausible default.
 async fn fetch_table_triggers(
-    conn: &mut sqlx::PgConnection,
+    client: &Client,
     schema: &str,
     table: &str,
 ) -> Result<Vec<TriggerInfo>, String> {
-    #[derive(sqlx::FromRow)]
-    struct TriggerRow {
-        name: String,
-        tgtype: i16,
-        enabled_state: String,
-        function_schema: String,
-        function_name: String,
-        definition: String,
-        update_columns: Option<Vec<String>>,
-    }
-    let rows = sqlx::query_as::<_, TriggerRow>(
+    let rows = client.query_typed(
         r#"
         SELECT tg.tgname::text AS name,
                tg.tgtype::int2 AS tgtype,
@@ -356,26 +340,24 @@ async fn fetch_table_triggers(
           AND cls.relname = $2
         ORDER BY tg.tgname
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-    rows.into_iter()
+    .map_err(database_error)?;
+    rows.iter()
         .map(|row| {
+            let tgtype = field(row, "tgtype")?;
             Ok(TriggerInfo {
-                name: row.name,
-                timing: trigger_timing(row.tgtype).to_string(),
-                events: trigger_events(row.tgtype),
-                // A NULL `tgattr` aggregate is a trigger without an UPDATE OF
-                // list, not a decoding failure.
-                update_columns: row.update_columns.unwrap_or_default(),
-                level: trigger_orientation(row.tgtype).to_string(),
-                enabled: trigger_enabled_state(&row.enabled_state)?,
-                function_schema: row.function_schema,
-                function_name: row.function_name,
-                definition: row.definition,
+                name: field(row, "name")?,
+                timing: trigger_timing(tgtype).to_string(),
+                events: trigger_events(tgtype),
+                update_columns: field::<Option<Vec<String>>>(row, "update_columns")?
+                    .unwrap_or_default(),
+                level: trigger_orientation(tgtype).to_string(),
+                enabled: trigger_enabled_state(&field::<String>(row, "enabled_state")?)?,
+                function_schema: field(row, "function_schema")?,
+                function_name: field(row, "function_name")?,
+                definition: field(row, "definition")?,
             })
         })
         .collect()
@@ -412,20 +394,11 @@ fn policy_permissive(kind: &str) -> Result<bool, String> {
 }
 
 async fn fetch_table_policies(
-    conn: &mut sqlx::PgConnection,
+    client: &Client,
     schema: &str,
     table: &str,
 ) -> Result<Vec<PolicyInfo>, String> {
-    #[derive(sqlx::FromRow)]
-    struct PolicyRow {
-        name: String,
-        permissive: String,
-        roles: Vec<String>,
-        command: String,
-        using_expression: Option<String>,
-        with_check: Option<String>,
-    }
-    let rows = sqlx::query_as::<_, PolicyRow>(
+    let rows = client.query_typed(
         r#"
         SELECT policyname::text AS name,
                permissive::text AS permissive,
@@ -437,21 +410,19 @@ async fn fetch_table_policies(
         WHERE schemaname = $1 AND tablename = $2
         ORDER BY policyname
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-    rows.into_iter()
+    .map_err(database_error)?;
+    rows.iter()
         .map(|row| {
             Ok(PolicyInfo {
-                name: row.name,
-                permissive: policy_permissive(&row.permissive)?,
-                command: policy_command(&row.command)?,
-                roles: row.roles,
-                using: row.using_expression,
-                with_check: row.with_check,
+                name: field(row, "name")?,
+                permissive: policy_permissive(&field::<String>(row, "permissive")?)?,
+                command: policy_command(&field::<String>(row, "command")?)?,
+                roles: field(row, "roles")?,
+                using: field(row, "using_expression")?,
+                with_check: field(row, "with_check")?,
             })
         })
         .collect()
@@ -461,17 +432,11 @@ async fn fetch_table_policies(
 /// relation whose owner has never granted anything reports an empty list
 /// rather than synthesized owner privileges.
 async fn fetch_table_privileges(
-    conn: &mut sqlx::PgConnection,
+    client: &Client,
     schema: &str,
     table: &str,
 ) -> Result<Vec<PrivilegeInfo>, String> {
-    #[derive(sqlx::FromRow)]
-    struct PrivilegeRow {
-        grantee: String,
-        privilege: String,
-        grantable: bool,
-    }
-    let rows = sqlx::query_as::<_, PrivilegeRow>(
+    let rows = client.query_typed(
         r#"
         SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC'
                     ELSE pg_get_userbyid(acl.grantee)::text END AS grantee,
@@ -483,78 +448,79 @@ async fn fetch_table_privileges(
         WHERE nsp.nspname = $1 AND cls.relname = $2
         ORDER BY 1, 2
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(|row| PrivilegeInfo {
-            grantee: row.grantee,
-            privilege: row.privilege,
-            grantable: row.grantable,
+    .map_err(database_error)?;
+    rows.iter()
+        .map(|row| {
+            Ok(PrivilegeInfo {
+                grantee: field(row, "grantee")?,
+                privilege: field(row, "privilege")?,
+                grantable: field(row, "grantable")?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 async fn fetch_row_security(
-    conn: &mut sqlx::PgConnection,
+    client: &Client,
     schema: &str,
     table: &str,
 ) -> Result<Option<RowSecurityInfo>, String> {
-    #[derive(sqlx::FromRow)]
-    struct RowSecurityRow {
-        enabled: bool,
-        forced: bool,
-    }
-    let row = sqlx::query_as::<_, RowSecurityRow>(
+    let row = client.query_typed_opt(
         r#"
         SELECT cls.relrowsecurity AS enabled, cls.relforcerowsecurity AS forced
         FROM pg_class cls
         JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
         WHERE nsp.nspname = $1 AND cls.relname = $2 AND cls.relkind IN ('r', 'p')
         "#,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
     )
-    .bind(schema)
-    .bind(table)
-    .fetch_optional(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-    Ok(row.map(|row| RowSecurityInfo {
-        enabled: row.enabled,
-        forced: row.forced,
-    }))
+    .map_err(database_error)?;
+    row.map(|row| {
+        Ok(RowSecurityInfo {
+            enabled: field(&row, "enabled")?,
+            forced: field(&row, "forced")?,
+        })
+    })
+    .transpose()
 }
 
 pub async fn fetch_schema_relationships(
     connection: &StoredConnection,
     schema: &str,
 ) -> Result<SchemaRelationships, String> {
-    let mut conn = connect(connection).await?;
-
-    let table_rows = sqlx::query(
+    let mut connection = session(connection).await?;
+    let tx = snapshot(&mut connection).await?;
+    let client = tx.client();
+    let table_rows = client.query_typed(
         r#"
-        SELECT t.table_name::text AS name
+        SELECT t.table_schema::text AS schema_name, t.table_name::text AS name
         FROM information_schema.tables t
         WHERE t.table_schema = $1
           AND t.table_type = 'BASE TABLE'
         ORDER BY t.table_name
         "#,
+        &[(&schema, Type::TEXT)],
     )
-    .bind(schema)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let column_rows = sqlx::query(
+    let mut tables = Vec::with_capacity(table_rows.len());
+    for row in table_rows {
+        tables.push((field(&row, "schema_name")?, field(&row, "name")?));
+    }
+    let columns = client.query_typed(
         r#"
-        SELECT c.table_name::text AS table_name,
+        SELECT c.table_schema::text AS schema_name,
+               c.table_name::text AS table_name,
                c.column_name::text AS column_name,
-               c.data_type::text AS data_type,
-               c.udt_name::text AS udt_name,
-               c.is_nullable::text AS is_nullable,
+               CASE WHEN c.data_type IN ('USER-DEFINED', 'ARRAY')
+                    THEN format_type(a.atttypid, a.atttypmod)
+                    ELSE c.data_type::text END AS data_type,
+               (c.is_nullable = 'YES') AS nullable,
                c.ordinal_position::int AS ordinal_position,
                (kcu.column_name IS NOT NULL) AS is_primary_key,
                d.description::text AS comment
@@ -571,6 +537,7 @@ pub async fn fetch_schema_relationships(
         LEFT JOIN pg_description d
           ON d.objoid = pg_cls.oid
          AND d.objsubid = a.attnum
+         AND d.classoid = 'pg_class'::regclass
         LEFT JOIN information_schema.table_constraints tc
           ON tc.constraint_type = 'PRIMARY KEY'
          AND tc.table_schema = c.table_schema
@@ -583,38 +550,11 @@ pub async fn fetch_schema_relationships(
         WHERE c.table_schema = $1
         ORDER BY c.table_name, c.ordinal_position
         "#,
+        &[(&schema, Type::TEXT)],
     )
-    .bind(schema)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-
-    let mut columns_by_table: HashMap<String, Vec<SchemaTableColumn>> = HashMap::new();
-    for row in column_rows {
-        let table_name: String = row.try_get("table_name").unwrap_or_default();
-        let data_type: String = row.try_get("data_type").unwrap_or_default();
-        let udt_name: String = row.try_get("udt_name").unwrap_or_default();
-        let rendered_type = match data_type.as_str() {
-            "USER-DEFINED" | "ARRAY" => udt_name,
-            other => other.to_string(),
-        };
-        columns_by_table
-            .entry(table_name)
-            .or_default()
-            .push(SchemaTableColumn {
-                name: row.try_get("column_name").unwrap_or_default(),
-                data_type: rendered_type,
-                nullable: row
-                    .try_get::<String, _>("is_nullable")
-                    .unwrap_or_default()
-                    .eq_ignore_ascii_case("YES"),
-                is_primary_key: row.try_get("is_primary_key").unwrap_or(false),
-                ordinal_position: row.try_get("ordinal_position").unwrap_or(0),
-                comment: row.try_get::<Option<String>, _>("comment").unwrap_or(None),
-            });
-    }
-
-    let fk_rows = sqlx::query(
+    .map_err(database_error)?;
+    let foreign_keys = client.query_typed(
         r#"
         SELECT con.conname::text AS name,
                nsp.nspname::text AS from_schema,
@@ -651,19 +591,18 @@ pub async fn fetch_schema_relationships(
           AND nsp.nspname = $1
         ORDER BY cls.relname, con.conname
         "#,
+        &[(&schema, Type::TEXT)],
     )
-    .bind(schema)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
     // Unique (non-partial, non-expression) index key sets per table —
     // the authority for Relationship Cardinality and junction
     // detection. Partial/expression indexes don't guarantee row-level
     // uniqueness of the column values, so they are excluded.
-    let unique_rows = sqlx::query(
+    let unique_indexes = client.query_typed(
         r#"
-        SELECT cls.relname::text AS table_name,
+        SELECT nsp.nspname::text AS schema_name, cls.relname::text AS table_name,
                (
                    SELECT array_agg(att.attname::text ORDER BY u.ord)
                    FROM unnest(ix.indkey) WITH ORDINALITY AS u(attnum, ord)
@@ -682,31 +621,18 @@ pub async fn fetch_schema_relationships(
           AND ix.indexprs IS NULL
         ORDER BY cls.relname, ix.indexrelid
         "#,
+        &[(&schema, Type::TEXT)],
     )
-    .bind(schema)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-
-    let mut unique_sets_by_table: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    for row in unique_rows {
-        let table_name: String = row.try_get("table_name").unwrap_or_default();
-        let columns: Vec<String> = row.try_get("columns").unwrap_or_default();
-        if !columns.is_empty() {
-            unique_sets_by_table
-                .entry(table_name)
-                .or_default()
-                .push(columns);
-        }
-    }
+    .map_err(database_error)?;
 
     // Compact Trigger Indicator metadata. User triggers only —
     // FK-enforcement triggers and the like stay hidden, as are
     // partition-cloned copies of a partitioned parent's trigger
     // (`tgparentid`, PostgreSQL 13+; every older release is EOL).
-    let trigger_rows = sqlx::query(
+    let triggers = client.query_typed(
         r#"
-        SELECT cls.relname::text AS table_name,
+        SELECT nsp.nspname::text AS schema_name, cls.relname::text AS table_name,
                tg.tgname::text AS name,
                tg.tgtype::int2 AS tgtype,
                tg.tgenabled::text AS enabled_state,
@@ -727,131 +653,145 @@ pub async fn fetch_schema_relationships(
           AND nsp.nspname = $1
         ORDER BY cls.relname, tg.tgname
         "#,
+        &[(&schema, Type::TEXT)],
     )
-    .bind(schema)
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
-
-    let mut triggers_by_table: HashMap<String, Vec<SchemaTableTrigger>> = HashMap::new();
-    for row in trigger_rows {
-        let table_name: String = row.try_get("table_name").unwrap_or_default();
-        let tgtype: i16 = row.try_get("tgtype").unwrap_or(0);
-        let enabled_state: String = row.try_get("enabled_state").unwrap_or_default();
-        triggers_by_table
-            .entry(table_name.clone())
-            .or_default()
-            .push(SchemaTableTrigger {
-                name: row.try_get("name").unwrap_or_default(),
-                table: table_name,
-                columns: row.try_get("columns").unwrap_or_default(),
-                timing: trigger_timing(tgtype).to_string(),
-                events: trigger_events(tgtype),
-                orientation: trigger_orientation(tgtype).to_string(),
-                enabled: trigger_enabled(&enabled_state),
-                function_name: row.try_get("function_name").unwrap_or_default(),
-            });
+    .map_err(database_error)?;
+    tx.commit().await.map_err(database_error)?;
+    connection.close().await;
+    RelationshipRows {
+        tables,
+        columns,
+        foreign_keys,
+        unique_indexes,
+        triggers,
     }
+    .decode()
+}
 
-    struct FkRow {
-        constraint_name: String,
-        from_schema: String,
-        from_table: String,
-        from_columns: Vec<String>,
-        from_columns_not_null: Vec<bool>,
-        to_schema: String,
-        to_table: String,
-        to_columns: Vec<String>,
-        on_update: Option<String>,
-        on_delete: Option<String>,
-    }
+/// Both map scopes use the same row layout. The table-scoped map can cross
+/// schema boundaries, including tables that share a name.
+pub(super) struct RelationshipRows {
+    pub tables: Vec<(String, String)>,
+    pub columns: Vec<Row>,
+    pub foreign_keys: Vec<Row>,
+    pub unique_indexes: Vec<Row>,
+    pub triggers: Vec<Row>,
+}
 
-    let raw_fks: Vec<FkRow> = fk_rows
-        .into_iter()
-        .map(|row| {
-            let on_update_code: String = row.try_get("on_update").unwrap_or_default();
-            let on_delete_code: String = row.try_get("on_delete").unwrap_or_default();
-            FkRow {
-                constraint_name: row.try_get("name").unwrap_or_default(),
-                from_schema: row.try_get("from_schema").unwrap_or_default(),
-                from_table: row.try_get("from_table").unwrap_or_default(),
-                from_columns: row.try_get("from_columns").unwrap_or_default(),
-                from_columns_not_null: row.try_get("from_columns_not_null").unwrap_or_default(),
-                to_schema: row.try_get("to_schema").unwrap_or_default(),
-                to_table: row.try_get("to_table").unwrap_or_default(),
-                to_columns: row.try_get("to_columns").unwrap_or_default(),
-                on_update: fk_action_label(&on_update_code),
-                on_delete: fk_action_label(&on_delete_code),
+fn relation_key(schema: &str, table: &str) -> String {
+    format!("{}.{}", crate::quote_double(schema), crate::quote_double(table))
+}
+
+fn table_key(row: &Row) -> Result<String, String> {
+    Ok(relation_key(
+        &field::<String>(row, "schema_name")?,
+        &field::<String>(row, "table_name")?,
+    ))
+}
+
+impl RelationshipRows {
+    pub(super) fn decode(self) -> Result<SchemaRelationships, String> {
+        let mut columns_by_table: HashMap<String, Vec<SchemaTableColumn>> = HashMap::new();
+        for row in self.columns {
+            columns_by_table
+                .entry(table_key(&row)?)
+                .or_default()
+                .push(SchemaTableColumn {
+                    name: field(&row, "column_name")?,
+                    data_type: field(&row, "data_type")?,
+                    nullable: field(&row, "nullable")?,
+                    is_primary_key: field(&row, "is_primary_key")?,
+                    ordinal_position: field(&row, "ordinal_position")?,
+                    comment: field(&row, "comment")?,
+                });
+        }
+
+        let mut unique_sets_by_table: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for row in self.unique_indexes {
+            let columns: Vec<String> = field(&row, "columns")?;
+            if !columns.is_empty() {
+                unique_sets_by_table.entry(table_key(&row)?).or_default().push(columns);
             }
-        })
-        .collect();
+        }
 
-    let outgoing: Vec<OutgoingFk<'_>> = raw_fks
-        .iter()
-        .map(|fk| OutgoingFk {
+        let mut triggers_by_table: HashMap<String, Vec<SchemaTableTrigger>> = HashMap::new();
+        for row in self.triggers {
+            let tgtype = field(&row, "tgtype")?;
+            let enabled: String = field(&row, "enabled_state")?;
+            triggers_by_table
+                .entry(table_key(&row)?)
+                .or_default()
+                .push(SchemaTableTrigger {
+                    name: field(&row, "name")?,
+                    table: field(&row, "table_name")?,
+                    columns: field::<Option<Vec<String>>>(&row, "columns")?.unwrap_or_default(),
+                    timing: trigger_timing(tgtype).to_string(),
+                    events: trigger_events(tgtype),
+                    orientation: trigger_orientation(tgtype).to_string(),
+                    enabled: trigger_enabled(&enabled),
+                    function_name: field(&row, "function_name")?,
+                });
+        }
+
+        let mut foreign_keys = Vec::with_capacity(self.foreign_keys.len());
+        let mut source_keys = Vec::with_capacity(self.foreign_keys.len());
+        for row in self.foreign_keys {
+            let from_schema: String = field(&row, "from_schema")?;
+            let from_table: String = field(&row, "from_table")?;
+            let from_columns: Vec<String> = field(&row, "from_columns")?;
+            let not_null: Vec<bool> = field(&row, "from_columns_not_null")?;
+            let key = relation_key(&from_schema, &from_table);
+            let unique = unique_set_covers(
+                &from_columns,
+                unique_sets_by_table.get(&key).map(Vec::as_slice).unwrap_or(&[]),
+            );
+            let (cardinality, reason) = classify_cardinality(unique);
+            let nullable = fk_columns_nullable(&from_columns, &not_null);
+            source_keys.push(key);
+            foreign_keys.push(SchemaForeignKey {
+                constraint_name: field(&row, "name")?,
+                from_schema,
+                from_table,
+                from_columns,
+                to_schema: field(&row, "to_schema")?,
+                to_table: field(&row, "to_table")?,
+                to_columns: field(&row, "to_columns")?,
+                relationship_type: Some(RELATIONSHIP_TYPE_FOREIGN_KEY.to_string()),
+                cardinality: Some(cardinality.to_string()),
+                cardinality_reason: Some(reason.to_string()),
+                on_update: fk_action_label(&field::<String>(&row, "on_update")?),
+                on_delete: fk_action_label(&field::<String>(&row, "on_delete")?),
+                fk_columns_nullable: Some(nullable),
+                fk_columns_unique: Some(unique),
+                is_junction_participant: None,
+            });
+        }
+        let outgoing: Vec<_> = foreign_keys.iter().zip(&source_keys).map(|(fk, key)| OutgoingFk {
             constraint: &fk.constraint_name,
-            table: &fk.from_table,
+            table: key,
             columns: &fk.from_columns,
-        })
-        .collect();
-    let junctions = detect_junction_tables(&outgoing, &unique_sets_by_table);
+        }).collect();
+        let junctions = detect_junction_tables(&outgoing, &unique_sets_by_table);
+        for (fk, key) in foreign_keys.iter_mut().zip(&source_keys) {
+            fk.is_junction_participant = Some(junctions.is_participant(key, &fk.constraint_name));
+        }
 
-    let tables: Vec<SchemaTableNode> = table_rows
-        .into_iter()
-        .map(|row| {
-            let name: String = row.try_get("name").unwrap_or_default();
-            let columns = columns_by_table.remove(&name).unwrap_or_default();
-            let triggers = triggers_by_table.remove(&name).unwrap_or_default();
-            let is_junction_table = junctions.tables.contains(&name);
+        let tables = self.tables.into_iter().map(|(schema, name)| {
+            let key = relation_key(&schema, &name);
+            let columns = columns_by_table.remove(&key).unwrap_or_default();
             SchemaTableNode {
-                schema: schema.to_string(),
+                schema,
                 name,
                 column_count: columns.len() as u32,
                 columns,
-                is_junction_table: Some(is_junction_table),
-                triggers,
+                is_junction_table: Some(junctions.tables.contains(&key)),
+                triggers: triggers_by_table.remove(&key).unwrap_or_default(),
             }
-        })
-        .collect();
+        }).collect();
 
-    let foreign_keys: Vec<SchemaForeignKey> = raw_fks
-        .into_iter()
-        .map(|fk| {
-            let fk_columns_unique = unique_set_covers(
-                &fk.from_columns,
-                unique_sets_by_table
-                    .get(&fk.from_table)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            );
-            let (cardinality, cardinality_reason) = classify_cardinality(fk_columns_unique);
-            let nullable = fk_columns_nullable(&fk.from_columns, &fk.from_columns_not_null);
-            let is_junction_participant =
-                junctions.is_participant(&fk.from_table, &fk.constraint_name);
-            SchemaForeignKey {
-                constraint_name: fk.constraint_name,
-                from_schema: fk.from_schema,
-                from_table: fk.from_table,
-                from_columns: fk.from_columns,
-                to_schema: fk.to_schema,
-                to_table: fk.to_table,
-                to_columns: fk.to_columns,
-                relationship_type: Some(RELATIONSHIP_TYPE_FOREIGN_KEY.to_string()),
-                cardinality: Some(cardinality.to_string()),
-                cardinality_reason: Some(cardinality_reason.to_string()),
-                on_update: fk.on_update,
-                on_delete: fk.on_delete,
-                fk_columns_nullable: Some(nullable),
-                fk_columns_unique: Some(fk_columns_unique),
-                is_junction_participant: Some(is_junction_participant),
-            }
-        })
-        .collect();
-
-    Ok(SchemaRelationships {
-        tables,
-        foreign_keys,
-    })
+        Ok(SchemaRelationships { tables, foreign_keys })
+    }
 }
 
 #[cfg(test)]
@@ -880,6 +820,22 @@ mod tests {
             serde_json::to_value(PolicyCommand::All).expect("serialize"),
             serde_json::json!("ALL")
         );
+    }
+
+    #[test]
+    fn relationship_metadata_does_not_cross_schema_or_identifier_boundaries() {
+        use super::{detect_junction_tables, relation_key, OutgoingFk};
+        let source = relation_key("orders", "archive.links");
+        let columns = [vec!["a".to_owned()], vec!["b".to_owned()]];
+        let outgoing = [
+            OutgoingFk { constraint: "ref_a", table: &source, columns: &columns[0] },
+            OutgoingFk { constraint: "ref_b", table: &source, columns: &columns[1] },
+        ];
+        let keys = [
+            (relation_key("orders.archive", "links"), vec![vec!["a".to_owned(), "b".to_owned()]]),
+            (relation_key("other", "archive.links"), vec![vec!["a".to_owned(), "b".to_owned()]]),
+        ].into_iter().collect();
+        assert!(detect_junction_tables(&outgoing, &keys).tables.is_empty());
     }
 
     use super::fk_action_label;
