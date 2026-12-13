@@ -79,12 +79,13 @@ fn xlsx_exact_strings_projection_null_tokens_and_no_formulas() {
     let rows = [data.as_slice()];
     let projection = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     let mut input = table(&headings, &rows);
+    input.null_as = "missing";
     input.source_columns = Some(&projection);
     let file = prepare_xlsx(&input, Compression::None, &Cancellation::default()).unwrap();
     let mut workbook: Xlsx<_> = calamine::open_workbook_from_rs(Cursor::new(file.bytes())).unwrap();
     let values = workbook.worksheet_range("Export").unwrap();
     for (column, source_column) in projection.iter().enumerate() {
-        let expected = data[*source_column].as_deref().unwrap_or("NULL");
+        let expected = data[*source_column].as_deref().unwrap_or(input.null_as);
         if expected.is_empty() {
             assert_eq!(values.get_value((1, column as u32)), Some(&Data::Empty));
         } else {
@@ -106,6 +107,64 @@ fn xlsx_exact_strings_projection_null_tokens_and_no_formulas() {
         .used_cells()
         .next()
         .is_none());
+}
+
+#[test]
+fn default_xlsx_round_trips_projected_text_null_and_empty_rows() {
+    let cancel = Cancellation::default();
+    let data = vec![
+        Some("hidden".to_owned()),
+        None,
+        Some(String::new()),
+        Some(r"\N".to_owned()),
+        Some("NULL".to_owned()),
+        Some("=1+2".to_owned()),
+        Some("_x雪雪_ \t\r\n_x0000_".to_owned()),
+    ];
+    let empty = vec![Some(String::new()); data.len()];
+    let rows = [data.as_slice(), empty.as_slice()];
+    let headings = ["text", "empty", "null", "marker", "formula", "escaped"];
+    let projection = [4, 2, 1, 3, 5, 6];
+    let mut input = table(&headings, &rows);
+    input.source_columns = Some(&projection);
+    for marker in [r"\N", ""] {
+        input.null_as = marker;
+        let file = prepare_xlsx(&input, Compression::None, &cancel).unwrap();
+        let mut workbook = crate::xlsx_native::Workbook::open(
+            Cursor::new(file.bytes()), cancel.interrupted(),
+        ).unwrap();
+        let mut csv = Vec::new();
+        let summary = workbook.write_table(r"\N", &mut csv, cancel.interrupted()).unwrap();
+        assert_eq!(summary.cached_formula_cells, 0);
+        let result = crate::backend::delimited::parse(&csv, false).unwrap();
+        assert_eq!(result.columns, headings);
+        assert_eq!(result.rows.len(), rows.len());
+        for (row, expected) in result.rows.iter().zip(rows) {
+            for (value, index) in row.iter().zip(projection) {
+                assert_eq!(value, &expected[index]);
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_xlsx_marker_refuses_ambiguous_text_and_lost_trailing_rows() {
+    let cancel = Cancellation::default();
+    let values = vec![None, Some("NULL".into())];
+    let rows = [values.as_slice()];
+    let mut input = table(&["a", "b"], &rows);
+    assert!(matches!(
+        prepare_xlsx(&input, Compression::None, &cancel),
+        Err(Error::Xlsx(message)) if message.contains("matches")
+    ));
+    input.null_as = "absent";
+    assert!(prepare_xlsx(&input, Compression::None, &cancel).is_ok());
+    let empty = vec![Some(String::new())];
+    let rows = [empty.as_slice()];
+    assert!(matches!(
+        prepare_xlsx(&table(&["a"], &rows), Compression::None, &cancel),
+        Err(Error::Xlsx(message)) if message.contains("final row")
+    ));
 }
 
 #[test]

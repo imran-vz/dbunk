@@ -1,8 +1,9 @@
 //! Bounded, host-neutral retained-result formatting. No retrieval or publication.
 //! Callers must mark omitted rows, truncated cells and unfinished streams Partial.
-//! CSV NULL tokens may collide with real text; TXT flattens CRLF/LF like the baseline.
+//! Saved CSV and TSV quote every present field. Clipboard copy keeps its own display rules.
 use std::{collections::HashSet, fmt, fmt::Write};
 
+pub const FILE_NULL: &str = r"\N";
 pub const MAX_EXPORT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COLUMNS: usize = 1_024;
 const MAX_ROWS: usize = 100_000;
@@ -12,12 +13,29 @@ const MAX_CELLS: usize = 1_000_000;
 pub enum Format {
     /// Clipboard TSV: no headings; tabs and CRLF/LF within cells become spaces.
     Tsv,
+    /// Clipboard CSV preserves the existing display and NULL token rules.
     Csv,
+    FileCsv,
+    FileTsv,
     Json,
     Sql,
     Html,
     Markdown,
     Txt,
+}
+
+impl Format {
+    pub fn validate_null(self, marker: &str) -> Result<(), ExportError> {
+        let delimiter = match self {
+            Self::FileCsv => ',',
+            Self::FileTsv => '\t',
+            _ => return Ok(()),
+        };
+        if marker.len() > 1024 || marker.contains([delimiter, '"', '\0', '\r', '\n']) {
+            return Err(ExportError::InvalidNullToken);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +97,11 @@ impl Options<'_> {
             format,
             encoding: Encoding::Utf8,
             scope: Scope::CompleteResult,
-            null_as: if format == Format::Tsv { "NULL" } else { "" },
+            null_as: match format {
+                Format::Tsv => "NULL",
+                Format::FileCsv | Format::FileTsv => FILE_NULL,
+                _ => "",
+            },
             sql_target: None,
             pretty_json: true,
         }
@@ -104,6 +126,7 @@ pub enum ExportError {
     MissingSqlTarget,
     InvalidSqlIdentifier,
     SqlNulValue,
+    InvalidNullToken,
 }
 
 impl fmt::Display for ExportError {
@@ -119,6 +142,7 @@ impl fmt::Display for ExportError {
             Self::DuplicateColumn => "JSON and SQL export require unique column names",
             Self::MissingSqlTarget => "SQL export requires a target table",
             Self::InvalidSqlIdentifier => "SQL export contains an empty or NUL identifier",
+            Self::InvalidNullToken => "Use a NULL token up to 1 KiB without delimiters, quotes, NUL or line breaks",
             Self::SqlNulValue => "PostgreSQL SQL text cannot contain a NUL value",
         })
     }
@@ -182,6 +206,7 @@ fn validate(table: &ExportTable<'_>, options: &Options<'_>) -> Result<(), Export
             Ok(())
         }
     };
+    options.format.validate_null(options.null_as)?;
     count(options.null_as)?;
     for column in table.columns {
         count(column)?;
@@ -278,7 +303,7 @@ fn render(out: &mut Output, table: &ExportTable<'_>, options: &Options<'_>) -> f
         Format::Json => json(out, table, options.pretty_json),
         Format::Sql => sql(out, table, options.sql_target.ok_or(fmt::Error)?),
         Format::Html => html(out, table, options),
-        Format::Tsv | Format::Csv | Format::Markdown | Format::Txt => {
+        Format::Tsv | Format::Csv | Format::FileTsv | Format::FileCsv | Format::Markdown | Format::Txt => {
             delimited(out, table, options)
         }
     }
@@ -446,6 +471,10 @@ fn delimited(out: &mut Output, table: &ExportTable<'_>, options: &Options<'_>) -
         }
         line(out, table.cells(row).map(Option::as_deref), options, false)?;
     }
+    // An unquoted empty NULL marker must survive a final single-column row.
+    if matches!(options.format, Format::FileCsv | Format::FileTsv) {
+        out.write_char('\n')?;
+    }
     Ok(())
 }
 
@@ -462,7 +491,7 @@ fn line<'a>(
     for (index, cell) in cells.enumerate() {
         if index != 0 {
             out.write_str(match format {
-                Format::Csv => ",",
+                Format::Csv | Format::FileCsv => ",",
                 Format::Markdown => " | ",
                 _ => "\t",
             })?;
@@ -470,6 +499,7 @@ fn line<'a>(
         let is_null = cell.is_none();
         let cell = cell.unwrap_or(options.null_as);
         match format {
+            Format::FileCsv | Format::FileTsv if !is_null => quoted(out, cell, '"', false)?,
             Format::Csv if cell.contains([',', '"', '\r', '\n']) => quoted(out, cell, '"', false)?,
             Format::Markdown => flattened(out, cell, format)?,
             Format::Txt | Format::Tsv if !header && !is_null => flattened(out, cell, format)?,
@@ -618,6 +648,45 @@ mod tests {
         options.null_as = "null,token";
         assert_eq!(text(&["a"], &[vec![None]], &options), "a\n\"null,token\"");
         assert_eq!(text(&["a"], &[], &options), "a");
+    }
+
+    #[test]
+    fn files_round_trip_through_the_native_reader_without_losing_the_first_row() {
+        let cols = ["id", "null", "literal", "empty", "note"];
+        let rows = [
+            vec![cell("0001"), None, cell(r"\N"), cell(""), cell("line 1\r\nline 2\t\"雪\"")],
+            vec![cell("2"), cell("NULL"), None, cell(""), cell("a,b\rc")],
+        ];
+        for (format, tab) in [(Format::FileCsv, false), (Format::FileTsv, true)] {
+            let saved = prepared(&cols, &rows, &Options::new(format)).unwrap();
+            let parsed = dbunk_lib::backend::delimited::parse(&saved.bytes, tab).unwrap();
+            assert_eq!(parsed.columns, cols);
+            assert_eq!(parsed.rows, rows);
+        }
+    }
+
+    #[test]
+    fn only_sql_null_uses_the_unquoted_file_marker() {
+        for (format, delimiter) in [(Format::FileCsv, ","), (Format::FileTsv, "\t")] {
+            let mut options = Options::new(format);
+            options.null_as = "NULL";
+            assert_eq!(
+                text(&["a"], &[vec![cell("NULL")], vec![None]], &options),
+                "\"a\"\n\"NULL\"\nNULL\n"
+            );
+            options.null_as = "";
+            assert_eq!(
+                text(&["a"], &[vec![cell("")], vec![None]], &options),
+                "\"a\"\n\"\"\n\n"
+            );
+            for bad in [delimiter, "a\"b", "a\nb", "a\rb", "\0"] {
+                options.null_as = bad;
+                assert_eq!(
+                    prepared(&["a"], &[vec![None]], &options).unwrap_err(),
+                    ExportError::InvalidNullToken
+                );
+            }
+        }
     }
 
     #[test]

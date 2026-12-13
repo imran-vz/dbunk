@@ -1,7 +1,7 @@
 //! Bounded retained-result files. These synchronous operations belong on an
 //! owned host worker. Cancellation is cooperative; publishing admission is atomic.
-//! XLSX writes text, never inferred numbers, formulas or hyperlinks. Its explicit
-//! NULL token can collide with text; empty strings become blank Excel cells.
+//! Default XLSX exports preserve SQL NULL as a blank cell and every present
+//! value as inline text. Explicit custom tokens must not collide with text.
 use std::{
     fmt,
     io::{self, Cursor, Seek, SeekFrom, Write},
@@ -243,10 +243,12 @@ pub struct XlsxTable<'a> {
     pub source: Source,
 }
 impl XlsxTable<'_> {
-    fn value<'a>(&'a self, row: &'a [Option<String>], index: usize) -> &'a str {
-        row[self.source_columns.map_or(index, |columns| columns[index])]
-            .as_deref()
-            .unwrap_or(self.null_as)
+    fn cell<'a>(&self, row: &'a [Option<String>], index: usize) -> &'a Option<String> {
+        &row[self.source_columns.map_or(index, |columns| columns[index])]
+    }
+
+    fn native_cells(&self) -> bool {
+        self.sheet_name == "Export" && matches!(self.null_as, "" | r"\N")
     }
 }
 
@@ -258,6 +260,26 @@ pub fn prepare_xlsx(
     cancel: &Cancellation,
 ) -> Result<PreparedFile, Error> {
     validate_xlsx(table, cancel)?;
+    if table.native_cells() {
+        let columns: Vec<_> = table.columns.iter().map(|name| (*name).to_owned()).collect();
+        let mut workbook = crate::xlsx_native::stream::Writer::new(&columns)?;
+        for row in table.rows {
+            cancel.check()?;
+            if let Some(projection) = table.source_columns {
+                let cells: Vec<_> = projection.iter().map(|&i| row[i].clone()).collect();
+                workbook.push(&cells)?;
+            } else {
+                workbook.push(row)?;
+            }
+        }
+        let mut output = BoundedBuffer::new(cancel);
+        let result = workbook.finish(&mut output, cancel.interrupted());
+        output.check_result(result.map_err(Error::Io))?;
+        return prepare_bytes(output.bytes.into_inner(), compression, table.source, cancel);
+    }
+
+    // A named sheet or a visible custom marker requires a regular workbook.
+    // The dbunk stream format reserves its blank cells for actual SQL NULLs.
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let worksheet = workbook.add_worksheet();
     worksheet
@@ -275,7 +297,7 @@ pub fn prepare_xlsx(
                 .write_string(
                     (row_index + 1) as u32,
                     index as u16,
-                    table.value(row, index),
+                    table.cell(row, index).as_deref().unwrap_or(table.null_as),
                 )
                 .map_err(|error| Error::Xlsx(error.to_string()))?;
         }
@@ -312,6 +334,7 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
     {
         return Err(Error::InvalidProjection);
     }
+    let native = table.native_cells();
     let mut bytes = 0usize;
     let mut count = |text: &str| -> Result<(), Error> {
         bytes = bytes.saturating_add(text.len());
@@ -320,6 +343,9 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
         }
         if text.encode_utf16().count() > MAX_XLSX_CELL_UNITS {
             return Err(Error::CellTooLong);
+        }
+        if native {
+            return Ok(());
         }
         // Locked rust_xlsxwriter 0.84 slices four bytes after `_x` without a
         // Unicode-boundary check. Refuse its panic case without changing text.
@@ -330,6 +356,9 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
         }
         Ok(())
     };
+    if table.columns.is_empty() || table.columns.iter().any(|c| c.trim().is_empty()) {
+        return Err(Error::Xlsx("Use nonempty XLSX column names".into()));
+    }
     count(table.sheet_name)?;
     count(table.null_as)?;
     for text in table.columns {
@@ -345,7 +374,25 @@ fn validate_xlsx(table: &XlsxTable<'_>, cancel: &Cancellation) -> Result<(), Err
             _ => {}
         }
         for index in 0..table.columns.len() {
-            count(table.value(row, index))?;
+            match table.cell(row, index) {
+                Some(text) if !native && text == table.null_as => {
+                    return Err(Error::Xlsx(r"The NULL token matches a result value. Use \N for distinct blank cells".into()));
+                }
+                Some(text) => count(text)?,
+                None if !native => count(table.null_as)?,
+                None => (),
+            }
+        }
+    }
+    if !native {
+        if table.null_as.chars().count() > 64 || table.null_as.contains(['\0', ',', '"', '\r', '\n']) {
+            return Err(Error::Xlsx("Use a NULL token up to 64 characters without commas, quotes, NUL or line breaks".into()));
+        }
+        // The standard writer omits an all-empty trailing row entirely.
+        if table.rows.last().is_some_and(|row| (0..table.columns.len()).all(|i| {
+            table.cell(row, i).as_deref().unwrap_or(table.null_as).is_empty()
+        })) {
+            return Err(Error::Xlsx(r"Use \N to preserve an empty final row".into()));
         }
     }
     Ok(())

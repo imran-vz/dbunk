@@ -188,13 +188,13 @@ enum GridFormat {
     Stream(StreamFormat),
 }
 const FORMATS: [(GridFormat, &str); 11] = [
-    (GridFormat::Text(Format::Csv), "csv"),
+    (GridFormat::Text(Format::FileCsv), "csv"),
     (GridFormat::Text(Format::Json), "json"),
     (GridFormat::Text(Format::Sql), "sql"),
     (GridFormat::Text(Format::Html), "html"),
     (GridFormat::Text(Format::Markdown), "md"),
     (GridFormat::Text(Format::Txt), "txt"),
-    (GridFormat::Text(Format::Tsv), "tsv"),
+    (GridFormat::Text(Format::FileTsv), "tsv"),
     (GridFormat::Xlsx, "xlsx"),
     (GridFormat::Stream(StreamFormat::Xml), "xml"),
     (GridFormat::Stream(StreamFormat::Parquet), "parquet"),
@@ -266,13 +266,13 @@ impl ExportView {
             .as_ref()
             .map_or("table_name", |(_, t)| t)
             .to_owned();
-        let (null, null_accessible) = field_editor("NULL", 0, false, window, cx);
+        let (null, null_accessible) = field_editor(result_export::FILE_NULL, 0, false, window, cx);
         let (target, target_accessible) = field_editor(&target_value, 1, false, window, cx);
         let status = format!(
-            "{} captured rows. Retained values only{}. NULL token may equal real text; XLSX represents empty text as a blank cell.",
+            "{} captured rows. Retained values only{}.",
             capture.data.rows.len(),
             if capture.data.truncated {
-                "; source is partial"
+                ". Source is partial"
             } else {
                 ""
             }
@@ -306,7 +306,7 @@ impl ExportView {
             cancellation: None,
             status,
             field_history: [
-                FieldHistory::new("NULL".into()),
+                FieldHistory::new(result_export::FILE_NULL.into()),
                 FieldHistory::new(target_value),
             ],
             field_events: vec![],
@@ -560,6 +560,13 @@ impl ExportView {
         let null = self.null.read(cx).text(cx);
         let target = self.target.read(cx).text(cx);
         let format = self.format;
+        if !generated
+            && let GridFormat::Text(kind) = FORMATS[format].0
+            && let Err(error) = kind.validate_null(&null)
+        {
+            self.status = error.to_string();
+            return;
+        }
         let encoding = self.encoding;
         let gzip = self.gzip && !self.parquet();
         let compression = if gzip {

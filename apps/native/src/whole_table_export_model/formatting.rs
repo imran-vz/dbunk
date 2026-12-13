@@ -174,7 +174,7 @@ mod tests {
         ] {
             let options = ExportOptions {
                 format,
-                null_token: "NULL".into(),
+                null_token: if format == ExportFormat::Xlsx { String::new() } else { "NULL".into() },
                 ..Default::default()
             };
             let output = prepare(&data, &options, &cancel).unwrap();
