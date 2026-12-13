@@ -49,7 +49,19 @@ fn numeric(ty: &Type) -> bool {
         )
 }
 
-fn valid_levels(name: &str, levels: Option<&str>) -> bool {
+pub(super) fn quantile_input(ty: &Type) -> bool {
+    numeric(ty)
+        || matches!(
+            ty,
+            Type::Decimal32(_)
+                | Type::Decimal64(_)
+                | Type::Decimal128(_)
+                | Type::Decimal256(_)
+                | Type::DateTime64(..)
+        )
+}
+
+pub(super) fn valid_levels(name: &str, levels: Option<&str>) -> bool {
     let many = name.starts_with("quantiles");
     let Some(levels) = levels else {
         return !many;
@@ -211,22 +223,15 @@ impl Sequence {
             }
             "quantile" | "quantiles" | "median" | "quantileExact" | "quantilesExact"
             | "medianExact" | "quantileExactLow" | "quantilesExactLow" | "quantileExactHigh"
-            | "quantilesExactHigh" | "quantileTDigest" | "quantilesTDigest" | "medianTDigest"
+            | "quantilesExactHigh" | "quantileExactInclusive" | "quantilesExactInclusive"
+            | "quantileExactExclusive" | "quantilesExactExclusive" | "medianExactInclusive"
+            | "medianExactExclusive" | "medianExactHigh" | "medianExactLow" | "quantileTDigest" | "quantilesTDigest" | "medianTDigest"
                 if args.len() == 1 && valid_levels(name, params) =>
             {
                 let [Layout::Scalar(t)] = args.as_slice() else {
                     return Err(unsupported());
                 };
-                if !numeric(t)
-                    && !matches!(
-                        t,
-                        Type::Decimal32(_)
-                            | Type::Decimal64(_)
-                            | Type::Decimal128(_)
-                            | Type::Decimal256(_)
-                            | Type::DateTime64(..)
-                    )
-                {
+                if !quantile_input(t) {
                     return Err(unsupported());
                 }
                 if name.ends_with("TDigest") {

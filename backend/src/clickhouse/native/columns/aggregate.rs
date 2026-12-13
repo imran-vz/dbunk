@@ -4,6 +4,7 @@
 //! an average is still a sum and count, never a rounded quotient.
 mod arena;
 mod distinct;
+mod distribution;
 mod moments;
 mod sequence;
 mod top_k;
@@ -18,6 +19,8 @@ pub(in crate::clickhouse::native) fn unsupported() -> Error {
 
 enum Kind {
     Count,
+    ForEach(Box<State>),
+    Distribution(distribution::Distribution),
     Sum(Type),
     Kahan,
     Bitwise(&'static str, Type),
@@ -85,8 +88,15 @@ fn without_dictionary(ty: Layout) -> Layout {
 impl State {
     pub(in crate::clickhouse::native) fn parse(
         name: &str,
-        mut values: Vec<Layout>,
+        values: Vec<Layout>,
     ) -> Result<Self, Error> {
+        Self::nested(name, values, 0)
+    }
+
+    fn nested(name: &str, mut values: Vec<Layout>, depth: u8) -> Result<Self, Error> {
+        if depth > 8 {
+            return Err(unsupported());
+        }
         let (function, params) = sequence::function(name)?;
         let nested = function.strip_suffix("If");
         let condition_nullable = if nested.is_some() {
@@ -103,6 +113,33 @@ impl State {
             false
         };
         let base = nested.unwrap_or(function);
+        // Array aggregates serialize the nested state directly. ForEach
+        // stores one complete nested state per array position.
+        if let Some(inner) = base.strip_suffix("ForEach").or_else(|| {
+            base.strip_suffix("Array")
+                .filter(|_| !matches!(base, "groupArray" | "groupUniqArray"))
+        }) {
+            if condition_nullable || values.is_empty() {
+                return Err(unsupported());
+            }
+            let elements = values
+                .into_iter()
+                .map(|ty| match ty {
+                    Layout::Array(element) => Ok(*element),
+                    _ => Err(unsupported()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let name = params.map(|p| format!("{inner}({p})"));
+            let state = Self::nested(name.as_deref().unwrap_or(inner), elements, depth + 1)?;
+            return if base.ends_with("ForEach") {
+                Ok(Self {
+                    kind: Kind::ForEach(Box::new(state)),
+                    prefix: Prefix::None,
+                })
+            } else {
+                Ok(state)
+            };
+        }
         let inner_name = nested
             .zip(params)
             .map(|(f, params)| format!("{f}({params})"));
@@ -151,7 +188,7 @@ impl State {
             || matches!(kind, Kind::TopK(_))
             || matches!(
                 base,
-                "groupArray" | "groupUniqArray" | "groupArrayLast" | "groupArraySample"
+                "histogram" | "groupArray" | "groupUniqArray" | "groupArrayLast" | "groupArraySample"
             )
         {
             Prefix::None
@@ -164,6 +201,9 @@ impl State {
     fn kind(name: &str, mut values: Vec<Layout>) -> Result<Kind, Error> {
         if name == "count" && values.len() <= 1 {
             return Ok(Kind::Count);
+        }
+        if let Some(state) = distribution::Distribution::parse(name, &values)? {
+            return Ok(Kind::Distribution(state));
         }
         if let Some(state) = moments::Moments::parse(name, &values)? {
             return Ok(Kind::Moments(state));
@@ -268,6 +308,23 @@ impl State {
                 item(&mut out, input, ty, remaining).await?;
                 out.push('}');
             }
+            Kind::ForEach(nested) => {
+                let count = input.read_u64_le().await?;
+                if count > 1_000_000 || count > input.limit() {
+                    return Err(protocol("Invalid ClickHouse ForEach state length"));
+                }
+                charge(remaining, count as usize)?;
+                out.push_str(r#"{"forEach":["#);
+                for i in 0..count {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let state = Box::pin(nested.read(input, remaining)).await?;
+                    out.push_str(&state);
+                }
+                out.push_str("]}");
+            }
+            Kind::Distribution(state) => state.read(input, &mut out, remaining).await?,
             Kind::Moments(state) => state.read(input, &mut out, remaining).await?,
             Kind::WeightedAverage(ty) => {
                 out.push_str("{\"weightedSum\":");
