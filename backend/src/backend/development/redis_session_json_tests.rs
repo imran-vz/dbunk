@@ -751,7 +751,11 @@ async fn stream_inspection_rejects_invalid_pairs_stale_sessions_and_policy_chang
 }
 
 const SCRIPT_DENIED: Exchange = (
-    concat!("EVAL ", include_str!("redis_session_entry.lua"), " 1 k string  old new 3"),
+    concat!(
+        "EVAL ",
+        include_str!("redis_session_entry.lua"),
+        " 1 k string  old new 3"
+    ),
     "-NOPERM no scripting\r\n",
 );
 
@@ -786,7 +790,10 @@ async fn script_denial_permits_a_single_watched_write_but_uncertain_execution_ne
             applied.unwrap();
         } else {
             assert!(matches!(applied, Err(RedisSessionError::Lost(_))));
-            assert!(matches!(session.review_entry(&inspection, 0, "another".into()), Err(RedisSessionError::Lost(_))));
+            assert!(matches!(
+                session.review_entry(&inspection, 0, "another".into()),
+                Err(RedisSessionError::Lost(_))
+            ));
         }
         drop(session);
         peer.await.unwrap();
@@ -806,7 +813,10 @@ async fn a_longer_string_with_the_same_prefix_cannot_pass_the_watch_guard() {
     let (session, peer) = fixture(script).await;
     let inspection = session.inspect(0, "k".into()).await.unwrap();
     let review = session.review_entry(&inspection, 0, "new".into()).unwrap();
-    assert!(matches!(session.apply_entry(review).await, Err(RedisSessionError::Failed(_))));
+    assert!(matches!(
+        session.apply_entry(review).await,
+        Err(RedisSessionError::Failed(_))
+    ));
     drop(session);
     peer.await.unwrap();
 }
@@ -834,8 +844,18 @@ async fn watched_hash_edits_never_remove_a_field_expiry_even_when_hpttl_is_denie
             ("TTL k", ":-1\r\n"),
             ("OBJECT ENCODING k", "+listpack\r\n"),
             ("HLEN k", ":1\r\n"),
-            ("HSCAN k 0 COUNT 200", "*2\r\n$1\r\n0\r\n*2\r\n$1\r\nf\r\n$3\r\nold\r\n"),
-            (concat!("EVAL ", include_str!("redis_session_entry.lua"), " 1 k hash f old new 1"), "-NOPERM no scripting\r\n"),
+            (
+                "HSCAN k 0 COUNT 200",
+                "*2\r\n$1\r\n0\r\n*2\r\n$1\r\nf\r\n$3\r\nold\r\n",
+            ),
+            (
+                concat!(
+                    "EVAL ",
+                    include_str!("redis_session_entry.lua"),
+                    " 1 k hash f old new 1"
+                ),
+                "-NOPERM no scripting\r\n",
+            ),
             ("WATCH k", OK),
             ("TYPE k", "+hash\r\n"),
             ("HSTRLEN k f", ":3\r\n"),

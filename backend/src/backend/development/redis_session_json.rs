@@ -243,13 +243,15 @@ impl Connections {
             expire.arg(&doc.key).arg(at);
             commands.push(expire);
         }
-        let values = self.exec_watched(
-            connection,
-            &commands,
-            STALE,
-            "Redis refused to queue JSON.SET or preserve expiry. No changes were sent",
-            UNKNOWN,
-        ).await?;
+        let values = self
+            .exec_watched(
+                connection,
+                &commands,
+                STALE,
+                "Redis refused to queue JSON.SET or preserve expiry. No changes were sent",
+                UNKNOWN,
+            )
+            .await?;
         if acknowledged(&values, expiry.is_some()) {
             Ok(())
         } else {

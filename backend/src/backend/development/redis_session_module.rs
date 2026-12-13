@@ -5,6 +5,14 @@ use redis::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "redis_session_stream.rs"]
+mod stream;
+
+enum Guarded {
+    Reply(Value),
+    Watch([u8; 32]),
+}
+
 const STALE: &str = "The key, item or session changed. Refresh the key before editing";
 const ACCESS: &str =
     "Key edits require Redis 7 or later with EVAL_RO, EVAL, TYPE, PEXPIRETIME and access to the type-specific commands";
@@ -162,6 +170,7 @@ pub struct RedisModuleReview {
     snapshot: Arc<Snapshot>,
     write: Vec<Vec<u8>>,
     fingerprint: String,
+    watched: Option<[u8; 32]>,
     count: Option<i64>,
     may_displace: bool,
 }
@@ -294,6 +303,7 @@ impl RedisModuleReview {
             snapshot,
             write,
             fingerprint: String::new(),
+            watched: None,
             count: None,
             may_displace: false,
         })
@@ -411,8 +421,13 @@ impl RedisSession {
     ) -> Result<RedisModuleReview, RedisSessionError> {
         let snapshot = inspection.module.clone().ok_or_else(|| failed(STALE))?;
         let mut review = RedisModuleReview::prepare(snapshot, value, amount, timestamp)?;
-        let Value::Array(reply) = self.guard_addition(&review).await? else {
-            return Err(failed(ACCESS));
+        let reply = match self.guard_addition(&review).await? {
+            Guarded::Watch(stamp) => {
+                review.watched = Some(stamp);
+                return Ok(review);
+            }
+            Guarded::Reply(Value::Array(reply)) => reply,
+            _ => return Err(failed(ACCESS)),
         };
         let [Value::BulkString(hash), Value::Int(count), extra @ ..] = reply.as_slice() else {
             return Err(failed(ACCESS));
@@ -447,16 +462,22 @@ impl RedisSession {
         &self,
         review: RedisModuleReview,
     ) -> Result<Option<String>, RedisSessionError> {
-        if review.fingerprint.is_empty() {
+        if review.fingerprint.is_empty() && review.watched.is_none() {
             return Err(failed(STALE));
         }
         match self.guard_addition(&review).await? {
-            Value::BulkString(id) => Ok(Some(String::from_utf8(id).map_err(|_| failed(UNKNOWN))?)),
-            _ => Ok(None),
+            Guarded::Reply(Value::BulkString(id)) => {
+                Ok(Some(String::from_utf8(id).map_err(|_| failed(UNKNOWN))?))
+            }
+            Guarded::Reply(Value::Int(1)) => Ok(None),
+            _ => Err(failed(UNKNOWN)),
         }
     }
 
-    async fn guard_addition(&self, review: &RedisModuleReview) -> Result<Value, RedisSessionError> {
+    async fn guard_addition(
+        &self,
+        review: &RedisModuleReview,
+    ) -> Result<Guarded, RedisSessionError> {
         let command = review.command_for(self.policy)?;
         let m = &review.snapshot;
         let active = self.edit_guard(m.epoch, STALE).await?;
@@ -470,13 +491,32 @@ impl RedisSession {
             guard.0 = None;
             return Err(error);
         }
+        if let Some(stamp) = review.watched {
+            let result = tokio::time::timeout(
+                self.timeouts.command,
+                active.watched_append(&mut lane.connection, review, stamp),
+            )
+            .await
+            .map_err(|_| active.lose(UNKNOWN.into()))?;
+            guard.0 = None;
+            return result.map(Guarded::Reply);
+        }
         let result = tokio::time::timeout(
             self.timeouts.command,
             command.query_async::<Value>(&mut lane.connection),
         )
         .await;
-        guard.0 = None;
         let checking = review.fingerprint.is_empty();
+        if checking
+            && m.kind == RedisModuleEdit::Stream
+            && matches!(&result,
+            Ok(Err(e)) if e.code() == Some("NOPERM"))
+        {
+            let read = active.stream_stamp(&mut lane.connection, m).await;
+            guard.0 = None;
+            return read.map(Guarded::Watch);
+        }
+        guard.0 = None;
         // Only documented pre-write statuses are definite failures. Nothing
         // after redis.pcall(write) can promise a rollback or trigger a retry.
         match result {
@@ -522,6 +562,7 @@ impl RedisSession {
             }
             _ => Err(active.lose(UNKNOWN.into())),
         }
+        .map(Guarded::Reply)
     }
 }
 

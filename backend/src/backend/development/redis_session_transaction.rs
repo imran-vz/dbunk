@@ -10,7 +10,10 @@ impl Connections {
         key: &[u8],
         unknown: &str,
     ) -> Result<(), RedisSessionError> {
-        match self.query::<Value>(connection, redis::cmd("WATCH").arg(key)).await? {
+        match self
+            .query::<Value>(connection, redis::cmd("WATCH").arg(key))
+            .await?
+        {
             Value::Okay => Ok(()),
             _ => Err(self.lose(unknown.into())),
         }
@@ -73,7 +76,8 @@ impl Connections {
     ) -> Result<(), RedisSessionError> {
         match self.query::<Value>(connection, &redis::cmd(command)).await {
             Ok(Value::Okay) => Ok(()),
-            _ => Err(self.lose("Could not clear the Redis transaction. Reconnect before continuing".into())),
+            _ => Err(self
+                .lose("Could not clear the Redis transaction. Reconnect before continuing".into())),
         }
     }
 }

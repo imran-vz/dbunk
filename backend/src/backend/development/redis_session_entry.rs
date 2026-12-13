@@ -356,7 +356,9 @@ const FIELD_EXPIRY: &str = "Editing a field with its own expiry requires Redis 8
 fn scripting_denied(error: &redis::RedisError) -> bool {
     error.code() == Some("NOPERM")
         || (error.kind() == redis::ErrorKind::ResponseError
-            && error.detail().is_some_and(|detail| detail.starts_with("unknown command 'EVAL'")))
+            && error
+                .detail()
+                .is_some_and(|detail| detail.starts_with("unknown command 'EVAL'")))
 }
 
 impl Connections {
@@ -368,7 +370,9 @@ impl Connections {
         // EXEC does not roll back earlier commands on a runtime error.
         // SADD and SREM must stay together in the guarded script.
         if review.source.kind == "set" {
-            return Err(failed("Replacing a set member requires Redis 7 or later and EVAL access"));
+            return Err(failed(
+                "Replacing a set member requires Redis 7 or later and EVAL access",
+            ));
         }
         self.watch_key(conn, &review.source.key, UNKNOWN).await?;
         let checked = self.check_entry(conn, review).await;
@@ -379,19 +383,23 @@ impl Connections {
         for arg in args {
             command.arg(*arg);
         }
-        let response = self.exec_watched(
-            conn,
-            &[command],
-            STALE,
-            "Redis refused the reviewed edit. No changes were sent",
-            UNKNOWN,
-        ).await?;
+        let response = self
+            .exec_watched(
+                conn,
+                &[command],
+                STALE,
+                "Redis refused the reviewed edit. No changes were sent",
+                UNKNOWN,
+            )
+            .await?;
         match (review.source.kind, keep_field_ttl, response.as_slice()) {
             ("string" | "list", false, [Value::Okay])
             | ("hash", false, [Value::Int(0)])
             | ("zset", false, [Value::Int(1)])
             | ("hash", true, [Value::Int(1)]) => Ok(()),
-            ("string", false, [Value::Nil]) | ("hash", true, [Value::Int(0)]) | ("zset", false, [Value::Int(0)]) => Err(failed(STALE)),
+            ("string", false, [Value::Nil])
+            | ("hash", true, [Value::Int(0)])
+            | ("zset", false, [Value::Int(0)]) => Err(failed(STALE)),
             _ => Err(self.lose(UNKNOWN.into())),
         }
     }
@@ -404,7 +412,10 @@ impl Connections {
     ) -> Result<bool, RedisSessionError> {
         let source = &review.source;
         let key = &source.key;
-        let selector = &source.cell(review.index).ok_or_else(|| failed(STALE))?.selector;
+        let selector = &source
+            .cell(review.index)
+            .ok_or_else(|| failed(STALE))?
+            .selector;
         let kind: String = self.query(conn, redis::cmd("TYPE").arg(key)).await?;
         if kind != source.kind {
             return Err(failed(STALE));
@@ -420,28 +431,46 @@ impl Connections {
             "string" => {
                 // GETRANGE is inclusive. One extra byte detects a longer
                 // value without fetching an unbounded replacement.
-                exact(self.query(conn, redis::cmd("GETRANGE").arg(key).arg(0).arg(review.old.len())).await?)?;
+                exact(
+                    self.query(
+                        conn,
+                        redis::cmd("GETRANGE").arg(key).arg(0).arg(review.old.len()),
+                    )
+                    .await?,
+                )?;
             }
             "list" => {
                 let length: u64 = self.query(conn, redis::cmd("LLEN").arg(key)).await?;
                 if length != source.length {
                     return Err(failed(STALE));
                 }
-                exact(self.query(conn, redis::cmd("LINDEX").arg(key).arg(selector)).await?)?;
+                exact(
+                    self.query(conn, redis::cmd("LINDEX").arg(key).arg(selector))
+                        .await?,
+                )?;
             }
             "zset" => {
-                let score: Option<f64> = self.query(conn, redis::cmd("ZSCORE").arg(key).arg(selector)).await?;
-                let old = std::str::from_utf8(&review.old).ok().and_then(|s| s.parse::<f64>().ok());
+                let score: Option<f64> = self
+                    .query(conn, redis::cmd("ZSCORE").arg(key).arg(selector))
+                    .await?;
+                let old = std::str::from_utf8(&review.old)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok());
                 if score.is_none() || score != old {
                     return Err(failed(STALE));
                 }
             }
             "hash" => {
-                let length: usize = self.query(conn, redis::cmd("HSTRLEN").arg(key).arg(selector)).await?;
+                let length: usize = self
+                    .query(conn, redis::cmd("HSTRLEN").arg(key).arg(selector))
+                    .await?;
                 if length != review.old.len() {
                     return Err(failed(STALE));
                 }
-                exact(self.query(conn, redis::cmd("HGET").arg(key).arg(selector)).await?)?;
+                exact(
+                    self.query(conn, redis::cmd("HGET").arg(key).arg(selector))
+                        .await?,
+                )?;
                 return self.field_expiry(conn, key, selector).await;
             }
             _ => return Err(failed(ACCESS)),
@@ -474,7 +503,9 @@ impl Connections {
                 match (parts.next().flatten(), parts.next().flatten()) {
                     (Some(6), Some(2..)) | (Some(7), Some(0..=2)) => Ok(false),
                     (Some(8..), Some(_)) => Ok(true),
-                    _ => Err(failed("Redis needs access to HPTTL to preserve field expiry")),
+                    _ => Err(failed(
+                        "Redis needs access to HPTTL to preserve field expiry",
+                    )),
                 }
             }
         }

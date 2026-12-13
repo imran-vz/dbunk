@@ -17,12 +17,12 @@ use crate::redis::topology::{
 };
 #[path = "redis_session_cluster.rs"]
 mod cluster_session;
-#[path = "redis_session_transaction.rs"]
-mod transaction;
 #[path = "redis_session_entry.rs"]
 mod entry;
 #[path = "redis_session_page.rs"]
 mod page;
+#[path = "redis_session_transaction.rs"]
+mod transaction;
 pub use entry::RedisEntryReview;
 pub use page::RedisKeyPage;
 #[path = "redis_session_json.rs"]
