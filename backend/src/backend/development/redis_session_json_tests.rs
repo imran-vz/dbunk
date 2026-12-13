@@ -749,3 +749,110 @@ async fn stream_inspection_rejects_invalid_pairs_stale_sessions_and_policy_chang
     peer.await.unwrap();
     other_peer.await.unwrap();
 }
+
+const SCRIPT_DENIED: Exchange = (
+    concat!("EVAL ", include_str!("redis_session_entry.lua"), " 1 k string  old new 3"),
+    "-NOPERM no scripting\r\n",
+);
+
+fn string_read() -> Vec<Exchange> {
+    vec![
+        ("TYPE k", "+string\r\n"),
+        ("TTL k", ":30\r\n"),
+        ("OBJECT ENCODING k", "+raw\r\n"),
+        ("STRLEN k", ":3\r\n"),
+        ("GETRANGE k 0 65536", "$3\r\nold\r\n"),
+    ]
+}
+
+#[tokio::test]
+async fn script_denial_permits_a_single_watched_write_but_uncertain_execution_never_replays() {
+    for (reply, success) in [("*1\r\n+OK\r\n", true), ("", false)] {
+        let mut script = string_read();
+        script.extend([
+            SCRIPT_DENIED,
+            ("WATCH k", OK),
+            ("TYPE k", "+string\r\n"),
+            ("GETRANGE k 0 3", "$3\r\nold\r\n"),
+            ("MULTI", OK),
+            ("SET k new XX KEEPTTL", QUEUED),
+            ("EXEC", reply),
+        ]);
+        let (session, peer) = fixture(script).await;
+        let inspection = session.inspect(0, "k".into()).await.unwrap();
+        let review = session.review_entry(&inspection, 0, "new".into()).unwrap();
+        let applied = session.apply_entry(review).await;
+        if success {
+            applied.unwrap();
+        } else {
+            assert!(matches!(applied, Err(RedisSessionError::Lost(_))));
+            assert!(matches!(session.review_entry(&inspection, 0, "another".into()), Err(RedisSessionError::Lost(_))));
+        }
+        drop(session);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_longer_string_with_the_same_prefix_cannot_pass_the_watch_guard() {
+    let mut script = string_read();
+    script.extend([
+        SCRIPT_DENIED,
+        ("WATCH k", OK),
+        ("TYPE k", "+string\r\n"),
+        ("GETRANGE k 0 3", "$4\r\nold!\r\n"),
+        ("UNWATCH", OK),
+    ]);
+    let (session, peer) = fixture(script).await;
+    let inspection = session.inspect(0, "k".into()).await.unwrap();
+    let review = session.review_entry(&inspection, 0, "new".into()).unwrap();
+    assert!(matches!(session.apply_entry(review).await, Err(RedisSessionError::Failed(_))));
+    drop(session);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn watched_hash_edits_never_remove_a_field_expiry_even_when_hpttl_is_denied() {
+    for (ttl, tail, success) in [
+        (
+            "*1\r\n:45000\r\n",
+            vec![
+                ("MULTI", OK),
+                ("HSETEX k FXX KEEPTTL FIELDS 1 f new", QUEUED),
+                ("EXEC", "*1\r\n:1\r\n"),
+            ],
+            true,
+        ),
+        (
+            "-NOPERM denied\r\n",
+            vec![("INFO server", "-NOPERM denied\r\n"), ("UNWATCH", OK)],
+            false,
+        ),
+    ] {
+        let mut script = vec![
+            ("TYPE k", "+hash\r\n"),
+            ("TTL k", ":-1\r\n"),
+            ("OBJECT ENCODING k", "+listpack\r\n"),
+            ("HLEN k", ":1\r\n"),
+            ("HSCAN k 0 COUNT 200", "*2\r\n$1\r\n0\r\n*2\r\n$1\r\nf\r\n$3\r\nold\r\n"),
+            (concat!("EVAL ", include_str!("redis_session_entry.lua"), " 1 k hash f old new 1"), "-NOPERM no scripting\r\n"),
+            ("WATCH k", OK),
+            ("TYPE k", "+hash\r\n"),
+            ("HSTRLEN k f", ":3\r\n"),
+            ("HGET k f", "$3\r\nold\r\n"),
+            ("HPTTL k FIELDS 1 f", ttl),
+        ];
+        script.extend(tail);
+        let (session, peer) = fixture(script).await;
+        let inspection = session.inspect(0, "k".into()).await.unwrap();
+        let review = session.review_entry(&inspection, 0, "new".into()).unwrap();
+        let result = session.apply_entry(review).await;
+        if success {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(RedisSessionError::Failed(_))));
+        }
+        drop(session);
+        peer.await.unwrap();
+    }
+}

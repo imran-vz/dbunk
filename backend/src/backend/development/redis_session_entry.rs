@@ -1,5 +1,6 @@
 //! Review replacements against the original bytes, never the displayed rows.
-//! A single guarded script checks identity and preserves the key's expiry.
+//! When scripting is denied, a single-write edit can instead use WATCH on
+//! the same browse lane. Both paths recheck identity and preserve expiry.
 use super::*;
 use redis::Value;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use uuid::Uuid;
 const SCRIPT: &str = include_str!("redis_session_entry.lua");
 const STALE: &str = "The key, value or session changed. Refresh before editing";
 const ACCESS: &str =
-    "Edits need Redis 7 or later, EVAL and access to the key's read and write commands";
+    "Edits need access to Redis scripting or transactions and the key's read and write commands";
 const UNKNOWN: &str = "Redis could not confirm this edit. Check the key before retrying";
 const MAX_INPUT: usize = 64 * 1024;
 
@@ -198,7 +199,7 @@ impl RedisEntryReview {
         let field = &s.cell(self.index).expect("reviewed entry").selector;
         match s.kind {
             "string" => vec![vec![b"SET", &s.key, &self.new, b"XX", b"KEEPTTL"]],
-            // The script chooses one at apply time. A TTL may have been
+            // Choose one at apply time. A TTL may have been
             // assigned after inspection, even if the value is unchanged.
             "hash" => vec![
                 vec![b"HSET", &s.key, field, &self.new],
@@ -211,7 +212,7 @@ impl RedisEntryReview {
                 vec![b"SADD", &s.key, &self.new],
                 vec![b"SREM", &s.key, &self.old],
             ],
-            "zset" => vec![vec![b"ZADD", &s.key, b"XX", &self.new, field]],
+            "zset" => vec![vec![b"ZADD", &s.key, b"XX", b"CH", &self.new, field]],
             _ => unreachable!("only built-in types produce entry reviews"),
         }
     }
@@ -328,25 +329,154 @@ impl RedisSession {
             .map_or(0, |routes| routes.owner(routing::slot(&source.key)));
         let mut lane = active.browse[node].lock().await;
         let mut guard = cluster_session::InFlight(Some(&active));
-        if let Err(error) = active.switch_db(&mut lane, source.db).await {
-            guard.0 = None;
-            return Err(error);
-        }
-        let reply = tokio::time::timeout(
-            self.timeouts.command,
-            command.query_async::<Value>(&mut lane.connection),
-        )
-        .await;
+        let result = tokio::time::timeout(self.timeouts.command, async {
+            active.switch_db(&mut lane, source.db).await?;
+            match command.query_async::<Value>(&mut lane.connection).await {
+                Ok(Value::Int(1)) => Ok(()),
+                Ok(Value::Int(0)) => Err(failed(STALE)),
+                Ok(Value::Int(-2)) => Err(failed(FIELD_EXPIRY)),
+                // The script returns -1 only before a write. NOPERM and
+                // unknown EVAL both reject the command before execution.
+                Ok(Value::Int(-1)) => active.watched_entry(&mut lane.connection, &review).await,
+                Err(error) if scripting_denied(&error) => {
+                    active.watched_entry(&mut lane.connection, &review).await
+                }
+                _ => Err(active.lose(UNKNOWN.into())),
+            }
+        })
+        .await
+        .map_err(|_| active.lose(UNKNOWN.into()))?;
         guard.0 = None;
-        match reply {
-            Ok(Ok(Value::Int(1))) => Ok(()),
-            Ok(Ok(Value::Int(0))) => Err(failed(STALE)),
-            Ok(Ok(Value::Int(-1))) => Err(failed(ACCESS)),
-            Ok(Ok(Value::Int(-2))) => Err(failed(
-                "Editing a field with its own expiry requires Redis 8 or later",
-            )),
-            Ok(Err(error)) if error.code() == Some("NOPERM") => Err(failed(ACCESS)),
-            _ => Err(active.lose(UNKNOWN.into())),
+        result
+    }
+}
+
+const FIELD_EXPIRY: &str = "Editing a field with its own expiry requires Redis 8 or later";
+
+fn scripting_denied(error: &redis::RedisError) -> bool {
+    error.code() == Some("NOPERM")
+        || (error.kind() == redis::ErrorKind::ResponseError
+            && error.detail().is_some_and(|detail| detail.starts_with("unknown command 'EVAL'")))
+}
+
+impl Connections {
+    async fn watched_entry(
+        &self,
+        conn: &mut MultiplexedConnection,
+        review: &RedisEntryReview,
+    ) -> Result<(), RedisSessionError> {
+        // EXEC does not roll back earlier commands on a runtime error.
+        // SADD and SREM must stay together in the guarded script.
+        if review.source.kind == "set" {
+            return Err(failed("Replacing a set member requires Redis 7 or later and EVAL access"));
+        }
+        self.watch_key(conn, &review.source.key, UNKNOWN).await?;
+        let checked = self.check_entry(conn, review).await;
+        let keep_field_ttl = self.begin_watched(conn, checked, UNKNOWN).await?;
+        let writes = review.writes();
+        let args = &writes[usize::from(keep_field_ttl)];
+        let mut command = redis::Cmd::new();
+        for arg in args {
+            command.arg(*arg);
+        }
+        let response = self.exec_watched(
+            conn,
+            &[command],
+            STALE,
+            "Redis refused the reviewed edit. No changes were sent",
+            UNKNOWN,
+        ).await?;
+        match (review.source.kind, keep_field_ttl, response.as_slice()) {
+            ("string" | "list", false, [Value::Okay])
+            | ("hash", false, [Value::Int(0)])
+            | ("zset", false, [Value::Int(1)])
+            | ("hash", true, [Value::Int(1)]) => Ok(()),
+            ("string", false, [Value::Nil]) | ("hash", true, [Value::Int(0)]) | ("zset", false, [Value::Int(0)]) => Err(failed(STALE)),
+            _ => Err(self.lose(UNKNOWN.into())),
+        }
+    }
+
+    /// Return true only when the reviewed HSETEX variant is required.
+    async fn check_entry(
+        &self,
+        conn: &mut MultiplexedConnection,
+        review: &RedisEntryReview,
+    ) -> Result<bool, RedisSessionError> {
+        let source = &review.source;
+        let key = &source.key;
+        let selector = &source.cell(review.index).ok_or_else(|| failed(STALE))?.selector;
+        let kind: String = self.query(conn, redis::cmd("TYPE").arg(key)).await?;
+        if kind != source.kind {
+            return Err(failed(STALE));
+        }
+        let exact = |value: Value| {
+            if matches!(value, Value::BulkString(bytes) if bytes == review.old) {
+                Ok(())
+            } else {
+                Err(failed(STALE))
+            }
+        };
+        match source.kind {
+            "string" => {
+                // GETRANGE is inclusive. One extra byte detects a longer
+                // value without fetching an unbounded replacement.
+                exact(self.query(conn, redis::cmd("GETRANGE").arg(key).arg(0).arg(review.old.len())).await?)?;
+            }
+            "list" => {
+                let length: u64 = self.query(conn, redis::cmd("LLEN").arg(key)).await?;
+                if length != source.length {
+                    return Err(failed(STALE));
+                }
+                exact(self.query(conn, redis::cmd("LINDEX").arg(key).arg(selector)).await?)?;
+            }
+            "zset" => {
+                let score: Option<f64> = self.query(conn, redis::cmd("ZSCORE").arg(key).arg(selector)).await?;
+                let old = std::str::from_utf8(&review.old).ok().and_then(|s| s.parse::<f64>().ok());
+                if score.is_none() || score != old {
+                    return Err(failed(STALE));
+                }
+            }
+            "hash" => {
+                let length: usize = self.query(conn, redis::cmd("HSTRLEN").arg(key).arg(selector)).await?;
+                if length != review.old.len() {
+                    return Err(failed(STALE));
+                }
+                exact(self.query(conn, redis::cmd("HGET").arg(key).arg(selector)).await?)?;
+                return self.field_expiry(conn, key, selector).await;
+            }
+            _ => return Err(failed(ACCESS)),
+        }
+        Ok(false)
+    }
+
+    async fn field_expiry(
+        &self,
+        conn: &mut MultiplexedConnection,
+        key: &[u8],
+        selector: &[u8],
+    ) -> Result<bool, RedisSessionError> {
+        let mut ttl = redis::cmd("HPTTL");
+        ttl.arg(key).arg("FIELDS").arg(1).arg(selector);
+        match self.query::<Vec<i64>>(conn, &ttl).await {
+            Ok(values) => match values.as_slice() {
+                [-1] => Ok(false),
+                [-2] => Err(failed(STALE)),
+                [n] if *n >= 0 => Ok(true),
+                _ => Err(failed(ACCESS)),
+            },
+            Err(error @ RedisSessionError::Lost(_)) => Err(error),
+            Err(RedisSessionError::Failed(_)) => {
+                // An ACL can hide HPTTL on a server that supports expiry.
+                // Never assume a plain HSET is safe from that error alone.
+                let info: String = self.query(conn, redis::cmd("INFO").arg("server")).await?;
+                let version = info_field(&info, "redis_version").ok_or_else(|| failed(ACCESS))?;
+                let mut parts = version.split('.').map(|n| n.parse::<u32>().ok());
+                match (parts.next().flatten(), parts.next().flatten()) {
+                    (Some(6), Some(2..)) | (Some(7), Some(0..=2)) => Ok(false),
+                    (Some(8..), Some(_)) => Ok(true),
+                    _ => Err(failed("Redis needs access to HPTTL to preserve field expiry")),
+                }
+            }
         }
     }
 }

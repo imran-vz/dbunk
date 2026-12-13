@@ -197,12 +197,7 @@ impl Connections {
         review: &RedisJsonReview,
     ) -> Result<(), RedisSessionError> {
         let doc = &review.original;
-        let watched = self
-            .query::<Value>(connection, redis::cmd("WATCH").arg(&doc.key))
-            .await?;
-        if watched != Value::Okay {
-            return Err(self.lose(UNKNOWN.into()));
-        }
+        self.watch_key(connection, &doc.key, UNKNOWN).await?;
         let check = async {
             let current = read(connection, self.epoch, doc.db, doc.key.clone())
                 .await
@@ -232,26 +227,10 @@ impl Connections {
                 }
                 _ => return Err(failed(STALE)),
             };
-            // Wait for MULTI itself. Pipelining it with JSON.SET can
-            // execute a write outside a transaction if MULTI is denied.
-            if self
-                .query::<Value>(connection, &redis::cmd("MULTI"))
-                .await?
-                != Value::Okay
-            {
-                return Err(self.lose(UNKNOWN.into()));
-            }
             Ok(expiry)
         }
         .await;
-        let expiry = match check {
-            Ok(expiry) => expiry,
-            Err(error @ RedisSessionError::Failed(_)) => {
-                self.end_json_edit(connection, "UNWATCH").await?;
-                return Err(error);
-            }
-            Err(lost) => return Err(lost),
-        };
+        let expiry = self.begin_watched(connection, check, UNKNOWN).await?;
 
         let mut set = redis::cmd("JSON.SET");
         set.arg(&doc.key)
@@ -264,38 +243,17 @@ impl Connections {
             expire.arg(&doc.key).arg(at);
             commands.push(expire);
         }
-        for command in &commands {
-            match self.query::<Value>(connection, command).await {
-                Ok(Value::SimpleString(status)) if status == "QUEUED" => {}
-                Err(RedisSessionError::Failed(_)) => {
-                    self.end_json_edit(connection, "DISCARD").await?;
-                    return Err(failed(
-                        "Redis refused to queue JSON.SET or preserve expiry. No changes were sent",
-                    ));
-                }
-                Err(lost) => return Err(lost),
-                _ => return Err(self.lose(UNKNOWN.into())),
-            }
-        }
-        // EXEC, including a nested command error or a lost reply, is
-        // never a source for MOVED/ASK retry or Sentinel rediscovery.
-        let reply = self.query::<Value>(connection, &redis::cmd("EXEC")).await;
-        match reply {
-            Ok(Value::Nil) => Err(failed(STALE)),
-            Ok(Value::Array(values)) if acknowledged(&values, expiry.is_some()) => Ok(()),
-            _ => Err(self.lose(UNKNOWN.into())),
-        }
-    }
-
-    async fn end_json_edit(
-        &self,
-        connection: &mut MultiplexedConnection,
-        command: &str,
-    ) -> Result<(), RedisSessionError> {
-        match self.query::<Value>(connection, &redis::cmd(command)).await {
-            Ok(Value::Okay) => Ok(()),
-            _ => Err(self
-                .lose("Could not clear the Redis transaction. Reconnect before continuing".into())),
+        let values = self.exec_watched(
+            connection,
+            &commands,
+            STALE,
+            "Redis refused to queue JSON.SET or preserve expiry. No changes were sent",
+            UNKNOWN,
+        ).await?;
+        if acknowledged(&values, expiry.is_some()) {
+            Ok(())
+        } else {
+            Err(self.lose(UNKNOWN.into()))
         }
     }
 }

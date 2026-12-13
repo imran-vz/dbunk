@@ -36,10 +36,10 @@ elseif kind == 'set' then
     redis.call('SADD',key,new)
     redis.call('SREM',key,old)
 elseif kind == 'zset' then
-    if not allowed('ZSCORE',key,selector) or not allowed('ZADD',key,'XX',new,selector) then return -1 end
+    if not allowed('ZSCORE',key,selector) or not allowed('ZADD',key,'XX','CH',new,selector) then return -1 end
     local current = redis.call('ZSCORE',key,selector)
     if not current or tonumber(current) ~= tonumber(old) then return 0 end
-    redis.call('ZADD',key,'XX',new,selector)
+    return redis.call('ZADD',key,'XX','CH',new,selector)
 else
     return -1
 end
