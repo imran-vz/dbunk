@@ -2,63 +2,64 @@
 
 use std::time::Instant;
 
-use sqlx::{Executor, Row};
+use tokio_postgres::types::Type;
 
 use crate::{
     quote_double, DatabaseOverviewStats, ExecuteDdlResult, PgAdminSnapshot, PgAdminStats,
     PgBackendActionResult, PgLockInfo, PgPendingTransactionInfo, PgSessionInfo, StoredConnection,
 };
 
-use super::connect;
+use super::query::{database_error, field, session, write_session};
 
 pub async fn load_database_overview_stats(
     connection: &StoredConnection,
 ) -> Result<DatabaseOverviewStats, String> {
-    let mut conn = connect(connection).await?;
+    let conn = session(connection).await?;
 
-    let row = sqlx::query(
+    let row = conn.client.query_typed_one(
         r#"
         WITH user_relations AS (
             SELECT c.oid, c.relkind, c.reltuples, n.nspname
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
               AND n.nspname NOT LIKE 'pg_toast%'
         )
         SELECT
-            pg_database_size(current_database())::bigint AS database_size_bytes,
-            COALESCE(SUM(pg_table_size(oid)) FILTER (WHERE relkind IN ('r', 'p')), 0)::bigint AS table_size_bytes,
-            COALESCE(SUM(pg_indexes_size(oid)) FILTER (WHERE relkind IN ('r', 'p')), 0)::bigint AS index_size_bytes,
+            pg_catalog.pg_database_size(pg_catalog.current_database())::bigint AS database_size_bytes,
+            COALESCE(SUM(pg_catalog.pg_table_size(oid)) FILTER (WHERE relkind IN ('r', 'p')), 0)::bigint AS table_size_bytes,
+            COALESCE(SUM(pg_catalog.pg_indexes_size(oid)) FILTER (WHERE relkind IN ('r', 'p')), 0)::bigint AS index_size_bytes,
             COUNT(*) FILTER (WHERE relkind IN ('r', 'p'))::bigint AS table_count,
             COUNT(DISTINCT nspname)::bigint AS schema_count,
             COALESCE(SUM(GREATEST(reltuples, 0)::bigint) FILTER (WHERE relkind IN ('r', 'p')), 0)::bigint AS row_count_estimate,
             COUNT(*) FILTER (WHERE relkind = 'i')::bigint AS index_count,
-            (SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database())::bigint AS connection_count
+            (SELECT COUNT(*) FROM pg_catalog.pg_stat_activity WHERE datname = pg_catalog.current_database())::bigint AS connection_count
         FROM user_relations
         "#,
+        &[],
     )
-    .fetch_one(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
+    conn.close().await;
     Ok(DatabaseOverviewStats {
-        database_size_bytes: row.try_get("database_size_bytes").unwrap_or(0),
-        table_size_bytes: row.try_get("table_size_bytes").unwrap_or(0),
-        index_size_bytes: row.try_get("index_size_bytes").unwrap_or(0),
-        table_count: row.try_get("table_count").unwrap_or(0),
-        schema_count: row.try_get("schema_count").unwrap_or(0),
-        row_count_estimate: row.try_get("row_count_estimate").unwrap_or(0),
-        index_count: row.try_get("index_count").unwrap_or(0),
-        connection_count: row.try_get("connection_count").unwrap_or(0),
+        database_size_bytes: field(&row, "database_size_bytes")?,
+        table_size_bytes: field(&row, "table_size_bytes")?,
+        index_size_bytes: field(&row, "index_size_bytes")?,
+        table_count: field(&row, "table_count")?,
+        schema_count: field(&row, "schema_count")?,
+        row_count_estimate: field(&row, "row_count_estimate")?,
+        index_count: field(&row, "index_count")?,
+        connection_count: field(&row, "connection_count")?,
     })
 }
 
 pub async fn load_relation_stats(
     connection: &StoredConnection,
 ) -> Result<Vec<crate::RelationInfo>, String> {
-    let mut conn = connect(connection).await?;
+    let conn = session(connection).await?;
 
-    let rows = sqlx::query(
+    let rows = conn.client.query_typed(
         r#"
         SELECT
             n.nspname AS schema,
@@ -77,179 +78,190 @@ pub async fn load_relation_stats(
             END AS row_count_estimate,
             CASE
                 WHEN c.relkind IN ('r', 'p', 'm')
-                    THEN pg_total_relation_size(c.oid)::bigint
+                    THEN pg_catalog.pg_total_relation_size(c.oid)::bigint
                 ELSE 0::bigint
             END AS total_size_bytes
-        FROM pg_class c
-        JOIN pg_namespace n ON n.oid = c.relnamespace
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE c.relkind IN ('r', 'p', 'v', 'm')
           AND c.relispartition IS NOT TRUE
           AND n.nspname NOT IN ('pg_catalog', 'information_schema')
           AND n.nspname NOT LIKE 'pg_toast%'
         ORDER BY n.nspname, c.relname
         "#,
+        &[],
     )
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    Ok(rows
+    conn.close().await;
+    rows
         .into_iter()
-        .map(|row| crate::RelationInfo {
-            schema: row.try_get("schema").unwrap_or_default(),
-            name: row.try_get("name").unwrap_or_default(),
-            kind: row.try_get("kind").unwrap_or_default(),
-            row_count_estimate: row.try_get("row_count_estimate").unwrap_or(0),
-            total_size_bytes: row.try_get("total_size_bytes").unwrap_or(0),
+        .map(|row| {
+            Ok(crate::RelationInfo {
+                schema: field(&row, "schema")?,
+                name: field(&row, "name")?,
+                kind: field(&row, "kind")?,
+                row_count_estimate: field(&row, "row_count_estimate")?,
+                total_size_bytes: field(&row, "total_size_bytes")?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub async fn load_server_details(
     connection: &StoredConnection,
 ) -> Result<crate::ServerDetails, String> {
-    let mut conn = connect(connection).await?;
+    let conn = session(connection).await?;
 
-    let summary = sqlx::query(
+    let summary = conn.client.query_typed_one(
         r#"
         SELECT
-            version() AS server_version,
-            current_setting('server_encoding') AS encoding,
-            current_setting('lc_collate') AS locale,
-            current_setting('timezone') AS timezone
+            pg_catalog.version() AS server_version,
+            pg_catalog.current_setting('server_encoding') AS encoding,
+            d.datcollate AS locale,
+            pg_catalog.current_setting('timezone') AS timezone
+        FROM pg_catalog.pg_database d
+        WHERE d.datname = pg_catalog.current_database()
         "#,
+        &[],
     )
-    .fetch_one(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let settings_rows = sqlx::query(
+    let settings_rows = conn.client.query_typed(
         r#"
-        SELECT name, setting, unit, category, short_desc, source, boot_val, reset_val
-        FROM pg_settings
+        SELECT name, COALESCE(setting, '') AS setting, unit, category, short_desc, source, boot_val, reset_val
+        FROM pg_catalog.pg_settings
         ORDER BY category, name
         "#,
+        &[],
     )
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
-    let extension_rows = sqlx::query(
+    let extension_rows = conn.client.query_typed(
         r#"
         SELECT
             e.extname AS name,
             e.extversion AS version,
             n.nspname AS schema,
             pg_catalog.obj_description(e.oid, 'pg_extension') AS description
-        FROM pg_extension e
-        JOIN pg_namespace n ON n.oid = e.extnamespace
+        FROM pg_catalog.pg_extension e
+        JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
         ORDER BY e.extname
         "#,
+        &[],
     )
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
 
+    conn.close().await;
     let settings = settings_rows
         .into_iter()
-        .map(|row| crate::PgSetting {
-            name: row.try_get("name").unwrap_or_default(),
-            setting: row.try_get("setting").unwrap_or_default(),
-            unit: row.try_get::<Option<String>, _>("unit").unwrap_or(None),
-            category: row.try_get("category").unwrap_or_default(),
-            short_desc: row
-                .try_get::<Option<String>, _>("short_desc")
-                .unwrap_or(None),
-            source: row.try_get("source").unwrap_or_default(),
-            boot_val: row.try_get::<Option<String>, _>("boot_val").unwrap_or(None),
-            reset_val: row
-                .try_get::<Option<String>, _>("reset_val")
-                .unwrap_or(None),
+        .map(|row| {
+            Ok(crate::PgSetting {
+                name: field(&row, "name")?,
+                setting: field(&row, "setting")?,
+                unit: field(&row, "unit")?,
+                category: field(&row, "category")?,
+                short_desc: field(&row, "short_desc")?,
+                source: field(&row, "source")?,
+                boot_val: field(&row, "boot_val")?,
+                reset_val: field(&row, "reset_val")?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     let extensions = extension_rows
         .into_iter()
-        .map(|row| crate::PgExtension {
-            name: row.try_get("name").unwrap_or_default(),
-            version: row.try_get("version").unwrap_or_default(),
-            schema: row.try_get("schema").unwrap_or_default(),
-            description: row
-                .try_get::<Option<String>, _>("description")
-                .unwrap_or(None),
+        .map(|row| {
+            Ok(crate::PgExtension {
+                name: field(&row, "name")?,
+                version: field(&row, "version")?,
+                schema: field(&row, "schema")?,
+                description: field(&row, "description")?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
 
     Ok(crate::ServerDetails {
-        server_version: summary.try_get("server_version").unwrap_or_default(),
-        encoding: summary.try_get("encoding").unwrap_or_default(),
-        locale: summary.try_get("locale").unwrap_or_default(),
-        timezone: summary.try_get("timezone").unwrap_or_default(),
+        server_version: field(&summary, "server_version")?,
+        encoding: field(&summary, "encoding")?,
+        locale: field(&summary, "locale")?,
+        timezone: field(&summary, "timezone")?,
         settings,
         extensions,
     })
 }
 
 pub async fn load_admin_snapshot(connection: &StoredConnection) -> Result<PgAdminSnapshot, String> {
-    let mut conn = connect(connection).await?;
-    let session_rows = sqlx::query(
+    let conn = session(connection).await?;
+    let session_rows = conn.client.query_typed(
         r#"
-        SELECT pid, usename, datname, application_name, client_addr::text, state,
+        SELECT pid, COALESCE(usename::text, '') AS usename, datname,
+               COALESCE(application_name, '') AS application_name, client_addr::text, state,
                wait_event_type, wait_event,
-               EXTRACT(EPOCH FROM now() - query_start)::bigint AS query_age_seconds,
-               EXTRACT(EPOCH FROM now() - xact_start)::bigint AS transaction_age_seconds,
-               left(query, 500) AS query
-        FROM pg_stat_activity
-        WHERE datname = current_database() OR datname IS NULL
+               EXTRACT(EPOCH FROM pg_catalog.now() - query_start)::bigint AS query_age_seconds,
+               EXTRACT(EPOCH FROM pg_catalog.now() - xact_start)::bigint AS transaction_age_seconds,
+               COALESCE(pg_catalog.left(query, 500), '') AS query
+        FROM pg_catalog.pg_stat_activity
+        WHERE datname = pg_catalog.current_database() OR datname IS NULL
         ORDER BY state NULLS LAST, query_start NULLS LAST
         "#,
+        &[],
     )
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
     let sessions = session_rows
         .into_iter()
-        .map(|row| PgSessionInfo {
-            pid: row.try_get("pid").unwrap_or_default(),
-            user: row.try_get("usename").unwrap_or_default(),
-            database: row.try_get("datname").ok(),
-            application_name: row.try_get("application_name").unwrap_or_default(),
-            client_addr: row.try_get("client_addr").ok(),
-            state: row.try_get("state").ok(),
-            wait_event_type: row.try_get("wait_event_type").ok(),
-            wait_event: row.try_get("wait_event").ok(),
-            query_age_seconds: row.try_get("query_age_seconds").ok(),
-            transaction_age_seconds: row.try_get("transaction_age_seconds").ok(),
-            query: row.try_get("query").unwrap_or_default(),
+        .map(|row| {
+            Ok(PgSessionInfo {
+                pid: field(&row, "pid")?,
+                user: field(&row, "usename")?,
+                database: field(&row, "datname")?,
+                application_name: field(&row, "application_name")?,
+                client_addr: field(&row, "client_addr")?,
+                state: field(&row, "state")?,
+                wait_event_type: field(&row, "wait_event_type")?,
+                wait_event: field(&row, "wait_event")?,
+                query_age_seconds: field(&row, "query_age_seconds")?,
+                transaction_age_seconds: field(&row, "transaction_age_seconds")?,
+                query: field(&row, "query")?,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
 
-    let lock_rows = sqlx::query(
+    let lock_rows = conn.client.query_typed(
         r#"
-        SELECT l.pid, l.locktype, l.relation::regclass::text AS relation,
-               l.mode, l.granted, pg_blocking_pids(l.pid) AS blocked_by,
-               left(a.query, 500) AS query
-        FROM pg_locks l
-        LEFT JOIN pg_stat_activity a ON a.pid = l.pid
-        WHERE a.datname = current_database() OR a.datname IS NULL
+        SELECT COALESCE(l.pid, 0) AS pid, l.locktype,
+               CASE WHEN l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())
+                    THEN l.relation::regclass::text END AS relation,
+               l.mode, l.granted, COALESCE(pg_catalog.pg_blocking_pids(l.pid), ARRAY[]::int[]) AS blocked_by,
+               COALESCE(pg_catalog.left(a.query, 500), '') AS query
+        FROM pg_catalog.pg_locks l
+        LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+        WHERE a.datname = pg_catalog.current_database() OR a.datname IS NULL
         ORDER BY l.granted ASC, l.pid, l.locktype
         "#,
+        &[],
     )
-    .fetch_all(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
     let locks = lock_rows
         .into_iter()
-        .map(|row| PgLockInfo {
-            pid: row.try_get("pid").unwrap_or_default(),
-            lock_type: row.try_get("locktype").unwrap_or_default(),
-            relation: row.try_get("relation").ok(),
-            mode: row.try_get("mode").unwrap_or_default(),
-            granted: row.try_get("granted").unwrap_or(false),
-            blocked_by: row.try_get("blocked_by").unwrap_or_default(),
-            query: row.try_get("query").unwrap_or_default(),
+        .map(|row| {
+            Ok(PgLockInfo {
+                pid: field(&row, "pid")?,
+                lock_type: field(&row, "locktype")?,
+                relation: field(&row, "relation")?,
+                mode: field(&row, "mode")?,
+                granted: field(&row, "granted")?,
+                blocked_by: field(&row, "blocked_by")?,
+                query: field(&row, "query")?,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
 
     let pending_transactions = sessions
         .iter()
@@ -263,28 +275,29 @@ pub async fn load_admin_snapshot(connection: &StoredConnection) -> Result<PgAdmi
         })
         .collect::<Vec<_>>();
 
-    let stats_row = sqlx::query(
+    let stats_row = conn.client.query_typed_one(
         r#"
-        SELECT pg_database_size(current_database())::bigint AS database_size_bytes,
-               CASE WHEN blks_hit + blks_read = 0 THEN NULL
-                    ELSE blks_hit::float8 / (blks_hit + blks_read)::float8
+        SELECT pg_catalog.pg_database_size(pg_catalog.current_database())::bigint AS database_size_bytes,
+               CASE WHEN blks_hit::numeric + blks_read::numeric = 0 THEN NULL
+                    ELSE blks_hit::float8 / (blks_hit::numeric + blks_read::numeric)::float8
                END AS cache_hit_ratio,
-               (SELECT count(*)::bigint FROM pg_stat_activity WHERE datname = current_database() AND state = 'active') AS active_sessions,
-               (SELECT count(*)::bigint FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction') AS idle_in_transaction,
-               (SELECT count(*)::bigint FROM pg_locks WHERE NOT granted) AS blocked_locks
-        FROM pg_stat_database
-        WHERE datname = current_database()
+               (SELECT count(*)::bigint FROM pg_catalog.pg_stat_activity WHERE datname = pg_catalog.current_database() AND state = 'active') AS active_sessions,
+               (SELECT count(*)::bigint FROM pg_catalog.pg_stat_activity WHERE datname = pg_catalog.current_database() AND state = 'idle in transaction') AS idle_in_transaction,
+               (SELECT count(*)::bigint FROM pg_catalog.pg_locks WHERE NOT granted) AS blocked_locks
+        FROM pg_catalog.pg_stat_database
+        WHERE datname = pg_catalog.current_database()
         "#,
+        &[],
     )
-    .fetch_one(&mut *conn)
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(database_error)?;
+    conn.close().await;
     let stats = PgAdminStats {
-        database_size_bytes: stats_row.try_get("database_size_bytes").unwrap_or(0),
-        cache_hit_ratio: stats_row.try_get("cache_hit_ratio").ok(),
-        active_sessions: stats_row.try_get("active_sessions").unwrap_or(0),
-        idle_in_transaction: stats_row.try_get("idle_in_transaction").unwrap_or(0),
-        blocked_locks: stats_row.try_get("blocked_locks").unwrap_or(0),
+        database_size_bytes: field(&stats_row, "database_size_bytes")?,
+        cache_hit_ratio: field(&stats_row, "cache_hit_ratio")?,
+        active_sessions: field(&stats_row, "active_sessions")?,
+        idle_in_transaction: field(&stats_row, "idle_in_transaction")?,
+        blocked_locks: field(&stats_row, "blocked_locks")?,
     };
     Ok(PgAdminSnapshot {
         sessions,
@@ -298,12 +311,15 @@ pub async fn cancel_backend(
     connection: &StoredConnection,
     pid: i32,
 ) -> Result<PgBackendActionResult, String> {
-    let mut conn = connect(connection).await?;
-    let ok = sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
-        .bind(pid)
-        .fetch_one(&mut *conn)
+    // The read-only policy permits cancelling a query but forbids termination.
+    let conn = session(connection).await?;
+    let row = conn
+        .client
+        .query_typed_one("SELECT pg_catalog.pg_cancel_backend($1) AS ok", &[(&pid, Type::INT4)])
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(database_error)?;
+    conn.close().await;
+    let ok = field(&row, "ok")?;
     Ok(PgBackendActionResult { ok })
 }
 
@@ -311,12 +327,14 @@ pub async fn terminate_backend(
     connection: &StoredConnection,
     pid: i32,
 ) -> Result<PgBackendActionResult, String> {
-    let mut conn = connect(connection).await?;
-    let ok = sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
-        .bind(pid)
-        .fetch_one(&mut *conn)
+    let conn = write_session(connection).await?;
+    let row = conn
+        .client
+        .query_typed_one("SELECT pg_catalog.pg_terminate_backend($1) AS ok", &[(&pid, Type::INT4)])
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(database_error)?;
+    conn.close().await;
+    let ok = field(&row, "ok")?;
     Ok(PgBackendActionResult { ok })
 }
 
@@ -326,8 +344,6 @@ pub async fn run_maintenance(
     table: &str,
     action: &str,
 ) -> Result<ExecuteDdlResult, String> {
-    let mut conn = connect(connection).await?;
-    let start = Instant::now();
     let qualified = format!("{}.{}", quote_double(schema), quote_double(table));
     let sql = match action {
         "vacuum" => format!("VACUUM {qualified}"),
@@ -335,10 +351,10 @@ pub async fn run_maintenance(
         "reindex" => format!("REINDEX TABLE {qualified}"),
         _ => return Err("maintenance action must be vacuum, analyze, or reindex".to_string()),
     };
-    conn.execute(sql.as_str())
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(ExecuteDdlResult {
-        runtime_ms: start.elapsed().as_millis() as u64,
-    })
+    let conn = write_session(connection).await?;
+    let start = Instant::now();
+    conn.client.batch_execute(&sql).await.map_err(database_error)?;
+    let runtime_ms = start.elapsed().as_millis() as u64;
+    conn.close().await;
+    Ok(ExecuteDdlResult { runtime_ms })
 }
