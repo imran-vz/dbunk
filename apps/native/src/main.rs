@@ -45,6 +45,7 @@ mod data_model;
 mod ddl_export_model;
 mod ddl_export_view;
 mod diagnostics;
+mod dock_icon;
 mod dock_view;
 mod document_view;
 mod export_view;
@@ -568,6 +569,7 @@ fn run() -> anyhow::Result<()> {
         .run(move |cx: &mut App| {
             init_editor(cx).expect("native editor initialization");
             reduce_motion::install(cx);
+            dock_icon::install();
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             if workspace_mode {
                 init_workspace_commands(cx);
