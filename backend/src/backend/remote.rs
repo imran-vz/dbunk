@@ -674,7 +674,7 @@ impl Drop for InFlight<'_> {
 }
 
 impl RemoteSession {
-    fn engine(&self) -> DatabaseEngine {
+    pub(in crate::backend) fn engine(&self) -> DatabaseEngine {
         self.0.engine
     }
     pub fn engine_name(&self) -> &'static str {

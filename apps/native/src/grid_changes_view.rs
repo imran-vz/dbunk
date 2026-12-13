@@ -129,20 +129,15 @@ impl Render for GridChanges {
             .flex_col()
             .when(self.importing.is_some(), |root| {
                 root.child(
-                    ui::tool_button(
-                        "stop-file-import",
-                        "Stop after current batch",
-                        None,
-                        true,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(token) = &this.importing {
-                            token.0.cancel();
-                            this.status = "Stopping after the current batch…".into();
-                            cx.notify();
-                        }
-                    })),
+                    ui::tool_button("stop-file-import", "Stop import", None, true, false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(token) = &this.importing {
+                                token.0.cancel();
+                                this.status = "Stopping import…".into();
+                                cx.notify();
+                            }
+                        }),
+                    ),
                 )
             })
             .children(self.batch_bar(cx))
@@ -549,6 +544,8 @@ impl GridChanges {
                             )
                         } else if matches!(&this.session, Some(Driver::Remote(session,_)) if session.engine_name()=="SQL Server") {
                             format!("Review {} changes in one transaction",review.count())
+                        } else if review.partition_batch() {
+                            format!("Review {} changes in one conditional batch", review.count())
                         } else if !matches!(this.session, Some(Driver::Remote(..))) {
                             format!("Review {} changes before applying", review.count())
                         } else {
@@ -593,46 +590,43 @@ impl GridChanges {
         };
         self.discard_edit(cx);
         let mut progress = None;
-        let work = match review {
-            Approval::Rows(rows) => {
-                self.status = format!("Applying {} changes…", rows.count());
-                self.host
-                    .runtime
-                    .spawn(async move { session.apply(*rows).await })
-            }
-            Approval::File { review, .. } => {
-                let cancel = Cancellation::default();
-                self.status = format!(
-                    "Importing {} rows in {} batches…",
-                    review.rows(),
-                    review.batches()
-                );
-                let (tx, rx) = tokio::sync::watch::channel(0usize);
-                progress = Some((review.rows(), rx));
-                let job =
-                    match self
-                        .host
-                        .files
-                        .start(&self.host.runtime, cancel.clone(), move |token| {
-                            review.apply_with_progress(token, |rows| {
-                                tx.send_replace(rows);
-                            })
-                        }) {
+        let work =
+            match review {
+                Approval::Rows(rows) => {
+                    self.status = format!("Applying {} changes…", rows.count());
+                    self.host
+                        .runtime
+                        .spawn(async move { session.apply(*rows).await })
+                }
+                Approval::File { review, .. } => {
+                    let cancel = Cancellation::default();
+                    self.status = format!(
+                        "Importing {} rows in {} batches…",
+                        review.rows(),
+                        review.batches()
+                    );
+                    let (tx, rx) = tokio::sync::watch::channel(0usize);
+                    progress = Some((review.rows(), rx));
+                    let job = match self.host.files.start(
+                        &self.host.runtime,
+                        cancel.clone(),
+                        move |token| review.apply_monitored(token, tx),
+                    ) {
                         Ok(job) => job,
                         Err(e) => return self.edit_error(e.into(), cx),
                     };
-                self.importing = Some(StopImport(cancel));
-                self.host.runtime.spawn(async move {
-                    let result = job.finish().await?;
-                    Ok(dbunk_lib::backend::grid_changes::Outcome {
-                        applied: result.applied,
-                        total: result.total,
-                        error: result.error.clone(),
-                        uncertain: result.uncertain,
+                    self.importing = Some(StopImport(cancel));
+                    self.host.runtime.spawn(async move {
+                        let result = job.finish().await?;
+                        Ok(dbunk_lib::backend::grid_changes::Outcome {
+                            applied: result.applied,
+                            total: result.total,
+                            error: result.error.clone(),
+                            uncertain: result.uncertain,
+                        })
                     })
-                })
-            }
-        };
+                }
+            };
         let task = cx.spawn(async move |this, cx| {
             if let Some((total, mut rx)) = progress {
                 while rx.changed().await.is_ok() {
@@ -644,7 +638,7 @@ impl GridChanges {
                                 .as_ref()
                                 .is_some_and(|stop| !stop.0.is_cancelled())
                             {
-                                this.status = format!("{count} of {total} rows confirmed");
+                                this.status = format!("{count} of {total} rows processed");
                                 cx.notify();
                             }
                         })

@@ -177,20 +177,15 @@ impl Worker {
         } else {
             "ROLLBACK AND NO CHAIN NO RELEASE"
         };
-        self.connection.execute(end).await.map_err(|_| {
+        let receipt = self.connection.execute(end).await.map_err(|_| {
             Failure::Fatal("MySQL could not confirm the end of the grid transaction".into())
         })?;
         // A trigger can touch a nontransactional table even when the
         // selected table is InnoDB. Do not claim a clean rollback then.
-        if !commit && apply && matches!(result, Ok(Reply::GridApply(_))) {
-            let row = self
-                .connection
-                .fetch_one("SELECT @@warning_count")
-                .await
-                .map_err(|_| Failure::Fatal("Could not verify the MySQL rollback".into()))?;
-            if super::text_at(&row, 0).as_deref() != Some("0") {
-                return Err(Failure::Fatal("MySQL reported a rollback warning".into()));
-            }
+        // MariaDB can retain the preceding statement's diagnostics in
+        // @@warning_count. Only the ROLLBACK receipt belongs to this command.
+        if !commit && apply && receipt.warnings() != 0 {
+            return Err(Failure::Fatal("MySQL reported a rollback warning".into()));
         }
         result
     }
@@ -207,52 +202,87 @@ impl Worker {
             _ => unreachable!("grid request"),
         };
         let shape = catalog::capture(&mut self.connection, change, session).await?;
-        let plan::Plan {
-            statements,
-            checks,
-            counts,
-        } = plan::build(change, &shape).map_err(refuse)?;
-        for (charset, characters) in repertoires(&shape, change)? {
-            characters.verify(&mut self.connection, charset).await?;
+        if let Request::GridReview(_, change) = request {
+            let plan = self.checked_plan(&shape, &change).await?;
+            let review =
+                Review::new(epoch, *change, shape.schema, plan.statements).map_err(refuse)?;
+            return Ok(Reply::GridReview(Box::new(review)));
         }
-        let review = match request {
-            Request::GridReview(_, change) => {
-                let review =
-                    Review::new(epoch, *change, shape.schema, statements).map_err(refuse)?;
-                return Ok(Reply::GridReview(Box::new(review)));
-            }
-            Request::GridApply(review) => review,
-            _ => unreachable!("grid request"),
+        let Request::GridApply(mut review) = request else {
+            unreachable!("grid request")
         };
-        if review.schema() != shape.schema || review.statements() != statements.as_slice() {
+        if review.schema() != shape.schema {
             return Err(refuse(STALE));
         }
         let total = review.count();
-        for (index, sql) in review.statements().iter().enumerate() {
-            if let Err(error) = self
-                .write_statement(sql, checks[index].as_deref(), counts[index])
-                .await
-            {
-                let Failure::Request(error) = error else {
-                    return Err(error);
+        let mut import = review.import.take();
+        let mut completed = 0;
+        // The transaction owns a metadata lock on the target. Rebuild each
+        // page against that shape before sending any of its statements.
+        let result: Result<(), Failure> = async {
+            loop {
+                let batch = if let Some(stream) = &mut import {
+                    let Some(batch) = stream.next().await.map_err(refuse)? else {
+                        break;
+                    };
+                    Some(batch)
+                } else {
+                    None
                 };
-                return Ok(Reply::GridApply(Outcome {
-                    applied: 0,
-                    total,
-                    uncertain: false,
-                    error: Some(format!(
-                        "Statement {} failed. MySQL rolled back the grid transaction. {error}",
-                        index + 1
-                    )),
-                }));
+                let (change, sql) = batch.as_ref().map_or((review.change(), review.sql()), |b| {
+                    (&b.change, b.sql.as_str())
+                });
+                let plan = self.checked_plan(&shape, change).await?;
+                if plan.statements.join("\n") != sql {
+                    return Err(refuse(STALE));
+                }
+                for (index, statement) in plan.statements.iter().enumerate() {
+                    if import.as_ref().is_some_and(|i| i.cancelled()) {
+                        return Err(refuse("Import cancelled"));
+                    }
+                    self.write_statement(
+                        statement,
+                        plan.checks[index].as_deref(),
+                        plan.counts[index],
+                    )
+                    .await?;
+                    completed += plan.counts[index];
+                }
+                if import.is_none() {
+                    break;
+                }
             }
+            if completed != total {
+                return Err(refuse(STALE));
+            }
+            Ok(())
         }
+        .await;
+        let error = match result {
+            Ok(()) => None,
+            Err(Failure::Request(error)) => Some(format!(
+                "After {completed} rows. MySQL rolled back the grid transaction. {error}"
+            )),
+            Err(fatal) => return Err(fatal),
+        };
         Ok(Reply::GridApply(Outcome {
-            applied: total,
+            applied: if error.is_none() { total } else { 0 },
             total,
-            error: None,
+            error,
             uncertain: false,
         }))
+    }
+
+    async fn checked_plan(
+        &mut self,
+        shape: &catalog::Shape,
+        change: &Change,
+    ) -> Result<plan::Plan, Failure> {
+        let plan = plan::build(change, shape).map_err(refuse)?;
+        for (charset, characters) in repertoires(shape, change)? {
+            characters.verify(&mut self.connection, charset).await?;
+        }
+        Ok(plan)
     }
 
     async fn write_statement(
@@ -269,14 +299,8 @@ impl Worker {
         if result.rows_affected() != expected as u64 {
             return Err(refuse(CONFLICT));
         }
-        // Non-strict sql_mode can silently truncate or coerce a value. Read
-        // diagnostics before any other server command clears them.
-        let row = self
-            .connection
-            .fetch_one("SELECT @@warning_count")
-            .await
-            .map_err(Failure::from_sqlx)?;
-        if super::text_at(&row, 0).as_deref() != Some("0") {
+        // A successful non-strict write can still coerce or truncate a value.
+        if result.warnings() != 0 {
             return Err(refuse(
                 "MySQL returned a warning. Check the column types and limits",
             ));

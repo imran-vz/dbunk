@@ -1461,7 +1461,7 @@ async fn table_stream_refuses_invalid_utf8_and_oversize_binary_without_silent_cl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streamed_import_is_snapshot_bound_and_reports_only_committed_batches() {
+async fn streamed_import_is_snapshot_bound_and_rolls_back_a_late_conflict() {
     use crate::backend::{
         grid_changes::{Driver, FileImport},
         result_files::Cancellation,
@@ -1505,26 +1505,25 @@ async fn streamed_import_is_snapshot_bound_and_reports_only_committed_batches() 
     token.cancel();
     assert_eq!(apply(&cancelled, &token).unwrap().applied, 0);
     let plan = review("").unwrap();
+    assert!(plan.atomic());
     assert_eq!(plan.batches(), 2);
     assert_eq!(plan.page(1).unwrap().first, 1001);
     assert!(plan.page(1).unwrap().sql.contains("duplicate"));
     std::fs::write(&path, "id,note\n5000,edited\n").unwrap();
-    let result = apply(&plan, &Cancellation::default()).unwrap();
+    let (progress, observed) = tokio::sync::watch::channel(0);
+    let result =
+        tokio::task::block_in_place(|| plan.apply_monitored(&Cancellation::default(), progress))
+            .unwrap();
+    // The first page was processed, but no row was committed.
+    assert_eq!(*observed.borrow(), 1000);
     assert_eq!(
         (result.applied, result.total, result.uncertain),
-        (1000, 1002, false)
+        (0, 1002, false)
     );
-    assert!(result.error.unwrap().contains("1001"));
+    assert!(result.error.unwrap().contains("1002"));
     assert!(apply(&plan, &Cancellation::default()).is_err());
     let (sets, _) = completed(run(&session, "SELECT COUNT(*),MAX(id),MIN(note) FROM staged").await);
-    assert_eq!(
-        sets[0].rows[0],
-        [
-            Some("1000".into()),
-            Some("1000".into()),
-            Some("original".into())
-        ]
-    );
+    assert_eq!(sets[0].rows[0], [Some("0".into()), None, None]);
     grid_change(&session, "staged", Action::Insert).await;
     let stale = review("").unwrap();
     completed(run(&session, "ALTER TABLE staged ADD COLUMN extra INT").await);

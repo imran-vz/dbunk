@@ -413,6 +413,7 @@ pub(super) fn render(
         source.push_str(&statement);
         statements.push(Statement {
             row: number,
+            count: 1,
             span: start..end,
         });
     }

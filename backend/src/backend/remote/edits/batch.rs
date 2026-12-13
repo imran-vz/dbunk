@@ -1,8 +1,9 @@
-//! A review contains one statement per row. No editor batch splitting or
+//! Each statement spans one row or a conditional Cassandra batch. No editor splitting or
 //! retries. Keep the socket for the whole sequence so another tab cannot
 //! change the database or start a transaction halfway through.
 use super::super::{Client, InFlight};
 use super::*;
+use crate::backend::grid_changes::Import;
 use std::ops::Range;
 use tokio::{
     sync::watch,
@@ -44,6 +45,46 @@ pub struct RowsReview {
 }
 
 impl RowsReview {
+    pub fn partition_batch(&self) -> bool {
+        matches!(self.plan.statements.as_slice(), [item] if item.count > 1)
+    }
+
+    pub(in crate::backend) fn attach_import(&mut self, import: Box<Import>) {
+        self.plan.import = Some(import);
+    }
+
+    // The encrypted spool holds individually reviewable pages. The file
+    // worker submits a single BEGIN and COMMIT around all guarded statements.
+    pub(in crate::backend) fn import_page(
+        sql: &str,
+        count: usize,
+        first: bool,
+        last: bool,
+    ) -> Result<String, String> {
+        let mut page = String::new();
+        if first {
+            page.push_str(BEGIN);
+            page.push('\n');
+        }
+        if count == 1 {
+            page.push_str(sql);
+            page.push_str(ROW_GUARD);
+        } else {
+            page.push_str(
+                sql.strip_prefix(BEGIN)
+                    .and_then(|s| s.strip_prefix('\n'))
+                    .and_then(|s| s.strip_suffix(COMMIT))
+                    .and_then(|s| s.strip_suffix('\n'))
+                    .ok_or(STALE)?,
+            );
+        }
+        if last {
+            page.push('\n');
+            page.push_str(COMMIT);
+        }
+        Ok(page)
+    }
+
     pub(in crate::backend) fn same_shape(&self, other: &Self) -> bool {
         self.plan.shape == other.plan.shape
             && self.plan.database == other.plan.database
@@ -52,6 +93,7 @@ impl RowsReview {
 }
 
 pub(super) struct Reviewed {
+    import: Option<Box<Import>>,
     token: Review,
     table: String,
     database: String,
@@ -63,6 +105,7 @@ pub(super) struct Reviewed {
 pub(super) struct Statement {
     /// One-based input row (some unchanged rows may have been skipped).
     pub(super) row: usize,
+    pub(super) count: usize,
     pub(super) span: Range<usize>,
 }
 
@@ -91,9 +134,14 @@ impl RowsOutcome {
         self.uncertain = uncertain;
     }
 
-    fn record(&mut self, row: usize, result: Option<bool>) -> bool {
+    fn record(&mut self, row: usize, count: usize, result: Option<bool>) -> bool {
         match result {
-            Some(true) => self.applied += 1,
+            Some(true) => self.applied += count,
+            Some(false) if count > 1 => {
+                self.error = Some(format!(
+                    "Partition conflict. None of the {count} rows were written"
+                ))
+            }
             Some(false) => self.stop(row, CONFLICT, false),
             None => self.stop(row, UNCERTAIN, true),
         }
@@ -151,6 +199,82 @@ fn transaction(sql: String, statements: &mut [Statement], insert: bool) -> Resul
     Ok(wrapped)
 }
 
+// Conditional CQL batches are atomic only within one partition. Compare
+// each component independently. Different spellings can miss batching but
+// must never cause two different partition keys to be grouped together.
+pub(super) fn group_partition(
+    shape: &Shape,
+    change: &RowsChange,
+    sql: &mut String,
+    statements: &mut Vec<Statement>,
+) {
+    if !(2..=128).contains(&statements.len()) || sql.len() > 32 * 1024 {
+        return;
+    }
+    let mut components = 0;
+    for (name, column) in &shape.columns {
+        if !matches!(column.key, Some((0, _))) {
+            continue;
+        }
+        let Some(index) = change.columns.iter().position(|s| s == name) else {
+            return;
+        };
+        let first = &change.rows[statements[0].row - 1][index];
+        if first.is_none()
+            || statements
+                .iter()
+                .any(|s| change.rows[s.row - 1][index] != *first)
+        {
+            return;
+        }
+        components += 1;
+    }
+    if components == 0 {
+        return;
+    }
+    *sql = format!("BEGIN BATCH\n{sql}\nAPPLY BATCH;");
+    let count = statements.len();
+    statements.truncate(1);
+    statements[0].count = count;
+    statements[0].span = 0..sql.len();
+}
+
+async fn next_page(
+    stream: &mut Import,
+    shape: &Shape,
+    epoch: Uuid,
+) -> Result<Option<(String, Vec<Statement>)>, String> {
+    let Some(batch) = stream.next().await? else {
+        return Ok(None);
+    };
+    let change = RowsChange {
+        epoch,
+        database: batch.change.namespace,
+        table: batch.change.table,
+        columns: batch.change.columns,
+        rows: batch.change.rows,
+        action: RowsAction::Insert,
+    };
+    let (mut sql, mut statements) = plan::render(DatabaseEngine::SqlServer, shape, &change)?;
+    if statements.len() != change.rows.len() {
+        return Err(STALE.into());
+    }
+    if statements.len() > 1 {
+        sql = transaction(sql, &mut statements, true)?;
+    }
+    if sql != batch.sql {
+        return Err(STALE.into());
+    }
+    if statements.len() == 1 {
+        sql.push_str(ROW_GUARD);
+        statements[0].span.end = sql.len();
+    }
+    for statement in &mut statements {
+        statement.row += batch.first - 1;
+    }
+    Ok(Some((sql, statements)))
+}
+
 async fn boundary(client: &mut Client, sql: &str, deadline: Instant, limits: Limits) -> bool {
     matches!(tokio::time::timeout_at(deadline,client.run(sql,limits,Request::Query)).await,
         Ok(Ok(rows)) if applied(DatabaseEngine::SqlServer,&rows)==Some(true))
@@ -171,6 +295,10 @@ impl RemoteSession {
             .edit_shape(&change.database, &change.table, &Uuid::new_v4().to_string())
             .await?;
         let (mut sql, mut statements) = plan::render(self.engine(), &shape, &change)?;
+        let count = statements.len();
+        if self.engine() == DatabaseEngine::Cassandra {
+            group_partition(&shape, &change, &mut sql, &mut statements);
+        }
         if self.engine() == DatabaseEngine::SqlServer && statements.len() > 1 {
             sql = transaction(
                 sql,
@@ -183,8 +311,9 @@ impl RemoteSession {
             .filter(|epoch| *epoch == change.epoch)
             .ok_or(STALE)?;
         Ok(RowsReview {
-            count: statements.len(),
+            count,
             plan: Reviewed {
+                import: None,
                 token: Review::new(generation, &sql),
                 database: change.database,
                 table: change.table,
@@ -197,18 +326,30 @@ impl RemoteSession {
     }
 
     pub async fn apply_rows(&self, review: RowsReview, id: &str) -> Result<RowsOutcome, String> {
-        let RowsReview { sql, count, plan } = review;
+        let RowsReview {
+            sql,
+            count,
+            mut plan,
+        } = review;
         // Bulk import through the grid has the stronger reviewed row policy.
         let intent = WriteIntent::RowMutation;
         let auth = assert_permitted(&self.0.policy, &intent, true)
             .map_err(|_| "This connection does not allow row changes")?;
         if sql.len() > crate::backend::grid_changes::IMPORT_SQL_BYTES
-            || count != plan.statements.len()
+            || count != plan.statements.iter().map(|s| s.count).sum::<usize>()
             || plan.token != Review::new(self.data_epoch().ok_or(STALE)?, &sql)
             || self.edit_shape(&plan.database, &plan.table, id).await? != plan.shape
         {
             return Err(STALE.into());
         }
+        let mut import = plan.import.take();
+        if import.is_some()
+            && (self.engine() != DatabaseEngine::SqlServer
+                || plan.command != "sql_server_insert_rows")
+        {
+            return Err(STALE.into());
+        }
+        let count = import.as_ref().map_or(count, |stream| stream.total);
         let mut closed = self.0.closed.subscribe();
         let deadline = self.0.command_deadline();
         let mut slot = self.0.acquire(deadline).await?;
@@ -249,44 +390,68 @@ impl RemoteSession {
                 return Ok(outcome);
             }
         }
-        for statement in plan.statements {
-            let row = statement.row;
-            if *closed.borrow() || *stop.borrow() || Instant::now() >= deadline {
-                outcome.stop(row, "Stopped before sending this row", false);
-                break;
-            }
-            let client = &mut flight.socket.as_mut().expect("request owns socket").client;
-            let source = &sql[statement.span];
-            let response = tokio::select! {
-                biased;
-                _ = closed.changed() => None,
-                _ = stop.changed() => None,
-                _ = tokio::time::sleep_until(deadline) => None,
-                result = client.run(source, limits, Request::Query) => Some(result),
-            };
-            let acknowledgement = match response {
-                Some(Ok(rows)) => applied(self.engine(), &rows),
-                Some(Err(message)) => {
-                    // TDS keeps a socket only for a fully consumed, nonfatal
-                    // server error. Cassandra LWT timeouts are always ambiguous.
-                    if matches!(client, Client::SqlServer(c) if !c.is_closed()) {
-                        outcome.stop(row, &message, false);
-                    } else {
-                        outcome.stop(row, &format!("{message}. {UNCERTAIN}"), true);
+        let mut single = Some((sql, plan.statements));
+        'pages: loop {
+            let (sql, statements) = if let Some(stream) = &mut import {
+                match next_page(stream, &plan.shape, plan.token.generation).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(reason) => {
+                        outcome.error = Some(reason);
+                        break;
                     }
-                    break;
                 }
-                None => None,
-            };
-            if !outcome.record(row, acknowledgement) {
+            } else if let Some(page) = single.take() {
+                page
+            } else {
                 break;
+            };
+            for statement in statements {
+                let row = statement.row;
+                if *closed.borrow()
+                    || *stop.borrow()
+                    || Instant::now() >= deadline
+                    || import.as_ref().is_some_and(|s| s.cancelled())
+                {
+                    outcome.stop(row, "Stopped before sending this row", false);
+                    break 'pages;
+                }
+                let client = &mut flight.socket.as_mut().expect("request owns socket").client;
+                let source = &sql[statement.span];
+                let response = tokio::select! {
+                    biased;
+                    _ = closed.changed() => None,
+                    _ = stop.changed() => None,
+                    _ = tokio::time::sleep_until(deadline) => None,
+                    result = client.run(source, limits, Request::Query) => Some(result),
+                };
+                let acknowledgement = match response {
+                    Some(Ok(rows)) => applied(self.engine(), &rows),
+                    Some(Err(message)) => {
+                        // TDS keeps a socket only for a fully consumed, nonfatal
+                        // server error. Cassandra LWT timeouts are always ambiguous.
+                        if matches!(client, Client::SqlServer(c) if !c.is_closed()) {
+                            outcome.stop(row, &message, false);
+                        } else {
+                            outcome.stop(row, &format!("{message}. {UNCERTAIN}"), true);
+                        }
+                        break 'pages;
+                    }
+                    None => None,
+                };
+                if !outcome.record(row, statement.count, acknowledgement) {
+                    break 'pages;
+                }
+                if !atomic
+                    && outcome.applied == statement.count
+                    && auth.audit_disposition() == AuditDisposition::RequiredAfterSuccess
+                {
+                    gate::record_override(&self.0.pool, &self.0.id, plan.command, &intent).await;
+                }
             }
-            if !atomic
-                && outcome.applied == 1
-                && auth.audit_disposition() == AuditDisposition::RequiredAfterSuccess
-            {
-                gate::record_override(&self.0.pool, &self.0.id, plan.command, &intent).await;
-            }
+        }
+        if outcome.error.is_none() && outcome.applied != count {
+            outcome.error = Some("Incomplete import".into());
         }
         if atomic {
             // No row is confirmed yet. On cancellation mid-packet the
@@ -294,6 +459,7 @@ impl RemoteSession {
             outcome.applied = 0;
             let client = &mut flight.socket.as_mut().expect("request owns socket").client;
             if outcome.error.is_some()
+                || import.as_ref().is_some_and(|s| s.cancelled())
                 || *closed.borrow()
                 || *stop.borrow()
                 || Instant::now() >= deadline
@@ -343,8 +509,8 @@ mod tests {
     fn a_conflict_or_lost_acknowledgement_stops_at_the_verified_prefix() {
         for (reply, uncertain) in [(Some(false), false), (None, true)] {
             let mut result = RowsOutcome::new(3);
-            assert!(result.record(1, Some(true)));
-            assert!(!result.record(4, reply));
+            assert!(result.record(1, 1, Some(true)));
+            assert!(!result.record(4, 1, reply));
             assert_eq!(result.applied, 1);
             assert_eq!(result.total, 3);
             assert_eq!(result.uncertain, uncertain);

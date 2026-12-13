@@ -173,6 +173,7 @@ impl MySqlConnection {
                     let done = MySqlQueryResult {
                         rows_affected,
                         last_insert_id: ok.last_insert_id,
+                        warnings: u64::from(ok.warnings),
                     };
 
                     r#yield!(Either::Left(done));
@@ -215,6 +216,7 @@ impl MySqlConnection {
                         r#yield!(Either::Left(MySqlQueryResult {
                             rows_affected: 0,
                             last_insert_id: 0,
+                            warnings: u64::from(eof.warnings),
                         }));
 
                         if eof.status.contains(Status::SERVER_MORE_RESULTS_EXISTS) {

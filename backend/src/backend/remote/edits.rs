@@ -260,6 +260,15 @@ impl RemoteSession {
 }
 
 fn applied(engine: DatabaseEngine, result: &Rows) -> Option<bool> {
+    // A failed conditional batch can return a current row for every
+    // conflict. The first explicit false is definitive even at the row cap.
+    if engine == DatabaseEngine::Cassandra
+        && result.additional.is_empty()
+        && result.columns.first()?.0 == "[applied]"
+        && cell(result.rows.first()?, 0).ok()? == "false"
+    {
+        return Some(false);
+    }
     if result.truncated || !result.additional.is_empty() {
         return None;
     }

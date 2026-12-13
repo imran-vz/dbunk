@@ -154,8 +154,13 @@ impl GridChanges {
         let Some(edit) = self.edit.as_mut() else {
             return;
         };
+        let scope = if review.atomic() {
+            "One transaction for the entire import."
+        } else {
+            "Confirmed writes stay committed."
+        };
         self.status = format!(
-            "Showing rows {} to {}. Import applies all {} rows. Confirmed batches stay committed.",
+            "Showing rows {} to {} of {}. {scope}",
             page.first,
             page.last,
             review.rows()

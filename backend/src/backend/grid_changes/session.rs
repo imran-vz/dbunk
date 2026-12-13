@@ -18,6 +18,10 @@ pub enum Approved {
     Remote(remote::RowsReview),
 }
 impl Approved {
+    pub fn partition_batch(&self) -> bool {
+        matches!(self, Self::Remote(r) if r.partition_batch())
+    }
+
     pub(super) fn same_schema(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(a), Self::Local(b)) => a.schema() == b.schema(),

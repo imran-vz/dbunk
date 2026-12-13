@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::Mutex,
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::watch};
 use zeroize::Zeroizing;
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -107,11 +107,73 @@ struct Staged {
     spool: Spool,
 }
 
+/// Owned by the database worker while it holds the transaction. Read and
+/// authenticate one page at a time without keeping the source file open.
+pub(in crate::backend) struct Import {
+    spool: Option<Spool>,
+    processed: Option<watch::Sender<usize>>,
+    rows_read: usize,
+    destination: Change,
+    index: usize,
+    pub total: usize,
+    cancel: Cancellation,
+}
+
+pub(in crate::backend) struct Batch {
+    pub first: usize,
+    pub change: Change,
+    pub sql: String,
+}
+
+impl Import {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub async fn next(&mut self) -> Result<Option<Batch>, String> {
+        check(&self.cancel)?;
+        // next() is called only after the previous page succeeded. Those
+        // rows are still uncommitted until the worker returns its receipt.
+        if let Some(progress) = &self.processed {
+            if self.rows_read > 0 {
+                progress.send_replace(self.rows_read);
+            }
+        }
+        let index = self.index;
+        let mut spool = self.spool.take().ok_or(STORAGE)?;
+        let Some(entry) = spool.entries.get(index) else {
+            return Ok(None);
+        };
+        let first = entry.first as usize;
+        let count = entry.count;
+        let (original, read) = tokio::task::spawn_blocking(move || {
+            let result = spool.read(index);
+            (spool, result)
+        })
+        .await
+        .map_err(|_| STORAGE)?;
+        self.spool = Some(original);
+        self.index += 1;
+        self.rows_read += count;
+        let (rows, sql) = read?;
+        check(&self.cancel)?;
+        if rows.len() != count {
+            return Err(STORAGE.into());
+        }
+        let mut change = self.destination.clone();
+        change.rows = rows;
+        change.validate()?;
+        Ok(Some(Batch { first, change, sql }))
+    }
+}
+
 /// Only one worker can claim the review. Paging the SQL cannot mutate it.
 pub struct FileImport {
     staged: Mutex<Option<Staged>>,
     rows: usize,
     batches: usize,
+    atomic: bool,
+    tds: bool,
 }
 
 pub struct ImportPage {
@@ -209,9 +271,9 @@ impl FileImport {
             check(cancel)?;
             spool.push(first, &rows, review.sql())?;
             count += rows.len();
-            if proof.is_none() {
-                proof = Some(review);
-            }
+            // SQLite rotates its page token on every review. Retain the
+            // newest proof after checking all pages against the same shape.
+            proof = Some(review);
             Ok(())
         };
         let range = delimited::record_range(selection, 50_000_000)?;
@@ -251,6 +313,8 @@ impl FileImport {
         }
         let proof = proof.ok_or("Choose at least one data row")?;
         let batches = spool.entries.len();
+        let tds = matches!(&driver, Driver::Remote(s, _) if s.engine() == crate::DatabaseEngine::SqlServer);
+        let atomic = tds || matches!(driver, Driver::MySql(..) | Driver::SQLite(..));
         Ok(Self {
             staged: Mutex::new(Some(Staged {
                 driver,
@@ -260,9 +324,14 @@ impl FileImport {
             })),
             rows: count,
             batches,
+            atomic,
+            tds,
         })
     }
 
+    pub fn atomic(&self) -> bool {
+        self.atomic
+    }
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -274,6 +343,16 @@ impl FileImport {
         let spool = &mut lock.as_mut().ok_or(CONSUMED)?.spool;
         let (_, sql) = spool.read(index)?;
         let entry = &spool.entries[index];
+        let sql = if self.tds && self.batches > 1 {
+            crate::backend::remote::RowsReview::import_page(
+                &sql,
+                entry.count,
+                index == 0,
+                index + 1 == self.batches,
+            )?
+        } else {
+            sql
+        };
         Ok(ImportPage {
             sql,
             first: entry.first,
@@ -290,7 +369,32 @@ impl FileImport {
     pub fn apply_with_progress(
         &self,
         cancel: &Cancellation,
+        confirmed: impl FnMut(usize),
+    ) -> Result<Outcome, String> {
+        self.apply_inner(cancel, confirmed, None)
+    }
+
+    /// Report processed pages while the transaction is open. Only the
+    /// returned outcome distinguishes committed rows from rolled-back rows.
+    pub fn apply_monitored(
+        &self,
+        cancel: &Cancellation,
+        progress: watch::Sender<usize>,
+    ) -> Result<Outcome, String> {
+        self.apply_inner(
+            cancel,
+            |rows| {
+                progress.send_replace(rows);
+            },
+            Some(progress.clone()),
+        )
+    }
+
+    fn apply_inner(
+        &self,
+        cancel: &Cancellation,
         mut confirmed: impl FnMut(usize),
+        processed: Option<watch::Sender<usize>>,
     ) -> Result<Outcome, String> {
         let mut staged = self
             .staged
@@ -305,6 +409,47 @@ impl FileImport {
             error: None,
             uncertain: false,
         };
+        if self.atomic {
+            let Staged {
+                driver,
+                mut proof,
+                spool,
+                destination,
+            } = staged;
+            if cancel.is_cancelled() || !driver.current() {
+                result.error = Some(
+                    if cancel.is_cancelled() {
+                        CANCELLED
+                    } else {
+                        STALE
+                    }
+                    .into(),
+                );
+                return Ok(result);
+            }
+            let import = Box::new(Import {
+                spool: Some(spool),
+                processed,
+                rows_read: 0,
+                destination,
+                total: self.rows,
+                index: 0,
+                cancel: cancel.clone(),
+            });
+            match &mut proof {
+                Approved::Local(review) => review.import = Some(import),
+                Approved::Remote(review) if self.rows > 1 => review.attach_import(import),
+                Approved::Remote(_) => (),
+            }
+            match runtime.block_on(driver.apply(proof)) {
+                Ok(outcome) => result = outcome,
+                Err(message) => result.error = Some(message),
+            }
+            if result.applied > 0 {
+                confirmed(result.applied);
+            }
+            return Ok(result);
+        }
         for index in 0..self.batches {
             let entry = &staged.spool.entries[index];
             let (first, count) = (entry.first, entry.count);

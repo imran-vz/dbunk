@@ -834,3 +834,26 @@ fn scalar_key_aliases_preserve_time_precision_and_reject_address_collapse() {
         "1"
     );
 }
+
+#[test]
+fn conditional_batch_requires_every_partition_component_to_match() {
+    let mut shape = cql_columns();
+    shape.columns.get_mut("quantity").unwrap().key = Some((0, 1));
+    let mut edit: RowsChange = change().into();
+    edit.columns.push("quantity".into());
+    edit.rows[0].push(Some("8".into()));
+    edit.rows.push(edit.rows[0].clone());
+    edit.rows[1][1] = Some("43".into());
+    let render = |edit: &RowsChange| {
+        let (mut sql, mut statements) = plan::render(Cassandra, &shape, edit).unwrap();
+        batch::group_partition(&shape, edit, &mut sql, &mut statements);
+        (sql, statements)
+    };
+    let (sql, statements) = render(&edit);
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].count, 2);
+    assert_eq!(statements[0].span, 0..sql.len());
+    assert!(sql.starts_with("BEGIN BATCH") && sql.ends_with("APPLY BATCH;"));
+    edit.rows[1][3] = Some("9".into());
+    assert_eq!(render(&edit).1.len(), 2);
+}

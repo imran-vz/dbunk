@@ -266,33 +266,63 @@ pub(super) fn unknown(total: usize) -> Outcome {
 async fn write(
     db: &mut SqliteConnection,
     page: &Page,
-    review: &Review,
+    review: &mut Review,
     shared: &Shared,
     reply: &Reply,
 ) -> Result<(), String> {
+    // BEGIN IMMEDIATE holds the schema and writer lock through the last page.
     let table = Table::read(db, page, review.change()).await?;
     if table.schema != review.schema() {
         return Err(STALE.into());
     }
-    let statements = table.plan(page, review.change())?;
-    if !statements
-        .iter()
-        .map(|s| &s.preview)
-        .eq(review.statements())
-    {
-        return Err(STALE.into());
-    }
+    let total = review.count();
+    let mut import = review.import.take();
     let before = total_changes(db).await?;
-    for statement in statements {
-        if !shared.keep_running() || reply.is_closed() {
-            return Err("Cancelled".into());
+    loop {
+        let batch = if let Some(stream) = &mut import {
+            let Some(batch) = stream.next().await? else {
+                break;
+            };
+            Some(batch)
+        } else {
+            None
+        };
+        let (change, sql) = batch.as_ref().map_or((review.change(), review.sql()), |b| {
+            (&b.change, b.sql.as_str())
+        });
+        let statements = table.plan(page, change)?;
+        if statements
+            .iter()
+            .map(|s| s.preview.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+            != sql
+        {
+            return Err(STALE.into());
         }
-        statement.execute(db).await?;
+        for (i, statement) in statements.into_iter().enumerate() {
+            if !shared.keep_running()
+                || reply.is_closed()
+                || import.as_ref().is_some_and(|i| i.cancelled())
+            {
+                return Err("Cancelled".into());
+            }
+            if let Err(reason) = statement.execute(db).await {
+                return Err(match &batch {
+                    Some(b) => format!("Data row {}. {reason}", b.first + i),
+                    None => reason,
+                });
+            }
+        }
+        if import.is_none() {
+            break;
+        }
     }
-    if total_changes(db).await? - before != review.count() as i64 {
+    if total_changes(db).await? - before != total as i64 {
         return Err("A trigger or foreign-key action would change additional rows".into());
     }
-    if !shared.keep_running() || reply.is_closed() {
+    if !shared.keep_running() || reply.is_closed() || import.as_ref().is_some_and(|i| i.cancelled())
+    {
         return Err("Cancelled".into());
     }
     db.execute("COMMIT").await.map_err(database_error)?;
@@ -303,7 +333,7 @@ pub(super) async fn apply(
     db: &mut SqliteConnection,
     config: &SqliteSessionConfig,
     page: &mut Option<Page>,
-    review: Review,
+    mut review: Review,
     shared: &Shared,
     reply: &Reply,
 ) -> Result<Outcome, String> {
@@ -318,7 +348,7 @@ pub(super) async fn apply(
     db.execute("BEGIN IMMEDIATE")
         .await
         .map_err(database_error)?;
-    let outcome = match write(db, &original, &review, shared, reply).await {
+    let outcome = match write(db, &original, &mut review, shared, reply).await {
         Ok(()) => Outcome {
             applied: total,
             total,

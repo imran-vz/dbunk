@@ -5,6 +5,7 @@ mod session;
 mod stream;
 pub use session::{Approved, Driver};
 use std::collections::HashSet;
+pub(in crate::backend) use stream::Import;
 pub use stream::{FileImport, ImportPage, TablePin};
 use uuid::Uuid;
 
@@ -133,6 +134,7 @@ impl Change {
 }
 
 pub struct Review {
+    pub(in crate::backend) import: Option<Box<Import>>,
     epoch: Uuid,
     change: Change,
     schema: String,
@@ -168,6 +170,7 @@ impl Review {
         }
         let sql = statements.join("\n");
         Ok(Self {
+            import: None,
             epoch,
             change,
             schema,
@@ -179,6 +182,9 @@ impl Review {
         &self.sql
     }
     pub fn count(&self) -> usize {
+        if let Some(import) = &self.import {
+            return import.total;
+        }
         if matches!(
             self.change.action,
             Action::Insert | Action::UpdateEach { .. }
