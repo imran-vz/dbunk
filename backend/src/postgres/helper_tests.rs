@@ -270,11 +270,13 @@ async fn disposable_postgres_helpers() {
             .rows[0][0],
         "1"
     );
-    pg::execute_ddl(&db, "TRUNCATE helpers.copied")
+    pg::execute_ddl(&db, "TRUNCATE helpers.copied;
+        ALTER TABLE helpers.copied ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (START WITH 101);
+        ALTER TABLE helpers.copied ADD COLUMN doubled int GENERATED ALWAYS AS (id * 2) STORED")
         .await
         .unwrap();
     assert_eq!(copy().await.unwrap().rows_copied, 3);
-    let check=pg::run_query(&db,"SELECT count(*) FROM (SELECT * FROM helpers.items EXCEPT ALL SELECT * FROM helpers.copied) AS changed").await.unwrap();
+    let check=pg::run_query(&db,"SELECT count(*) FROM (SELECT *, id*2 FROM helpers.items EXCEPT ALL SELECT * FROM helpers.copied) AS changed").await.unwrap();
     assert_eq!(check.rows[0][0], "0");
     let StoredConnection::PostgreSQL(mut p) = db else {
         unreachable!()

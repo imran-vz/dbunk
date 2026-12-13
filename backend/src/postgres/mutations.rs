@@ -89,14 +89,24 @@ pub(crate) fn batch_limit(width: usize) -> Result<usize, String> {
     Ok((60_000 / width).min(500))
 }
 
-fn build_bulk_insert(schema: &str, table: &str, columns: &[String], row_count: usize) -> String {
+fn build_bulk_insert(
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    row_count: usize,
+    override_identity: bool,
+) -> String {
     let qualified = format!("{}.{}", quote_double(schema), quote_double(table));
     let column_list = columns
         .iter()
         .map(|column| quote_double(column))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut sql = format!("INSERT INTO {qualified} ({column_list}) VALUES ");
+    let mut sql = format!("INSERT INTO {qualified} ({column_list})");
+    if override_identity {
+        sql.push_str(" OVERRIDING SYSTEM VALUE");
+    }
+    sql.push_str(" VALUES ");
     for row in 0..row_count {
         if row != 0 {
             sql.push_str(", ");
@@ -120,11 +130,12 @@ pub(crate) async fn insert_batch(
     table: &str,
     columns: &[String],
     rows: &[Vec<Option<String>>],
+    override_identity: bool,
 ) -> Result<u64, String> {
     if rows.iter().any(|row| row.len() != columns.len()) {
         return Err("Row width does not match the mapped columns".to_owned());
     }
-    let sql = build_bulk_insert(schema, table, columns, rows.len());
+    let sql = build_bulk_insert(schema, table, columns, rows.len(), override_identity);
     // PostgreSQL infers each parameter's destination type from INSERT.
     // Bind text directly without interpolating catalog type names in SQL.
     let values = rows.iter().flatten().map(TextParameter).collect::<Vec<_>>();
@@ -302,7 +313,7 @@ pub async fn import_rows(
     let start = Instant::now();
     let mut rows_affected = 0;
     for chunk in rows.chunks(batch_limit(columns.len())?) {
-        rows_affected += insert_batch(&tx, schema, table, columns, chunk).await?;
+        rows_affected += insert_batch(&tx, schema, table, columns, chunk, false).await?;
     }
     commit(tx).await?;
     conn.close().await;
@@ -434,7 +445,7 @@ mod tests {
     fn wide_imports_fit_the_bind_limit_and_keep_row_order() {
         assert!(batch_limit(0).is_err());
         assert!(batch_limit(1_600).unwrap() * 1_600 <= 65_535);
-        let sql = build_bulk_insert("public", "order", &["id".into(), "a\"b".into()], 2);
+        let sql = build_bulk_insert("public", "order", &["id".into(), "a\"b".into()], 2, false);
         assert_eq!(
             sql,
             r#"INSERT INTO "public"."order" ("id", "a""b") VALUES ($1, $2), ($3, $4)"#

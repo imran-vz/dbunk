@@ -8,10 +8,56 @@ use crate::StoredConnection;
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
 
+/// A request may read metadata, check rows and issue a batch in sequence.
+/// ClickHouse can still own the previous query_id after the final packet.
+pub(crate) struct RequestId {
+    logical: String,
+    statement: std::sync::Mutex<Statement>,
+}
+
+enum Statement {
+    Pending,
+    Active(String),
+    Stopped,
+}
+
+impl RequestId {
+    #[cfg(any(test, feature = "isolated-profile"))]
+    pub(crate) fn new(logical: &str) -> Self {
+        Self {
+            logical: logical.to_owned(),
+            statement: std::sync::Mutex::new(Statement::Pending),
+        }
+    }
+
+    fn begin(&self, user: bool) -> Result<String, Error> {
+        let mut state = self
+            .statement
+            .lock()
+            .map_err(|_| Error::refused("ClickHouse request unavailable"))?;
+        let id = match &*state {
+            Statement::Stopped => return Err(Error::refused("ClickHouse request cancelled")),
+            Statement::Pending if user => self.logical.clone(),
+            _ => uuid::Uuid::new_v4().to_string(),
+        };
+        *state = Statement::Active(id.clone());
+        Ok(id)
+    }
+
+    #[cfg(any(test, feature = "isolated-profile"))]
+    pub(crate) fn stop(&self) -> Option<String> {
+        match std::mem::replace(&mut *self.statement.lock().ok()?, Statement::Stopped) {
+            Statement::Active(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 /// The wire decoders keep their column metadata across flushes and move
 /// only complete rows out. Reaching a local limit is never successful EOF.
 pub(super) enum Output {
     Grid,
+    Copy(tokio::sync::mpsc::Sender<Vec<Option<String>>>),
     #[cfg(feature = "isolated-profile")]
     Table(crate::backend::table_stream::Sink),
     #[cfg(feature = "isolated-profile")]
@@ -32,6 +78,14 @@ impl Output {
                 Kind::Protocol,
                 "ClickHouse export block exceeds the size limit",
             ));
+        }
+        if let Self::Copy(tx) = self {
+            for row in std::mem::take(&mut rows.rows) {
+                tx.send(row)
+                    .await
+                    .map_err(|_| Error::refused("Copy destination closed"))?;
+            }
+            return Ok(());
         }
         #[cfg(feature = "isolated-profile")]
         {
@@ -151,7 +205,7 @@ impl Driver {
     pub(crate) async fn run(
         &self,
         sql: &str,
-        id: Option<&str>,
+        id: Option<&RequestId>,
         limits: Limits,
         user: bool,
     ) -> Result<ClickHouseRows, Error> {
@@ -159,11 +213,33 @@ impl Driver {
             .await
     }
 
+    /// A single, backpressured read for compatibility transfers. A closed
+    /// channel is not success until the server has finished the query.
+    pub(crate) async fn copy_rows(
+        &self,
+        sql: &str,
+        tx: tokio::sync::mpsc::Sender<Vec<Option<String>>>,
+    ) -> Result<(), String> {
+        let limits = Limits {
+            max_rows: 1_000_000,
+            max_bytes: 64 * 1024 * 1024,
+            timeout: self.query_timeout(Duration::from_secs(300)),
+        };
+        let result = self
+            .run_with_output(sql, None, limits, false, Output::Copy(tx))
+            .await
+            .map_err(|e| e.message)?;
+        if result.columns.is_empty() || result.truncated.is_some() {
+            return Err("Incomplete ClickHouse copy response".into());
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "isolated-profile")]
     pub(crate) async fn export(
         &self,
         sql: &str,
-        id: &str,
+        id: &RequestId,
         limits: Limits,
         sink: crate::backend::table_stream::Sink,
     ) -> Result<(), Error> {
@@ -175,7 +251,7 @@ impl Driver {
     async fn run_with_output(
         &self,
         sql: &str,
-        id: Option<&str>,
+        id: Option<&RequestId>,
         limits: Limits,
         user: bool,
         mut output: Output,
@@ -189,7 +265,10 @@ impl Driver {
             ));
         }
         let run = async {
-            let rows = self.perform(sql, id, limits, user, &mut output).await?;
+            let statement = id.map(|request| request.begin(user)).transpose()?;
+            let rows = self
+                .perform(sql, statement.as_deref(), limits, user, &mut output)
+                .await?;
             #[cfg(feature = "isolated-profile")]
             match output {
                 Output::Table(_) => {
@@ -199,7 +278,7 @@ impl Driver {
                     ))
                 }
                 Output::Rows(writer) => writer.finish().await.map_err(Error::refused)?,
-                Output::Grid => (),
+                Output::Grid | Output::Copy(_) => (),
             }
             Ok::<_, Error>(rows)
         };
@@ -311,4 +390,15 @@ impl Driver {
             log::debug!("ClickHouse cancellation failed: {:?}", error.kind);
         }
     }
+}
+
+#[test]
+fn stop_targets_the_current_statement_and_prevents_further_dispatch() {
+    let request = RequestId::new("browse");
+    let metadata = request.begin(false).unwrap();
+    let data = request.begin(false).unwrap();
+    assert_ne!(metadata, data);
+    assert_eq!(request.stop(), Some(data));
+    assert_eq!(request.stop(), None);
+    assert!(request.begin(false).is_err());
 }

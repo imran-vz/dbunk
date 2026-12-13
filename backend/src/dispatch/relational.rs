@@ -21,11 +21,10 @@ use sqlx::{Any, AnyConnection, Column, Connection, Executor, Row};
 use super::{introspect, seed};
 use crate::{
     bytes_to_hex, clickhouse, postgres, CellEdit, CellEditKeyValue, ColumnInfo,
-    CommitCellEditsResult, ConnectResult, CopyTableResult, DatabaseEngine, DatabaseOverviewStats,
-    DeleteRowsResult, ExecuteDdlResult, ExportDdlResult, ImportRowsResult, InsertRowResult,
-    MutationStatus, PgAdminSnapshot, PgBackendActionResult, QueryResult, RelationInfo,
-    SchemaExplorer, SchemaRelationships, ServerDetails, StoredConnection, StructureCapabilities,
-    TableStructure,
+    CommitCellEditsResult, ConnectResult, DatabaseEngine, DatabaseOverviewStats, DeleteRowsResult,
+    ExecuteDdlResult, ExportDdlResult, ImportRowsResult, InsertRowResult, MutationStatus,
+    PgAdminSnapshot, PgBackendActionResult, QueryResult, RelationInfo, SchemaExplorer,
+    SchemaRelationships, ServerDetails, StoredConnection, StructureCapabilities, TableStructure,
 };
 
 // ---------------------------------------------------------------------------
@@ -127,6 +126,9 @@ static SQLX_DRIVER_INIT: Once = Once::new();
 /// init cost; also called defensively from every sqlx-Any code path.
 pub(crate) fn ensure_sqlx_drivers() {
     SQLX_DRIVER_INIT.call_once(|| {
+        // Standalone library callers do not necessarily construct Backend.
+        // Both ring and AWS-LC can be linked, so rustls cannot infer a default.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         sqlx::any::install_default_drivers();
     });
 }
@@ -494,7 +496,6 @@ async fn fetch_column(
         .await?
         .into_iter()
         .filter_map(|row| row.into_iter().next())
-        .filter(|value| value != "NULL")
         .collect())
 }
 
@@ -505,9 +506,24 @@ pub(super) async fn sqlx_connect(connection: &StoredConnection) -> Result<AnyCon
     ensure_sqlx_drivers();
     let dsn = sqlx_dsn(connection)?;
     let options = AnyConnectOptions::from_str(&dsn).map_err(|error| error.to_string())?;
-    let mut conn = AnyConnection::connect_with(&options)
-        .await
-        .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))?;
+    let open = async {
+        let mut conn = AnyConnection::connect_with(&options)
+            .await
+            .map_err(|error| friendly_sqlx_error(error, connection.host(), connection.port()))?;
+        if let StoredConnection::MySQL(mysql) = connection {
+            super::transport::configure_mysql_compat(&mut conn, mysql).await?;
+        }
+        Ok::<_, String>(conn)
+    };
+    let mut conn = match connection {
+        StoredConnection::MySQL(mysql) => {
+            let ms = mysql.options.mysql_connect_timeout_ms.unwrap_or(10_000);
+            tokio::time::timeout(std::time::Duration::from_millis(ms.into()), open)
+                .await
+                .map_err(|_| "MySQL connection timed out")??
+        }
+        _ => open.await?,
+    };
     if let StoredConnection::SQLite(sqlite) = connection {
         // SQLx Any only exposes SQLite options supported by its URL parser.
         // Apply explicit overrides before the first statement on each socket.
@@ -590,12 +606,6 @@ async fn run_sqlx_any(connection: &StoredConnection, query: &str) -> Result<Quer
 async fn fetch_schema_explorer_sqlx(
     connection: &StoredConnection,
 ) -> Result<Vec<SchemaExplorer>, String> {
-    if connection.engine() == DatabaseEngine::PostgreSQL {
-        return Err(
-            "PostgreSQL is unsupported by the legacy schema explorer; use load_pg_object_catalog"
-                .to_string(),
-        );
-    }
     let mut conn = sqlx_connect(connection).await?;
 
     match connection.engine() {
@@ -649,7 +659,7 @@ async fn fetch_schema_explorer_sqlx(
                     .get(1)
                     .map(|value| value.to_lowercase())
                     .unwrap_or_default();
-                if name.is_empty() || name == "NULL" {
+                if name.is_empty() {
                     continue;
                 }
                 if kind == "view" {
@@ -806,7 +816,8 @@ pub async fn load_schema_explorer(
 ) -> Result<Vec<SchemaExplorer>, String> {
     match connection.engine() {
         DatabaseEngine::ClickHouse => clickhouse::fetch_schema_explorer(connection).await,
-        DatabaseEngine::PostgreSQL | DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
+        DatabaseEngine::PostgreSQL => postgres::objects::explorer(connection).await,
+        DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             fetch_schema_explorer_sqlx(connection).await
         }
         DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
@@ -829,8 +840,7 @@ pub async fn fetch_table_structure(
         }
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
             // Catalog introspection (columns, PK, FKs, indexes) — needed
-            // by constraint-aware Table Seeding. Row-mutation
-            // capabilities stay off; see `introspect::assemble`. Falls
+            // by constraint-aware Table Seeding. Falls
             // back to the columns-only probe when the catalog is
             // unreadable (restricted grants, an unusual server build)
             // so the grid still renders.
@@ -1079,10 +1089,9 @@ pub async fn commit_cell_edits(
         DatabaseEngine::ClickHouse => {
             clickhouse::commit_cell_edits(connection, schema, table, edits).await
         }
-        DatabaseEngine::MySQL | DatabaseEngine::SQLite => Err(not_implemented_yet(
-            &connection.engine(),
-            "Cell edit commit",
-        )),
+        DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
+            super::row_writes::commit_cell_edits(connection, schema, table, edits).await
+        }
         DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
             unreachable!("BUG: non-SQLx engine reached relational dispatch")
         }
@@ -1101,7 +1110,7 @@ pub async fn insert_row(
             clickhouse::insert_row(connection, schema, table, values).await
         }
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
-            Err(not_implemented_yet(&connection.engine(), "Row insert"))
+            super::row_writes::insert_row(connection, schema, table, values).await
         }
         DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
             unreachable!("BUG: non-SQLx engine reached relational dispatch")
@@ -1190,7 +1199,16 @@ pub async fn import_rows(
         DatabaseEngine::PostgreSQL => {
             postgres::import_rows(connection, schema, table, columns, rows).await
         }
-        DatabaseEngine::MySQL | DatabaseEngine::SQLite | DatabaseEngine::ClickHouse => {
+        DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
+            super::row_writes::import_rows(connection, schema, table, columns, rows).await
+        }
+        DatabaseEngine::ClickHouse => {
+            if connection.policy().read_only {
+                return Err("This connection is read-only".into());
+            }
+            if columns.is_empty() || rows.iter().any(|row| row.len() != columns.len()) {
+                return Err("Row width does not match the mapped columns".into());
+            }
             let start = Instant::now();
             let mut rows_affected = 0;
             for row in rows {
@@ -1203,7 +1221,7 @@ pub async fn import_rows(
                     })
                     .collect::<Vec<_>>();
                 rows_affected += insert_row(connection, schema, table, &values)
-                    .await?
+                    .await.map_err(|e|format!("{rows_affected} inserts confirmed in this batch. Check ClickHouse before retrying. {e}"))?
                     .rows_affected;
             }
             Ok(ImportRowsResult {
@@ -1215,91 +1233,6 @@ pub async fn import_rows(
             unreachable!("BUG: non-SQLx engine reached relational dispatch")
         }
     }
-}
-
-pub async fn copy_table_rows(
-    source: &StoredConnection,
-    destination: &StoredConnection,
-    source_schema: &str,
-    source_table: &str,
-    destination_schema: &str,
-    destination_table: &str,
-    page_size: u32,
-) -> Result<CopyTableResult, String> {
-    let start = Instant::now();
-    let source_qualified =
-        crate::qualified_table_name(&source.engine(), source_schema, source_table);
-    let destination_structure =
-        fetch_table_structure(destination, destination_schema, destination_table).await?;
-    let source_structure = fetch_table_structure(source, source_schema, source_table)
-        .await
-        .ok();
-    let columns = destination_structure
-        .columns
-        .iter()
-        .map(|column| column.name.clone())
-        .collect::<Vec<_>>();
-    let select_columns = columns
-        .iter()
-        .map(|column| match source.engine() {
-            DatabaseEngine::PostgreSQL | DatabaseEngine::SQLite => crate::quote_double(column),
-            DatabaseEngine::MySQL | DatabaseEngine::ClickHouse => crate::quote_backtick(column),
-            DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
-                unreachable!("BUG: non-SQLx engine reached relational dispatch")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let page_size = page_size.clamp(1, 1000);
-    let mut offset = 0_u64;
-    let mut rows_copied = 0_u64;
-    loop {
-        let sql = build_paged_select_query(
-            &source.engine(),
-            &select_columns,
-            &source_qualified,
-            page_size,
-            offset,
-            source_structure.as_ref(),
-        );
-        let result = run_query(source, &sql).await?;
-        if result.rows.is_empty() {
-            break;
-        }
-        let rows = result
-            .rows
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|value| {
-                        if value == "NULL" {
-                            None
-                        } else {
-                            Some(value.clone())
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        rows_copied += import_rows(
-            destination,
-            destination_schema,
-            destination_table,
-            &columns,
-            &rows,
-            false,
-        )
-        .await?
-        .rows_affected;
-        if result.rows.len() < page_size as usize {
-            break;
-        }
-        offset += page_size as u64;
-    }
-    Ok(CopyTableResult {
-        runtime_ms: start.elapsed().as_millis() as u64,
-        rows_copied,
-    })
 }
 
 pub async fn delete_rows(
@@ -1314,7 +1247,7 @@ pub async fn delete_rows(
             clickhouse::delete_rows(connection, schema, table, rows).await
         }
         DatabaseEngine::MySQL | DatabaseEngine::SQLite => {
-            Err(not_implemented_yet(&connection.engine(), "Row delete"))
+            super::row_writes::delete_rows(connection, schema, table, rows).await
         }
         DatabaseEngine::Redis | DatabaseEngine::SqlServer | DatabaseEngine::Cassandra => {
             unreachable!("BUG: non-SQLx engine reached relational dispatch")

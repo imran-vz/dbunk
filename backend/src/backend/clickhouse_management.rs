@@ -97,11 +97,12 @@ impl ClickHouseSession {
     ) -> Result<ClickHouseRows, ClickHouseError> {
         let driver = self.admit()?;
         let running = Running::new(&self.0, query_id)?;
+        let wire = running.wire.clone();
         running
             .wait(bounded::run(
                 driver,
                 view.sql(),
-                Some(query_id),
+                Some(&wire),
                 Limits {
                     max_rows: 5000,
                     max_bytes: 8 * 1024 * 1024,

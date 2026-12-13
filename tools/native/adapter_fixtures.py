@@ -1,6 +1,7 @@
 """Check native adapters against new, short-lived loopback containers only.
 
-Build backend's adapter_probe example with isolated-profile first.
+Build backend's adapter_probe example with isolated-profile first, or use
+--relational-helpers to build and run the dedicated helper tests.
 SQL Server requires --accept-sql-server-eula. No existing server or volume is reused.
 """
 
@@ -8,6 +9,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -174,6 +176,63 @@ def cert(directory):
         )
 
 
+def relational_tests():
+    # Build before the temporary credentials exist. Only the test process
+    # receives them, and it can only connect to a random loopback port.
+    build = subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--manifest-path",
+            str(ROOT / "backend/Cargo.toml"),
+            "--lib",
+            "--features",
+            "isolated-profile",
+            "--no-run",
+            "--message-format=json-render-diagnostics",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    for line in build.stdout.splitlines():
+        artifact = json.loads(line)
+        if (
+            artifact.get("executable")
+            and artifact["target"]["name"] == "dbunk_lib"
+            and artifact["profile"]["test"]
+        ):
+            return Path(artifact["executable"])
+    raise RuntimeError("Relational helper tests were not built")
+
+
+def run_helpers(binary, kind, port, env, secret):
+    if kind.startswith("postgres"):
+        test = "postgres::object_service::helper_tests::disposable_postgres_helpers"
+    elif kind.startswith("clickhouse"):
+        test = "dispatch::copy::tests::disposable_clickhouse_copy"
+    else:
+        test = "dispatch::copy::tests::disposable_mysql_helpers"
+    result = subprocess.run(
+        [binary, "--ignored", "--exact", test],
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("DBUNK_")},
+            **env,
+            "DBUNK_HELPER_PORT": str(port),
+        },
+        text=True,
+        capture_output=True,
+        timeout=90,
+    )
+    if result.returncode or "1 passed" not in result.stdout:
+        diagnostic = (result.stdout + result.stderr).replace(secret, "[redacted]")
+        raise RuntimeError(diagnostic[-1800:])
+    mode = "TLS" if "DBUNK_CA" in env else "plaintext"
+    if "DBUNK_CLIENT_CERT" in env:
+        mode += " with client certificate"
+    print(f"{kind} helpers ({mode}) PASS", flush=True)
+
+
 def run_probe(binary, probe, port, env, secret):
     # The alternate-host check needs a refused connection. Reserve
     # an unused loopback port without ever listening on it.
@@ -330,6 +389,8 @@ def run_isolated(kind, binary, sockets):
             ]
     elif kind.startswith("clickhouse"):
         variables = {"CLICKHOUSE_USER": "dbunk", "CLICKHOUSE_PASSWORD": secret}
+        if args.relational_helpers:
+            variables["CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"] = "1"
         cmd = ["--", "--max_server_memory_usage=1610612736"]
     elif kind == "sentinel":
         primary = reserved_port()
@@ -767,6 +828,16 @@ client_encryption_options:
                     "16383",
                 )
                 time.sleep(3)
+            if kind == "mysql-tls":
+                other = Path(tmp) / "untrusted"
+                other.mkdir()
+                cert(other)
+                env["DBUNK_OTHER_CA"] = str(other / "ca.crt")
+            if args.relational_helpers:
+                if kind.startswith("clickhouse"):
+                    env["DBUNK_TCP_PORT"] = str(mapped[1])
+                run_helpers(binary, kind, mapped[0], env, secret)
+                return
             for i, probe in enumerate(probes):
                 if probe == "mysql-route":
                     mysql_route(binary, mapped[0], env, secret)
@@ -861,8 +932,23 @@ if __name__ == "__main__":
         default=ROOT / "backend/target/debug/examples/adapter_probe",
     )
     parser.add_argument("--accept-sql-server-eula", action="store_true")
+    parser.add_argument(
+        "--relational-helpers",
+        action="store_true",
+        help="Run the relational helper tests instead of the application probes",
+    )
     parser.add_argument("fixtures", nargs="*")
     args = parser.parse_args()
+    if args.relational_helpers:
+        allowed = [
+            "postgres", "postgres-tls", "postgres-mtls",
+            "mysql", "mysql-tls", "mysql-mtls", "mariadb",
+            "clickhouse", "clickhouse-tls",
+        ]
+        args.fixtures = args.fixtures or allowed
+        if not set(args.fixtures) <= set(allowed):
+            parser.error("Choose a PostgreSQL, MySQL, MariaDB or ClickHouse server fixture with --relational-helpers")
+        args.binary = relational_tests()
     if not args.binary.is_file():
         parser.error("Build the adapter_probe example first")
     kinds = args.fixtures or [

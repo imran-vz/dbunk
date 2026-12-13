@@ -6,7 +6,7 @@
 mod grid;
 #[path = "clickhouse_management.rs"]
 mod management;
-use crate::clickhouse::driver::Driver;
+use crate::clickhouse::driver::{Driver, RequestId};
 pub use management::ManagementView;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,18 +65,26 @@ struct Session {
     /// Query ids of requests in flight. Whoever removes an id (the request
     /// finishing, being dropped, an explicit cancel, or close) decides
     /// whether a `KILL QUERY` is sent, so each id is killed at most once.
-    running: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    running: std::sync::Mutex<HashMap<String, ActiveRequest>>,
     /// `(database, table)` → `system.tables.sorting_key` (empty when none).
     sorting_keys: std::sync::Mutex<HashMap<(String, String), String>>,
 }
 
+struct ActiveRequest {
+    _signal: tokio::sync::oneshot::Sender<()>,
+    wire: Arc<RequestId>,
+}
+
 impl Session {
-    /// Removes `query_id` from the running set; true when it was there.
-    fn take_running(&self, query_id: &str) -> bool {
-        self.running
-            .lock()
-            .map(|mut running| running.remove(query_id).is_some())
-            .unwrap_or(false)
+    /// An aborted task may unwind after another task reuses its logical id.
+    fn take_running(&self, query_id: &str, owner: Option<&Arc<RequestId>>) -> Option<String> {
+        let mut running = self.running.lock().ok()?;
+        if let Some(owner) = owner {
+            if !Arc::ptr_eq(&running.get(query_id)?.wire, owner) {
+                return None;
+            }
+        }
+        running.remove(query_id)?.wire.stop()
     }
 
     /// Best-effort `KILL QUERY` on the session's runtime. The task holds the
@@ -96,6 +104,7 @@ impl Session {
 struct Running {
     session: Arc<Session>,
     query_id: String,
+    wire: Arc<RequestId>,
     settled: bool,
     cancelled: tokio::sync::oneshot::Receiver<()>,
 }
@@ -115,10 +124,18 @@ impl Running {
                 "ClickHouse query id is already in use",
             ));
         }
-        running.insert(query_id.to_owned(), signal);
+        let wire = Arc::new(RequestId::new(query_id));
+        running.insert(
+            query_id.to_owned(),
+            ActiveRequest {
+                _signal: signal,
+                wire: wire.clone(),
+            },
+        );
         Ok(Self {
             session: Arc::clone(session),
             query_id: query_id.to_owned(),
+            wire,
             settled: false,
             cancelled,
         })
@@ -141,16 +158,20 @@ impl Running {
 
     fn finish<T>(mut self, result: &Result<T, ClickHouseError>) {
         self.settled = true;
-        if self.session.take_running(&self.query_id) && may_still_run(result) {
-            self.session.spawn_kill(std::mem::take(&mut self.query_id));
+        if let Some(id) = self.session.take_running(&self.query_id, Some(&self.wire)) {
+            if may_still_run(result) {
+                self.session.spawn_kill(id);
+            }
         }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.settled && self.session.take_running(&self.query_id) {
-            self.session.spawn_kill(std::mem::take(&mut self.query_id));
+        if !self.settled {
+            if let Some(id) = self.session.take_running(&self.query_id, Some(&self.wire)) {
+                self.session.spawn_kill(id);
+            }
         }
     }
 }
@@ -635,6 +656,8 @@ impl ClickHouseSession {
         };
         let deadline = tokio::time::Instant::now() + connection.query_timeout(QUERY_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
+        let wire = running.wire.clone();
+        let query_id = wire.as_ref();
         let rows = running
             .wait(async {
                 let _guard = if changes_session {
@@ -666,8 +689,8 @@ impl ClickHouseSession {
     /// request; this never retries. An id that already settled, or was
     /// already killed, sends nothing.
     pub async fn cancel(&self, query_id: &str) {
-        if self.0.take_running(query_id) {
-            self.0.connection.kill(query_id).await;
+        if let Some(id) = self.0.take_running(query_id, None) {
+            self.0.connection.kill(&id).await;
         }
     }
 
@@ -691,6 +714,7 @@ impl ClickHouseSession {
         let deadline =
             tokio::time::Instant::now() + connection.query_timeout(Duration::from_secs(3600));
         let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
+        let id = running.wire.clone();
         running
             .wait(async {
                 let _guard = self
@@ -743,6 +767,8 @@ impl ClickHouseSession {
         let connection = self.admit()?;
         let deadline = tokio::time::Instant::now() + connection.browse_timeout(BROWSE_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
+        let wire = running.wire.clone();
+        let query_id = wire.as_ref();
         running
             .wait(async {
                 let _guard = self.0.grid.read(remaining(deadline)?).await?;
@@ -786,7 +812,7 @@ impl ClickHouseSession {
         connection: &Driver,
         database: &str,
         table: &str,
-        query_id: &str,
+        query_id: &RequestId,
         deadline: tokio::time::Instant,
     ) -> Result<String, ClickHouseError> {
         let key = (database.to_owned(), table.to_owned());
@@ -836,6 +862,8 @@ impl ClickHouseSession {
         let connection = self.admit()?;
         let deadline = tokio::time::Instant::now() + connection.browse_timeout(STRUCTURE_TIMEOUT);
         let running = Running::new(&self.0, query_id)?;
+        let wire = running.wire.clone();
+        let query_id = wire.as_ref();
         running
             .wait(async {
                 if database.is_empty() {
@@ -894,7 +922,12 @@ impl ClickHouseSession {
             .0
             .running
             .lock()
-            .map(|mut running| running.drain().map(|(id, _)| id).collect::<Vec<_>>())
+            .map(|mut running| {
+                running
+                    .drain()
+                    .filter_map(|(_, request)| request.wire.stop())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let connection = &self.0.connection;
         futures_util::future::join_all(running.iter().map(|query_id| connection.kill(query_id)))
@@ -912,7 +945,7 @@ async fn projection(
     connection: &Driver,
     database: &str,
     table: &str,
-    query_id: &str,
+    query_id: &RequestId,
     deadline: tokio::time::Instant,
 ) -> Result<String, ClickHouseError> {
     let hex = match connection.aggregate_output() {
@@ -1018,7 +1051,7 @@ fn browse_sql(
 async fn config_dictionary_structure(
     connection: &Driver,
     name: &str,
-    query_id: &str,
+    query_id: &RequestId,
     deadline: tokio::time::Instant,
 ) -> Result<ClickHouseStructure, ClickHouseError> {
     let described = bounded::run(

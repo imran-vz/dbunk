@@ -121,7 +121,7 @@ where
     while rows_generated < row_count {
         let batch_size = (row_count - rows_generated).min(chunk_size as u32);
         let rows = generate_rows_from(&plan, rows_generated, batch_size, &mut rng);
-        rows_inserted += insert_batch(&tx, schema, table, &columns, &rows).await?;
+        rows_inserted += insert_batch(&tx, schema, table, &columns, &rows, false).await?;
         rows_generated += batch_size;
         report_progress(u64::from(rows_generated));
     }

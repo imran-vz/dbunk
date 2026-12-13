@@ -26,9 +26,11 @@
 //! relational submodule (asserting Redis never reaches there) are
 //! invariant assertions, not wildcards.
 
+mod copy;
 pub(crate) mod introspect;
 pub(crate) mod keyvalue;
 pub(crate) mod relational;
+mod row_writes;
 pub(crate) mod seed;
 pub(crate) mod transport;
 
@@ -401,7 +403,7 @@ pub async fn copy_table_rows(
         destination.engine().storage_class(),
     ) {
         (StorageClass::Relational, StorageClass::Relational) => {
-            relational::copy_table_rows(
+            copy::copy_table_rows(
                 source,
                 destination,
                 source_schema,

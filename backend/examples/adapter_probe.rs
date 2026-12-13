@@ -873,6 +873,17 @@ async fn main() -> Result<(), String> {
             return Err("Wrong TLS identity did not produce a failed connection".into());
         }
     }
+    if kind == "mysql-verified" {
+        let mut untrusted = form.clone();
+        untrusted["options"]["caPath"] = json!(env::var("DBUNK_OTHER_CA").unwrap());
+        let untrusted = serde_json::from_value(untrusted).map_err(|e| e.to_string())?;
+        let rejected = backend
+            .test_engine_with_credentials(None, untrusted, secret.clone(), String::new())
+            .await;
+        if !matches!(rejected, Ok(DevelopmentConnectionTest::Failed { .. })) {
+            return Err("MySQL accepted a certificate from an untrusted issuer".into());
+        }
+    }
     if matches!(kind.as_str(), "postgres-tls" | "postgres-direct") {
         let mut incompatible = form.clone();
         incompatible["driverOptions"]["sslMinProtocolVersion"] = json!("TLSv1.2");
@@ -1174,6 +1185,33 @@ async fn main() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let mysql_shape = |table: &str| session.structure("dbunk".into(), table.to_owned());
             if matches!(kind.as_str(), "mysql-verified" | "mariadb") {
+                for statement in [
+                    "CREATE TABLE hidden_columns (id INT NOT NULL DEFAULT 7 INVISIBLE PRIMARY KEY, label VARCHAR(20), `extra``flag` VARBINARY(5) INVISIBLE) ENGINE=InnoDB",
+                    "INSERT INTO hidden_columns (id,label,`extra``flag`) VALUES (42,'NULL',X'00FF')",
+                ] {
+                    session.query(statement.into(),Some("dbunk".into()),true,session.request_id()).await.map_err(|e|e.to_string())?;
+                }
+                let (sink, mut receiver) =
+                    table_stream::channel(result_files::Cancellation::default());
+                session
+                    .export_table(
+                        session.request_id(),
+                        "dbunk".into(),
+                        "hidden_columns".into(),
+                        sink,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let batch = receiver.recv().await.ok_or("Missing invisible columns")?;
+                assert_eq!(batch.columns, ["id", "label", "extra`flag"]);
+                assert_eq!(
+                    batch.rows[0],
+                    [
+                        Some("42".into()),
+                        Some("NULL".into()),
+                        Some("0x00ff".into())
+                    ]
+                );
                 session.query("CREATE TABLE literal_names (`NULL` VARCHAR(10) DEFAULT 'NULL', missing VARCHAR(10))".into(),Some("dbunk".into()),true,session.request_id()).await.map_err(|e| e.to_string())?;
                 let shape = mysql_shape("literal_names")
                     .await
@@ -1723,6 +1761,33 @@ async fn main() -> Result<(), String> {
                 .await
                 .map_err(|e| e.message)?;
             exercise_grid(Grid::ClickHouse(&session), "default", &table).await?;
+            let null_table = format!("nulls_{table}");
+            let create = format!("CREATE TABLE default.{null_table} ENGINE=MergeTree ORDER BY id AS SELECT number AS id, multiIf(number=0,NULL,number=1,'NULL',number=2,'ᴺᵁᴸᴸ','') AS note, toUInt256('115792089237316195423570985008687907853269984665640564039457584007913129639935') AS wide, CAST('12345678901234567890123456789.123456789','Decimal(38,9)') AS exact, inf AS nonfinite FROM numbers(4)");
+            session
+                .query(&create, true, &id())
+                .await
+                .map_err(|e| e.message)?;
+            let (sink, mut reader) = table_stream::channel(result_files::Cancellation::default());
+            session.export_table("default", &null_table, sink).await?;
+            let mut data = reader
+                .recv()
+                .await
+                .ok_or("Missing ClickHouse NULL fixture")?;
+            data.rows.sort_by(|a, b| a[0].cmp(&b[0]));
+            assert_eq!(data.rows.len(), 4);
+            for (row, note) in data
+                .rows
+                .iter()
+                .zip([None, Some("NULL"), Some("ᴺᵁᴸᴸ"), Some("")])
+            {
+                assert_eq!(row[1].as_deref(), note);
+                assert_eq!(row[2].as_deref(),Some("115792089237316195423570985008687907853269984665640564039457584007913129639935"));
+                assert_eq!(
+                    row[3].as_deref(),
+                    Some("12345678901234567890123456789.123456789")
+                );
+                assert_eq!(row[4].as_deref(), Some("inf"));
+            }
             let states_table = format!("states_{table}");
             let create=format!("CREATE TABLE default.{states_table} ENGINE = MergeTree ORDER BY id AS SELECT toUInt8(42) AS id, sumState(number) AS `net total`, topKState(1)(toUInt32(7)) AS popular FROM numbers(4)");
             session

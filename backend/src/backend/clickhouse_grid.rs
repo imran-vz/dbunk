@@ -228,7 +228,7 @@ impl ClickHouseSession {
     async fn grid_read(
         &self,
         sql: &str,
-        id: &str,
+        id: &RequestId,
         deadline: Instant,
         rows: usize,
     ) -> Result<ClickHouseRows, ClickHouseError> {
@@ -254,7 +254,7 @@ impl ClickHouseSession {
     async fn grid_plan(
         &self,
         change: &Change,
-        id: &str,
+        id: &RequestId,
         deadline: Instant,
     ) -> Result<Plan, ClickHouseError> {
         let meta = self
@@ -282,6 +282,7 @@ impl ClickHouseSession {
         let deadline = Instant::now() + self.0.connection.browse_timeout(BROWSE_TIMEOUT);
         let id = Uuid::new_v4().to_string();
         let running = Running::new(&self.0, &id).map_err(|e| e.message)?;
+        let id = running.wire.clone();
         running
             .wait(async {
                 let _guard = self.0.grid.read(remaining(deadline)?).await?;
@@ -298,6 +299,7 @@ impl ClickHouseSession {
         self.admit().map_err(|e| e.message)?;
         let deadline = Instant::now() + self.0.connection.query_timeout(QUERY_TIMEOUT);
         let running = Running::new(&self.0, id).map_err(|e| e.message)?;
+        let id = running.wire.clone();
         let mut dispatched = false;
         let mut applied = 0;
         let total = review.count();
@@ -307,7 +309,7 @@ impl ClickHouseSession {
                 if !review.matches(self.data_epoch()) {
                     return Err(ClickHouseError::refused(STALE));
                 }
-                let plan = self.grid_plan(review.change(), id, deadline).await?;
+                let plan = self.grid_plan(review.change(), &id, deadline).await?;
                 if review.schema() != plan.schema || review.statements() != plan.statements {
                     return Err(ClickHouseError::refused(STALE));
                 }
@@ -322,7 +324,7 @@ impl ClickHouseSession {
                         timeout: remaining(deadline)?,
                     };
                     dispatched = true;
-                    let rows = bounded::run(driver, sql, Some(id), limits).await?;
+                    let rows = bounded::run(driver, sql, Some(&id), limits).await?;
                     if rows.truncated.is_some()
                         || !rows.rows.is_empty()
                         || !rows.columns.is_empty()

@@ -66,6 +66,12 @@ Schema probes check index and constraint previews against disposable catalogs. P
 
 The `postgres-debug` case downloads the PostgreSQL 18 debugger package inside a disposable Debian container. Two sessions test listening, hitting a breakpoint, inspecting source and variables, stepping and completing the target. For a relocatable extension the fixture uses a quoted schema name and a decoy public function. It checks that a conflicting temporary relation cannot shadow debugger types, that the search path is restored and that a moved extension invalidates the listener. It does not install extensions on the host. The SQLite fixture compiles a small local extension using `cc` and loads it by digest on plain and encrypted connections.
 
+### Relational helper checks
+
+With permission to create disposable databases, run `python3 tools/native/adapter_fixtures.py --relational-helpers`. This builds the Rust test executable and runs the PostgreSQL, MySQL, MariaDB and ClickHouse helper tests. Append names such as `postgres-mtls mysql-tls` for a narrower run.
+
+PostgreSQL checks direct TLS with SCRAM channel binding, schema snapshots, DDL round trips, a composite foreign key, trigger and policy metadata, seeding, typed writes and COPY. The table copy preserves explicit identity values, lets PostgreSQL compute generated columns and leaves the destination sequence unchanged. MySQL checks strict mode, InnoDB, no-op updates and refusal of ambiguous identities. A duplicate on a later page must roll back all earlier pages for transactional destinations. ClickHouse copies 10,002 rows to SQLite over HTTP and native TCP using a read-only account with SELECT access to the fixture table. The checks count literal NULL strings, SQL nulls and Unicode values separately. The normal SQLite tests cover the same rollback and distinguish text, binary and numeric values in encrypted table pins.
+
 ### Transport and authentication fixtures
 
 The MySQL probe checks the server-reported TLS 1.2 version on a connection capped at 1.2. Redis and SQL Server 2022 reject TLS 1.3-only clients on their 1.2-only fixtures, including the SQL Server Java helper. ClickHouse HTTPS and native TCP use a TLS 1.3 minimum. Direct Cassandra connections use a TLS 1.2 ceiling. The bundle fixture accepts only TLS 1.2 connections at both the metadata and proxy endpoints after negotiation, with both versions enabled on the server.

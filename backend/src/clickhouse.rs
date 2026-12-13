@@ -291,7 +291,7 @@ const STRUCTURE_MAX_BYTES: usize = 16 * 1024 * 1024;
 async fn structure_read(
     connection: &Driver,
     sql: &str,
-    query_id: Option<&str>,
+    query_id: Option<&driver::RequestId>,
     deadline: tokio::time::Instant,
 ) -> Result<QueryResult, bounded::ClickHouseError> {
     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -339,7 +339,7 @@ pub(crate) async fn fetch_table_structure_bounded(
     connection: &Driver,
     schema: &str,
     table: &str,
-    query_id: Option<&str>,
+    query_id: Option<&driver::RequestId>,
     deadline: tokio::time::Instant,
 ) -> Result<TableStructure, bounded::ClickHouseError> {
     let escaped_schema = escape(schema);
@@ -526,7 +526,7 @@ async fn fetch_constraints(
     connection: &Driver,
     escaped_schema: &str,
     escaped_table: &str,
-    query_id: Option<&str>,
+    query_id: Option<&driver::RequestId>,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<ConstraintInfo>, bounded::ClickHouseError> {
     // `system.tables` exposes a `constraints` Map(String, String) on

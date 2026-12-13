@@ -5,9 +5,9 @@
 //! JSON array per line, and stop reading at a row cap, a byte cap or a
 //! deadline. Stopping drops the HTTP connection; nothing is retried.
 //!
-//! No server setting is sent besides the output format and an optional
-//! `query_id`, so a server profile with `readonly=1` (which forbids changing
-//! settings over HTTP) still works. Bounds are enforced by this client.
+//! Generated exports use escaped TSV with a leading NULL on each row.
+//! This preserves non-finite numbers without forcing a format setting
+//! on read-only accounts. Limits are enforced by this client.
 
 mod fields;
 
@@ -117,7 +117,7 @@ fn transport(error: reqwest::Error) -> ClickHouseError {
 pub(crate) async fn run(
     driver: &super::driver::Driver,
     query: &str,
-    query_id: Option<&str>,
+    query_id: Option<&super::driver::RequestId>,
     limits: Limits,
 ) -> Result<ClickHouseRows, ClickHouseError> {
     driver.run(query, query_id, limits, false).await
@@ -197,8 +197,13 @@ pub(super) async fn http(
         .map_err(ClickHouseError::refused)?
         .timeout(limits.timeout.saturating_sub(started.elapsed()));
     let sql = if output.streaming() {
-        // Avoid parsing Decimal and Int256 through a JSON floating point number.
-        format!("{query} FORMAT JSONCompactStringsEachRowWithNamesAndTypes")
+        // Only driver-generated SELECTs reach this path. The leading NULL
+        // validates the server's null marker and detects late error lines,
+        // including in a single text column.
+        let select = query
+            .strip_prefix("SELECT ")
+            .ok_or_else(|| ClickHouseError::refused("Invalid ClickHouse export statement"))?;
+        format!("SELECT NULL, {select} FORMAT TabSeparatedWithNamesAndTypes")
     } else {
         query.to_owned()
     };
@@ -250,6 +255,7 @@ pub(super) async fn http(
         ));
     }
     let mut reader = RowReader::new(limits);
+    reader.transfer = output.streaming();
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
         if output.streaming() {
             for piece in chunk.chunks(16 * 1024) {
@@ -303,7 +309,7 @@ pub(crate) enum Flow {
     Stop,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Names,
     Types,
@@ -317,6 +323,7 @@ enum Stage {
 pub(crate) struct RowReader {
     limits: Limits,
     stage: Stage,
+    transfer: bool,
     pending: Vec<u8>,
     /// Bytes of `pending` already known to hold no newline, so a long line
     /// split across many chunks is scanned once, not once per chunk.
@@ -333,6 +340,7 @@ impl RowReader {
         Self {
             limits,
             stage: Stage::Names,
+            transfer: false,
             pending: Vec::new(),
             scanned: 0,
             consumed: 0,
@@ -389,6 +397,10 @@ impl RowReader {
     }
 
     fn line(&mut self, raw: &[u8]) -> Result<Flow, ClickHouseError> {
+        if self.transfer {
+            let values = fields::transfer(raw, self.stage, &self.result.columns)?;
+            return self.values(values);
+        }
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.iter().all(u8::is_ascii_whitespace) && self.stage != Stage::Text {
             return Ok(Flow::Continue);
@@ -421,6 +433,10 @@ impl RowReader {
                 )),
             };
         };
+        self.values(values)
+    }
+
+    fn values(&mut self, values: Vec<Option<String>>) -> Result<Flow, ClickHouseError> {
         if values.len() > fields::MAX_WIDTH
             || (self.stage != Stage::Names && values.len() != self.result.columns.len())
         {
@@ -489,6 +505,32 @@ mod tests {
             }
         }
         reader.finish()
+    }
+
+    #[test]
+    fn transfer_preserves_escaped_text_null_and_nested_fields_across_chunks() {
+        let mut reader = RowReader::new(limits(8, 4096));
+        reader.transfer = true;
+        let wire = b"NULL\ta\\tb\tb\tc\nNullable(Nothing)\tNullable(String)\tString\tArray(String)\n\\N\t\\N\t\t['a\\tb']\n\\N\t\\\\N\t\\'\\n\\t\\0\t[]\n";
+        for piece in wire.chunks(3) {
+            reader.push(piece).unwrap();
+        }
+        assert_eq!(reader.result.columns[0].name, "a\tb");
+        assert_eq!(
+            reader.result.rows[0],
+            [None, Some("".into()), Some("['a\\tb']".into())]
+        );
+        assert_eq!(
+            reader.result.rows[1],
+            [
+                Some("\\N".into()),
+                Some("'\n\t\0".into()),
+                Some("[]".into())
+            ]
+        );
+        assert!(reader
+            .push(b"Code: 99. DB::Exception: lost connection\n")
+            .is_err());
     }
 
     #[test]
