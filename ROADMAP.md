@@ -13,7 +13,7 @@ All six network engines support TLS version bounds. Connection options include P
 Connection import recognizes hosted providers by host name and applies their session endpoint and TLS defaults. A project folder scan adds every database found in `.env` files. See [Hosted providers](docs/CONNECTIONS.md#hosted-providers). Queued:
 
 - Provider tunnels beside SSH: Fly proxy first, then Cloud SQL proxy and AWS SSM. Fly `fly.toml` detection in the folder scan depends on this.
-- Bundled root certificates for providers that sign with their own authority (Supabase, AWS RDS, DigitalOcean, Aiven), so their default can be Verify full.
+- Bundled provider roots cover PostgreSQL on Supabase and AWS RDS. Queued: the same roots for MySQL and SQL Server on RDS, the GovCloud and China bundles, and a check of a direct Supabase host so its default can be Verify full. DigitalOcean, Aiven and Cloud SQL sign per cluster or project, so their roots cannot ship. Refresh procedure: `backend/src/postgres/tls/roots/README.md`.
 - A provider gallery on the new connection page.
 - Account connect (provider API keys that list projects and branches) is deferred. It would be the first import path that signs in.
 - Turso (libSQL) and Cloudflare D1 need new adapters. CockroachDB and YugabyteDB need a catalog compatibility pass.

@@ -76,7 +76,9 @@ pub(crate) fn material(tls: &ResolvedTls) -> Result<Material, TlsMaterialError> 
             })
         }
     };
-    let roots = if tls.mode.verifies_chain() {
+    let roots = if let Some(bundled) = tls.bundled() {
+        Some(bundled.store())
+    } else if tls.mode.verifies_chain() {
         let mut roots = RootCertStore::clone(&native_roots().store);
         if let Some(path) = &tls.root_cert_path {
             for certificate in parse_certs(path, &read_regular(path)?)? {

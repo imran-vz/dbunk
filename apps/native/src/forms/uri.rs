@@ -479,7 +479,7 @@ impl Form {
             && !self.toggles.pg_gss_encryption
             && recognized.route != Route::Private
         {
-            self.tls = stricter(self.tls, recognized.provider.default_tls());
+            self.tls = stricter(self.tls, recognized.default_tls(&host));
         }
         // Replace a default name or one an earlier import chose, never one
         // the user typed.

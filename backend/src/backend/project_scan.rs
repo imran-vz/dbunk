@@ -337,7 +337,7 @@ fn draft(folder: &str, file: &str, variable: &str, value: &str) -> Option<Draft>
     if let (Form::PostgreSQL(connection), Some(recognized)) = (&mut pending.settings, &recognition)
     {
         if tls_defaulted && recognized.route != Route::Private {
-            connection.tls.mode = recognized.provider.default_tls();
+            connection.tls.mode = recognized.default_tls(&endpoint.host);
         }
     }
     candidate.engine = pending.settings.engine();
@@ -656,7 +656,8 @@ mod tests {
             (SUPABASE, 5432)
         );
         assert_eq!(connection.user, "postgres.abcdefghijklmnopqrst");
-        assert_eq!(connection.tls.mode, DevelopmentTlsMode::Require);
+        // The pooler's root certificate is bundled.
+        assert_eq!(connection.tls.mode, DevelopmentTlsMode::VerifyFull);
         assert_eq!(candidate.endpoint, format!("{SUPABASE}:5432/postgres"));
     }
 
@@ -671,7 +672,7 @@ mod tests {
         let kept = &report.candidates[1];
         assert_eq!(kept.status, Status::Ready);
         assert_eq!(kept.environment, DevelopmentEnvironment::Production);
-        assert!(postgres(kept).tls.mode == DevelopmentTlsMode::Require);
+        assert!(postgres(kept).tls.mode == DevelopmentTlsMode::VerifyFull);
         // The caller decides read-only; the candidate never weakens it.
         assert!(matches!(
             kept.connection(kept.environment, true).unwrap().settings,

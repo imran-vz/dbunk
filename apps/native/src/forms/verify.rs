@@ -142,8 +142,8 @@ fn check_form(app: &mut HeadlessAppContext, host: &Arc<Host>) -> Result<()> {
         "Supabase fields differ"
     );
     ensure!(
-        window.update(app, |form, _, _| form.tls)? == DevelopmentTlsMode::Require,
-        "Supabase defaults to Require"
+        window.update(app, |form, _, _| form.tls)? == DevelopmentTlsMode::VerifyFull,
+        "A Supabase pooler defaults to Verify full"
     );
     capture(app, window.into(), "form-supabase.png")?;
 

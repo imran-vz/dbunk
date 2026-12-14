@@ -198,7 +198,8 @@ pub(super) fn sqlx_dsn(connection: &StoredConnection) -> Result<String, String> 
                 host,
                 port,
                 percent_encode_url_component(&c.database),
-                crate::postgres::tls::dsn_query(&tls, &c.host, percent_encode_url_component),
+                crate::postgres::tls::dsn_query(&tls, &c.host, percent_encode_url_component)
+                    .map_err(|error| error.to_string())?,
                 // SQLx's URL parser treats `user:@host` as no password and
                 // then consults `.pgpass`, whereas the `password` query key
                 // is applied verbatim — so it alone carries the stored

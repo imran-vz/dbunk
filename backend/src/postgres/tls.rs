@@ -7,6 +7,7 @@
 //! stored record and rendered per backend here. A backend that cannot
 //! honor the requested policy must refuse the connection before dialing.
 
+pub(crate) mod bundled;
 pub(crate) mod native;
 
 use std::path::{Path, PathBuf};
@@ -110,6 +111,16 @@ impl ResolvedTls {
     /// than the socket host — the SSH-tunnel and IP-literal cases.
     pub(crate) fn server_name_differs_from(&self, host: &str) -> bool {
         self.server_name != host
+    }
+
+    /// Provider roots to trust beside the platform roots. A root certificate
+    /// the connection names itself takes their place, so every driver
+    /// trusts the same set.
+    pub(crate) fn bundled(&self) -> Option<&'static bundled::Bundled> {
+        if self.root_cert_path.is_some() || !self.mode.verifies_chain() {
+            return None;
+        }
+        bundled::for_name(&self.server_name)
     }
 
     pub(crate) fn client_auth_configured(&self) -> bool {
@@ -249,7 +260,7 @@ pub(crate) fn postgres_config(
     }
     let client_auth = load_client_auth(tls)?;
     let roots = if tls.mode.verifies_chain() {
-        Some(root_store(tls.root_cert_path.as_deref())?)
+        Some(root_store(tls)?)
     } else {
         None
     };
@@ -445,8 +456,11 @@ fn native_roots() -> &'static NativeRoots {
 
 /// Native roots ∪ the user's CA file (union, not replacement — SQLx
 /// cannot replace, and both paths must trust the same set).
-fn root_store(root_cert_path: Option<&Path>) -> Result<Arc<RootCertStore>, TlsMaterialError> {
-    let Some(path) = root_cert_path else {
+fn root_store(tls: &ResolvedTls) -> Result<Arc<RootCertStore>, TlsMaterialError> {
+    if let Some(bundled) = tls.bundled() {
+        return Ok(bundled.store());
+    }
+    let Some(path) = tls.root_cert_path.as_deref() else {
         return Ok(Arc::clone(&native_roots().store));
     };
     let mut store = RootCertStore::clone(&native_roots().store);
@@ -581,6 +595,9 @@ pub(crate) fn apply_to_pg_options(
     options = options.ssl_mode(sqlx_ssl_mode(tls.mode));
     if let Some(path) = &tls.root_cert_path {
         options = options.ssl_root_cert(path);
+    } else if let Some(bundled) = tls.bundled() {
+        // SQLx adds this to the platform roots, as it does a root file.
+        options = options.ssl_root_cert_from_pem(bundled.pem().as_bytes().to_vec());
     }
     if let Some(path) = &tls.client_cert_path {
         options = options.ssl_client_cert(path);
@@ -598,7 +615,11 @@ pub(crate) fn apply_to_pg_options(
 /// `sslmode=…` plus the certificate parameters SQLx's URL parser accepts.
 /// Percent-encoding is the caller's helper so this module stays free of
 /// the dispatch layer.
-pub(crate) fn dsn_query(tls: &ResolvedTls, _host: &str, encode: impl Fn(&str) -> String) -> String {
+pub(crate) fn dsn_query(
+    tls: &ResolvedTls,
+    _host: &str,
+    encode: impl Fn(&str) -> String,
+) -> Result<String, TlsMaterialError> {
     // Same defensive mapping as sqlx_ssl_mode, after validate_sqlx_mode.
     let mode = if tls.mode == PgTlsMode::Allow {
         PgTlsMode::Require
@@ -606,10 +627,15 @@ pub(crate) fn dsn_query(tls: &ResolvedTls, _host: &str, encode: impl Fn(&str) ->
         tls.mode
     };
     let mut query = format!("sslmode={}", mode.as_str());
+    // The URL accepts only a path, so provider roots are passed as a file.
+    let bundled = tls.bundled().map(|bundled| bundled.path()).transpose()?;
     for (key, path) in [
-        ("sslrootcert", &tls.root_cert_path),
-        ("sslcert", &tls.client_cert_path),
-        ("sslkey", &tls.client_key_path),
+        (
+            "sslrootcert",
+            tls.root_cert_path.as_ref().or(bundled.as_ref()),
+        ),
+        ("sslcert", tls.client_cert_path.as_ref()),
+        ("sslkey", tls.client_key_path.as_ref()),
     ] {
         if let Some(path) = path {
             query.push('&');
@@ -618,7 +644,7 @@ pub(crate) fn dsn_query(tls: &ResolvedTls, _host: &str, encode: impl Fn(&str) ->
             query.push_str(&encode(&display_path(path)));
         }
     }
-    query
+    Ok(query)
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +757,7 @@ pub(crate) fn apply_to_command(
     let missing_root_cert = isolated_home.path().join("root-cert-not-configured.pem");
     let missing_crl = isolated_home.path().join("crl-not-configured.pem");
     let root_bundle = if tls.mode.verifies_chain() {
-        let bundle = libpq_root_bundle(tls.root_cert_path.as_deref())?;
+        let bundle = libpq_root_bundle(tls)?;
         command.env("PGSSLROOTCERT", bundle.path());
         // libpq can discover ~/.postgresql/root.crl through the passwd
         // database even after HOME is isolated. Explicitly disable both CRL
@@ -775,13 +801,14 @@ pub(crate) fn apply_to_command(
 /// libpq accepts one root file, while the in-process drivers use native
 /// roots plus the optional user CA. Materialize that same union as a
 /// short-lived PEM bundle rather than replacing either trust source.
-fn libpq_root_bundle(
-    root_cert_path: Option<&Path>,
-) -> Result<tempfile::NamedTempFile, TlsMaterialError> {
+fn libpq_root_bundle(tls: &ResolvedTls) -> Result<tempfile::NamedTempFile, TlsMaterialError> {
     use std::io::Write as _;
 
     let mut user_roots = String::new();
-    if let Some(path) = root_cert_path {
+    if let Some(bundled) = tls.bundled() {
+        user_roots.push_str(bundled.pem());
+    }
+    if let Some(path) = tls.root_cert_path.as_deref() {
         for cert in load_certs(path)? {
             push_cert_pem(&mut user_roots, cert.as_ref());
         }
@@ -934,7 +961,7 @@ mod tests {
         assert!(validate_sqlx_mode(tls.mode).is_err());
         assert!(matches!(sqlx_ssl_mode(tls.mode), PgSslMode::Require));
         assert_eq!(
-            dsn_query(&tls, "db.internal", str::to_owned),
+            dsn_query(&tls, "db.internal", str::to_owned).unwrap(),
             "sslmode=require"
         );
 
@@ -1018,12 +1045,15 @@ mod tests {
     #[test]
     fn dsn_query_renders_mode_and_encoded_paths() {
         let mut tls = ResolvedTls::with_mode("h", PgTlsMode::VerifyCa);
-        assert_eq!(dsn_query(&tls, "h", |s| s.to_string()), "sslmode=verify-ca");
+        assert_eq!(
+            dsn_query(&tls, "h", |s| s.to_string()).unwrap(),
+            "sslmode=verify-ca"
+        );
         tls.root_cert_path = Some("/a b/ca.pem".into());
         tls.client_cert_path = Some("/c.pem".into());
         tls.client_key_path = Some("/k.pem".into());
         assert_eq!(
-            dsn_query(&tls, "h", |s| s.replace(' ', "%20")),
+            dsn_query(&tls, "h", |s| s.replace(' ', "%20")).unwrap(),
             "sslmode=verify-ca&sslrootcert=/a%20b/ca.pem&sslcert=/c.pem&sslkey=/k.pem"
         );
     }
@@ -1032,7 +1062,7 @@ mod tests {
     fn dsn_preserves_verify_full() {
         let tls = ResolvedTls::with_mode("db.internal", PgTlsMode::VerifyFull);
         assert_eq!(
-            dsn_query(&tls, "127.0.0.1", |s| s.to_string()),
+            dsn_query(&tls, "127.0.0.1", |s| s.to_string()).unwrap(),
             "sslmode=verify-full"
         );
     }

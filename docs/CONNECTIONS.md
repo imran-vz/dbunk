@@ -31,12 +31,23 @@ Import recognizes a hosted provider from the host name. It does not contact the 
 
 | Provider | What import adjusts |
 |---|---|
-| Supabase | A shared pooler URL on port 6543 is the transaction pooler. Import fills port 5432 on the same host, which is the session pooler for the same database. A dedicated pooler URL (`db.<ref>.supabase.co:6543`) is kept, with a warning, because its direct port needs IPv6. |
+| Supabase | A shared pooler URL on port 6543 is the transaction pooler. Import fills port 5432 on the same host, which is the session pooler for the same database. A dedicated pooler URL (`db.<ref>.supabase.co:6543`) is kept, with a warning, because its direct port needs IPv6. Without `sslmode`, a shared pooler host is set to Verify full. |
+| AWS RDS and Aurora | Without `sslmode`, TLS is set to Verify full in commercial regions. |
 | Neon | A `-pooler` host is replaced by the direct endpoint for the same database. Without `sslmode`, TLS is set to Verify full. |
 | PlanetScale | A PostgreSQL URL on port 6432 is PgBouncer. Import fills port 5432 on the same host, which is the direct port. Without `sslmode`, TLS is set to Verify full. |
 | Azure PostgreSQL | Without `sslmode`, TLS is set to Verify full. |
 | Other recognized PostgreSQL providers | Without `sslmode`, TLS is set to Require. Providers that sign with their own authority need its root certificate for verification. |
 | Fly `.flycast`, Railway `.railway.internal`, Render internal names | Import warns that the address resolves only inside the provider's network. |
+
+#### Bundled provider roots
+
+Supabase and AWS RDS sign server certificates with their own authority, which the system trust store does not include. dbunk ships the Supabase Root 2021 CA and the AWS RDS global bundle for commercial regions, so PostgreSQL connections to those providers verify with no root certificate file.
+
+- A bundled root is trusted only for server names under that provider's domain (`*.supabase.co`, `*.supabase.com`, `*.rds.amazonaws.com`). It joins the system roots and never applies to another host.
+- A root certificate chosen in the form takes the place of the bundled one.
+- AWS GovCloud, China and European Sovereign Cloud use other authorities. Choose their bundle as the root certificate.
+- MySQL and SQL Server on RDS still need the AWS bundle chosen as the root certificate.
+- A direct Supabase host (`db.<ref>.supabase.co`) imports as Require. Choose Verify full to check it against the bundled root.
 
 A transaction pooler drops session settings, prepared statements and locks between statements, so use a session endpoint for a SQL client. Change the host or port back if you need the pooled route. Import never lowers a TLS mode already chosen in the form.
 

@@ -231,6 +231,20 @@ impl Recognition {
     /// shared pooler serves sessions on 5432, and a Neon endpoint drops its
     /// `-pooler` suffix. Supabase's dedicated pooler is left alone, because
     /// its direct port is reachable over IPv6 only.
+    /// The TLS mode import fills in when the string names none. Providers
+    /// that sign with their own authority get Verify full only where their
+    /// root certificate ships with dbunk and the route was checked.
+    pub fn default_tls(&self, host: &str) -> DevelopmentTlsMode {
+        let bundled = crate::postgres::tls::bundled::for_name(host).is_some();
+        match self.provider {
+            Provider::Supabase if bundled && normal(host).ends_with(".pooler.supabase.com") => {
+                DevelopmentTlsMode::VerifyFull
+            }
+            Provider::Aws if bundled => DevelopmentTlsMode::VerifyFull,
+            provider => provider.default_tls(),
+        }
+    }
+
     pub fn session_endpoint(&self, host: &str, port: u16) -> Option<(String, u16)> {
         if self.route != Route::TransactionPooler {
             return None;
@@ -383,6 +397,31 @@ pub fn is_database(scheme: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_roots_raise_the_default_only_where_they_apply() {
+        let default = |host: &str, port| recognize(host, port, "u").unwrap().default_tls(host);
+        for host in [
+            "aws-0-ap-south-1.pooler.supabase.com",
+            "mydb.c9akciq32.us-east-1.rds.amazonaws.com",
+        ] {
+            assert_eq!(
+                default(host, 5432),
+                DevelopmentTlsMode::VerifyFull,
+                "{host}"
+            );
+        }
+        // The direct Supabase host was not checked. GovCloud, other AWS
+        // services and per-cluster authorities have no bundled root.
+        for host in [
+            "db.abcdefghijklmnopqrst.supabase.co",
+            "mydb.c9akciq32.us-gov-west-1.rds.amazonaws.com",
+            "cache.c9akciq32.use1.cache.amazonaws.com",
+            "db-postgresql-nyc3-1.b.db.ondigitalocean.com",
+        ] {
+            assert_eq!(default(host, 5432), DevelopmentTlsMode::Require, "{host}");
+        }
+    }
 
     #[test]
     fn planetscale_postgres_pgbouncer_port_moves_to_the_direct_port() {
