@@ -371,6 +371,34 @@ pub fn engine_logo(engine: &str) -> Option<&'static str> {
     }
 }
 
+/// Embedded logo of a hosted provider. Providers without one show the
+/// engine's mark instead.
+pub fn provider_logo(
+    provider: dbunk_lib::backend::connection_provider::Provider,
+) -> Option<&'static str> {
+    use dbunk_lib::backend::connection_provider::Provider::*;
+    Some(match provider {
+        Supabase => "logos/providers/supabase.svg",
+        Neon => "logos/providers/neon.svg",
+        Prisma => "logos/providers/prisma.svg",
+        Vercel => "logos/providers/vercel.svg",
+        Fly => "logos/providers/fly.svg",
+        Railway => "logos/providers/railway.svg",
+        Render => "logos/providers/render.svg",
+        PlanetScale => "logos/providers/planetscale.svg",
+        Upstash => "logos/providers/upstash.svg",
+        RedisCloud => "logos/redis.svg",
+        ClickHouseCloud => "logos/clickhouse.svg",
+        Aws => "logos/providers/aws.svg",
+        Azure => "logos/providers/azure.svg",
+        DigitalOcean => "logos/providers/digitalocean.svg",
+        Timescale => "logos/providers/timescale.svg",
+        Cockroach => "logos/providers/cockroach.svg",
+        Astra => "logos/providers/astra.svg",
+        Aiven | TiDb | CrunchyBridge => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

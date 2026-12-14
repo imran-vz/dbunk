@@ -17,6 +17,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rename-tab", "Rename tab"),
     ("pin-tab", "Pin or unpin tab"),
     ("new-connection", "New connection"),
+    ("scan-project", "Scan project folder for connections"),
     ("open-table", "Open table by name"),
     ("create-table", "Create table"),
     ("history", "Query history"),
@@ -46,7 +47,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("managed", "Managed servers"),
 ];
 /// Commands only the general PostgreSQL profile offers.
-const GENERAL_ONLY: [&str; 2] = ["bastions", "managed"];
+const GENERAL_ONLY: [&str; 3] = ["bastions", "managed", "scan-project"];
 
 /// One palette snapshot: items, the route `Target` cannot express (projects,
 /// engine tabs) and each item's connection environment, all parallel.
@@ -101,6 +102,7 @@ fn command(id: &str) -> Option<Operation> {
         "rename-tab" => Operation::Rename,
         "pin-tab" => Operation::Pin,
         "new-connection" => Operation::NewConnection,
+        "scan-project" => Operation::ScanProject,
         "open-table" => Operation::OpenTable,
         "create-table" => Operation::CreateTable,
         "history" => Operation::Library(WorkspaceTool::History),

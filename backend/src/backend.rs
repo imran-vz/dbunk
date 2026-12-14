@@ -20,6 +20,7 @@ pub use crate::types::{
 };
 pub mod completion;
 pub mod connection_diagnosis;
+pub mod connection_provider;
 pub mod connection_string;
 pub mod connection_uri;
 pub mod csv_transfers;
@@ -44,6 +45,7 @@ pub mod pg_debug;
 pub mod pg_tools;
 mod profile;
 pub mod project_marks;
+pub mod project_scan;
 mod query_confirmation;
 #[cfg(test)]
 mod query_control_tests;

@@ -538,6 +538,24 @@ impl Form {
         if let Some(port) = field(self, "port") {
             endpoint = endpoint.child(port);
         }
+        if self.shows_field("host") {
+            let host = self.value("host", cx);
+            if let Some(provider) =
+                dbunk_lib::backend::connection_provider::Provider::of_host(&host)
+            {
+                endpoint = endpoint.child(
+                    div()
+                        .col_span_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(style::S3))
+                        .text_size(px(style::FONT_SMALL))
+                        .text_color(style::dim())
+                        .child(ui::provider_mark(Some(provider), engine.label()))
+                        .child(format!("Hosted on {}", provider.name())),
+                );
+            }
+        }
         for key in ["database", "url-path", "db-number", "local-dc"] {
             if let Some(input) = field(self, key) {
                 endpoint = endpoint.child(input.col_span(2));
@@ -1110,6 +1128,10 @@ impl Form {
                 false,
                 cx,
             ));
+            if self.engine_selectable() {
+                leading =
+                    leading.child(self.button("Scan folder…", FormAction::ScanProject, false, cx));
+            }
         }
         if matches!(self.kind, Kind::Connection { .. }) {
             leading = leading.child(self.button("Test connection", FormAction::Test, false, cx));

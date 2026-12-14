@@ -122,6 +122,18 @@ pub fn engine_mark(engine: &str) -> AnyElement {
     }
 }
 
+/// A 14 pt provider logo; the engine's mark when the provider is unknown
+/// or has no logo.
+pub fn provider_mark(
+    provider: Option<dbunk_lib::backend::connection_provider::Provider>,
+    engine: &str,
+) -> AnyElement {
+    match provider.and_then(style::provider_logo) {
+        Some(logo) => img(logo).size(px(14.)).flex_none().into_any_element(),
+        None => engine_mark(engine),
+    }
+}
+
 /// The one environment tag: filled in the environment colour, `R_SM`,
 /// 10 pt semibold uppercase short name (DEV, TEST, STAGE, PROD) in dark
 /// text. Status bar, dialog headers, sidebar group headers and palette rows;

@@ -1,31 +1,43 @@
-//! The app's asset source: Zed's bundled assets plus dbunk's own engine
-//! logos, which are embedded from the repository's `logos/` directory.
+//! The app's asset source: Zed's bundled assets plus dbunk's own engine and
+//! provider logos, which are embedded from the repository's `logos/`
+//! directory.
 
 use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
 
-const LOGOS: [(&str, &[u8]); 5] = [
-    (
-        "logos/postgres.svg",
-        include_bytes!("../../../logos/postgres.svg"),
-    ),
-    (
-        "logos/mysql.svg",
-        include_bytes!("../../../logos/mysql.svg"),
-    ),
-    (
-        "logos/clickhouse.svg",
-        include_bytes!("../../../logos/clickhouse.svg"),
-    ),
-    (
-        "logos/redis.svg",
-        include_bytes!("../../../logos/redis.svg"),
-    ),
-    (
-        "logos/sqlite-mark.svg",
-        include_bytes!("../../../logos/sqlite-mark.svg"),
-    ),
+/// Embeds `logos/<path>` from the repository under the asset path
+/// `logos/<path>`.
+macro_rules! logos {
+    ($($path:literal),* $(,)?) => {
+        &[$((
+            concat!("logos/", $path),
+            include_bytes!(concat!("../../../logos/", $path)).as_slice(),
+        )),*]
+    };
+}
+
+const LOGOS: &[(&str, &[u8])] = logos![
+    "postgres.svg",
+    "mysql.svg",
+    "clickhouse.svg",
+    "redis.svg",
+    "sqlite-mark.svg",
+    "providers/supabase.svg",
+    "providers/neon.svg",
+    "providers/prisma.svg",
+    "providers/vercel.svg",
+    "providers/fly.svg",
+    "providers/railway.svg",
+    "providers/render.svg",
+    "providers/planetscale.svg",
+    "providers/upstash.svg",
+    "providers/aws.svg",
+    "providers/azure.svg",
+    "providers/digitalocean.svg",
+    "providers/timescale.svg",
+    "providers/cockroach.svg",
+    "providers/astra.svg",
 ];
 
 pub struct AppAssets;
@@ -64,6 +76,39 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{path} does not parse: {error}"));
         }
         assert_eq!(crate::style::engine_logo("Unknown"), None);
+    }
+
+    #[test]
+    fn every_embedded_logo_parses_and_provider_paths_resolve() {
+        for (path, data) in LOGOS {
+            usvg::Tree::from_data(data, &usvg::Options::default())
+                .unwrap_or_else(|error| panic!("{path} does not parse: {error}"));
+        }
+        use dbunk_lib::backend::connection_provider::Provider;
+        for provider in [
+            Provider::Supabase,
+            Provider::Neon,
+            Provider::Prisma,
+            Provider::Vercel,
+            Provider::Fly,
+            Provider::Railway,
+            Provider::Render,
+            Provider::PlanetScale,
+            Provider::Upstash,
+            Provider::RedisCloud,
+            Provider::ClickHouseCloud,
+            Provider::Aws,
+            Provider::Azure,
+            Provider::DigitalOcean,
+            Provider::Timescale,
+            Provider::Cockroach,
+            Provider::Astra,
+        ] {
+            let path = crate::style::provider_logo(provider).expect("provider has a logo");
+            assert!(AppAssets.load(path).unwrap().is_some(), "{path}");
+        }
+        // No mark yet: these fall back to the engine's.
+        assert_eq!(crate::style::provider_logo(Provider::Aiven), None);
     }
 
     #[test]

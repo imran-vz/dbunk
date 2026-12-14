@@ -8,6 +8,17 @@ All six tabular engines support reviewed edits and whole-table export. The share
 
 All six network engines support TLS version bounds. Connection options include PostgreSQL password files, direct TLS and TCP keepalives, macOS Kerberos and GSS encryption, MySQL host and role selection, RSA key pinning, MariaDB Ed25519, Redis address translation and client names, ClickHouse compression, driver deadlines, strict TDS 8, Always Encrypted with typed numeric and temporal parameters and local or Azure Key Vault keys, HGS enclave attestation, Cassandra secure connect bundles and separate SQLCipher attachment keys. SQLite supports verified extensions and can change encryption by copying into a new file. PostgreSQL query tabs can debug PL/pgSQL routines on servers with pldbgapi.
 
+### Hosted providers
+
+Connection import recognizes hosted providers by host name and applies their session endpoint and TLS defaults. A project folder scan adds every database found in `.env` files. See [Hosted providers](docs/CONNECTIONS.md#hosted-providers). Queued:
+
+- Provider tunnels beside SSH: Fly proxy first, then Cloud SQL proxy and AWS SSM. Fly `fly.toml` detection in the folder scan depends on this.
+- Bundled root certificates for providers that sign with their own authority (Supabase, AWS RDS, DigitalOcean, Aiven), so their default can be Verify full.
+- A provider gallery on the new connection page.
+- Account connect (provider API keys that list projects and branches) is deferred. It would be the first import path that signs in.
+- Turso (libSQL) and Cloudflare D1 need new adapters. CockroachDB and YugabyteDB need a catalog compatibility pass.
+- Licensing review of the provider logos in `logos/providers` before release.
+
 ### Remaining compatibility work
 
 - Verify enterprise Kerberos, hosted Cassandra discovery, Azure VM identity, Key Vault and HGS on each target deployment. [Local checks](docs/LOCAL_CHECKS.md#disposable-adapter-checks) use simulations for external services.

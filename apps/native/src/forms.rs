@@ -22,10 +22,13 @@ mod diagnosis;
 mod engine;
 mod engine_view;
 mod navigation;
+pub(crate) mod project_scan;
 mod render;
 mod tunnel;
 mod uri;
 mod validation;
+#[cfg(feature = "headless-verification")]
+pub(crate) mod verify;
 
 type FormJob =
     futures_util::future::BoxFuture<'static, (Option<String>, Result<Option<String>, String>)>;
@@ -34,13 +37,19 @@ pub enum FormEvent {
     Saved,
     Cancelled,
     Renamed(String),
-    OpenTable { schema: String, table: String },
+    OpenTable {
+        schema: String,
+        table: String,
+    },
     ConfirmedDiscard,
+    /// Leave the new-connection form for the project folder scan.
+    ScanProject,
 }
 #[derive(Clone, Copy)]
 enum FormAction {
     Submit,
     ImportUri,
+    ScanProject,
     ImportService,
     Test,
     Cancel,
@@ -122,6 +131,9 @@ pub struct Form {
     /// The field whose editor has focus at the last render; its well shows
     /// the accent edge.
     focused_field: Option<&'static str>,
+    /// The name the last provider import filled in, so a later import can
+    /// replace it while a name the user typed is kept.
+    imported_name: Option<String>,
 }
 impl EventEmitter<FormEvent> for Form {}
 impl Form {
@@ -158,6 +170,7 @@ impl Form {
             saved_aad_token: false,
             saved_passwordless_sql: false,
             focused_field: None,
+            imported_name: None,
         }
     }
     fn say(&mut self, text: impl Into<String>, tone: Tone) {
@@ -1159,6 +1172,12 @@ impl Form {
             }
             FormAction::ImportUri => {
                 self.import_uri(window, cx);
+                return;
+            }
+            FormAction::ScanProject => {
+                if !self.busy && self.engine_selectable() {
+                    cx.emit(FormEvent::ScanProject);
+                }
                 return;
             }
             FormAction::Cancel => {

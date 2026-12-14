@@ -1,6 +1,9 @@
 //! URI import is an atomic form prefill, never a connection operation.
 use super::*;
-use dbunk_lib::backend::connection_uri::{ParsedPostgresService, PostgresImport, ServiceRequest};
+use dbunk_lib::backend::{
+    connection_provider::{self as provider, Route},
+    connection_uri::{ParsedPostgresService, PostgresImport, ServiceRequest},
+};
 use gpui::EntityInputHandler;
 
 /// Pasted settings alone never authorize a system ticket. A subsequent
@@ -236,8 +239,42 @@ impl Form {
             cx.notify();
             return;
         }
+        match crate::connection_uri::clipboard(cx) {
+            Ok(source) => self.import_text(&source, window, cx),
+            Err(error) => {
+                self.fail(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Fills the form from one connection string. The text is never stored.
+    pub(super) fn import_text(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A pasted `.env` line is read as its value, and the engine follows
+        // the string, so the user need not pick one first.
+        let text = provider::unwrap_assignment(source);
+        let scheme = provider::scheme(text.trim());
+        if let Some(reason) = scheme.as_deref().and_then(provider::unsupported) {
+            self.fail(reason);
+            cx.notify();
+            return;
+        }
+        let pasted = match scheme.as_deref() {
+            Some(scheme) if provider::is_postgres(scheme) => Some(engine::Engine::Postgres),
+            _ => crate::connection_uri::read_driver(text)
+                .ok()
+                .map(|parsed| engine::Engine::of(&parsed.settings)),
+        };
+        if let Some(engine) = pasted {
+            self.select_engine(engine, window, cx);
+        }
         if self.engine != engine::Engine::Postgres {
-            match crate::connection_uri::read_driver(cx) {
+            match crate::connection_uri::read_driver(text) {
                 Ok(parsed) if engine::Engine::of(&parsed.settings) == self.engine => {
                     let settings = &parsed.settings;
                     let values = engine::initial_values(settings);
@@ -281,7 +318,10 @@ impl Form {
                         }
                     }
                     self.update_engine_labels(cx);
-                    self.note("Connection imported. Review the host, credentials and TLS before connecting.");
+                    match self.recognize_import(false, window, cx) {
+                        Some(note) => self.note(note),
+                        None => self.note("Connection imported. Review the host, credentials and TLS before connecting."),
+                    }
                 }
                 Ok(parsed) => self.fail(format!(
                     "Select {} before importing this connection",
@@ -292,13 +332,17 @@ impl Form {
             cx.notify();
             return;
         }
-        let parsed = match crate::connection_uri::read(cx) {
+        let parsed = match crate::connection_uri::read(text) {
             Ok(PostgresImport::Uri(parsed)) => *parsed,
             Ok(PostgresImport::Settings(parsed)) => {
+                let defaulted = parsed.tls_defaulted;
                 match self.apply_postgres(*parsed, String::new(), window, cx) {
-                    Ok(()) => {
-                        self.note("Connection imported. Review the settings before connecting")
-                    }
+                    Ok(()) => match self.recognize_import(defaulted, window, cx) {
+                        Some(note) => self.note(note),
+                        None => {
+                            self.note("Connection imported. Review the settings before connecting")
+                        }
+                    },
                     Err(error) => self.fail(error),
                 }
                 cx.notify();
@@ -331,6 +375,7 @@ impl Form {
                 return;
             }
         };
+        let tls_defaulted = parsed.tls_mode.is_none();
         self.toggles.pg_ticket = false;
         self.toggles.pg_gss_encryption = false;
         // A pasted path is not consent to read a local credential file.
@@ -395,13 +440,64 @@ impl Form {
             self.replace_field(key, String::new(), window, cx);
         }
         self.tls = mode;
-        if parsed.ignored_params.is_empty() {
+        let recognized = self.recognize_import(tls_defaulted, window, cx);
+        if let Some(note) = recognized.filter(|_| parsed.ignored_params.is_empty()) {
+            self.note(note);
+        } else if parsed.ignored_params.is_empty() {
             self.note("URI imported. Review fields before Test or Save");
         } else {
             // A malformed query can put credentials in a parameter name.
             self.note("Some URI settings were not imported. Review the connection before saving");
         }
         cx.notify();
+    }
+
+    /// Tunes freshly imported fields for a recognised hosted provider and
+    /// returns the note to show. Only an import calls this: typing a host
+    /// never rewrites anything. Every change is visible in the form.
+    fn recognize_import(
+        &mut self,
+        tls_defaulted: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let host = self.value("host", cx);
+        let port = self.value("port", cx).trim().parse().unwrap_or(0);
+        let recognized = provider::recognize(&host, port, &self.value("user", cx))?;
+        let tuned = tune(
+            &recognized,
+            self.engine == engine::Engine::Postgres,
+            &host,
+            port,
+        );
+        if let Some((host, port)) = tuned.endpoint {
+            self.replace_field("host", host, window, cx);
+            self.replace_field("port", port.to_string(), window, cx);
+        }
+        if self.engine == engine::Engine::Postgres
+            && tls_defaulted
+            && !self.toggles.pg_gss_encryption
+            && recognized.route != Route::Private
+        {
+            self.tls = stricter(self.tls, recognized.provider.default_tls());
+        }
+        // Replace a default name or one an earlier import chose, never one
+        // the user typed.
+        let name = self.value("name", cx);
+        if name.trim().is_empty()
+            || name.starts_with("Local ")
+            || self.imported_name.as_deref() == Some(name.as_str())
+        {
+            let database = if self.shows_field("database") {
+                self.value("database", cx)
+            } else {
+                String::new()
+            };
+            let name = import_name(&recognized, &database);
+            self.replace_field("name", name.clone(), window, cx);
+            self.imported_name = Some(name);
+        }
+        Some(tuned.note)
     }
 
     pub(super) fn replace_field(
@@ -435,9 +531,94 @@ impl Form {
     }
 }
 
+struct Tuned {
+    /// A session endpoint to fill in place of the pasted one.
+    endpoint: Option<(String, u16)>,
+    note: String,
+}
+
+fn tune(recognized: &provider::Recognition, postgres: bool, host: &str, port: u16) -> Tuned {
+    let name = recognized.provider.name();
+    let endpoint = postgres
+        .then(|| recognized.session_endpoint(host, port))
+        .flatten();
+    let detail = match (&endpoint, recognized.caution()) {
+        (Some((_, port)), _) => format!(
+            " The string pointed at the transaction pooler, so the session endpoint for the same database was filled in (port {port})."
+        ),
+        (None, Some(caution)) => format!(" {caution}."),
+        (None, None) => String::new(),
+    };
+    Tuned {
+        endpoint,
+        note: format!("{name} connection imported.{detail} Review fields before Test or Save"),
+    }
+}
+
+/// The stricter of the form's TLS mode and a provider's default. An import
+/// never lowers verification.
+fn stricter(current: DevelopmentTlsMode, wanted: DevelopmentTlsMode) -> DevelopmentTlsMode {
+    if (wanted as u8) > (current as u8) {
+        wanted
+    } else {
+        current
+    }
+}
+
+fn import_name(recognized: &provider::Recognition, database: &str) -> String {
+    let name = recognized.provider.name();
+    match (&recognized.project, database.trim()) {
+        (Some(project), _) => format!("{name} {project}"),
+        (None, "") => name.to_owned(),
+        (None, database) => format!("{name} {database}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DevelopmentTlsMode::*, imported_ticket, imported_tls};
+    use super::{
+        DevelopmentTlsMode::*, import_name, imported_ticket, imported_tls, provider, stricter, tune,
+    };
+
+    #[test]
+    fn a_recognised_import_moves_off_the_transaction_pooler_only_for_postgres() {
+        let host = "aws-0-ap-south-1.pooler.supabase.com";
+        let pooled = provider::recognize(host, 6543, "postgres.abcdefghijklmnopqrst").unwrap();
+        let tuned = tune(&pooled, true, host, 6543);
+        assert_eq!(tuned.endpoint, Some((host.to_owned(), 5432)));
+        assert!(tuned.note.starts_with("Supabase connection imported."));
+        assert!(tuned.note.contains("port 5432"), "{}", tuned.note);
+        assert_eq!(
+            import_name(&pooled, "postgres"),
+            "Supabase abcdefghijklmnopqrst"
+        );
+
+        // The dedicated pooler has no exact twin, so it only warns.
+        let direct = "db.abcdefghijklmnopqrst.supabase.co";
+        let dedicated = provider::recognize(direct, 6543, "postgres").unwrap();
+        let tuned = tune(&dedicated, true, direct, 6543);
+        assert_eq!(tuned.endpoint, None);
+        assert!(tuned.note.contains("transaction pooler"), "{}", tuned.note);
+
+        let redis = "eu1-fit-cat-30000.upstash.io";
+        let upstash = provider::recognize(redis, 6379, "default").unwrap();
+        let tuned = tune(&upstash, false, redis, 6379);
+        assert_eq!(tuned.endpoint, None);
+        assert_eq!(
+            tuned.note,
+            "Upstash connection imported. Review fields before Test or Save"
+        );
+        assert_eq!(import_name(&upstash, ""), "Upstash");
+        assert_eq!(import_name(&upstash, " 0 "), "Upstash 0");
+    }
+
+    #[test]
+    fn a_provider_default_never_lowers_tls() {
+        assert_eq!(stricter(Prefer, VerifyFull), VerifyFull);
+        assert_eq!(stricter(Disable, Require), Require);
+        assert_eq!(stricter(VerifyFull, Require), VerifyFull);
+        assert_eq!(stricter(VerifyCa, VerifyCa), VerifyCa);
+    }
 
     #[test]
     fn only_explicit_ticket_consent_and_a_ticket_profile_enable_kerberos() {

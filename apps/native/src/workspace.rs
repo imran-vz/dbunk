@@ -48,6 +48,7 @@ actions!(
         MoveTabLeft,
         MoveTabRight,
         NewConnection,
+        ScanProject,
         OpenTable,
         CredentialSettings,
         Disconnect,
@@ -93,6 +94,8 @@ enum Operation {
     Pin,
     Move(bool),
     NewConnection,
+    /// Add connections found in a project folder's env files.
+    ScanProject,
     OpenTable,
     CreateTable,
     Library(WorkspaceTool),
@@ -1545,6 +1548,16 @@ impl Workspace {
                                 this.finish_close(true, window, cx);
                             }
                         }
+                        FormEvent::ScanProject => {
+                            // Swap dialogs; Cancel still returns to whatever
+                            // had focus before the form opened.
+                            let focus = this.previous_focus.clone();
+                            this.dialog = None;
+                            this._dialog_events = None;
+                            this.activate(Operation::ScanProject, window, cx);
+                            this.previous_focus = focus;
+                            return;
+                        }
                     }
                     this.dialog = None;
                     this._dialog_events = None;
@@ -1777,6 +1790,7 @@ impl Workspace {
                 });
                 self.show_form(form, None, window, cx);
             }
+            Operation::ScanProject => self.scan_project(window, cx),
             Operation::Credentials => self.reload(true, window, cx),
             Operation::Bastions => {
                 let form = cx.new(|cx| Form::bastions(self.host.clone(), window, cx));
@@ -2633,6 +2647,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewConnection, window, cx| {
                 this.activate(Operation::NewConnection, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScanProject, window, cx| {
+                this.activate(Operation::ScanProject, window, cx)
             }))
             .on_action(cx.listener(|this, _: &CredentialSettings, window, cx| {
                 this.activate(Operation::Credentials, window, cx)

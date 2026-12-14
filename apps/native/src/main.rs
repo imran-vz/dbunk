@@ -504,6 +504,7 @@ fn init_workspace_commands(cx: &mut App) {
         ]),
         Menu::new("Connections").items([
             MenuItem::action("New connection…", NewConnection),
+            MenuItem::action("Scan project folder…", ScanProject),
             MenuItem::action("Open table…", OpenTable),
             MenuItem::action("Switch project…", SwitchProject),
             MenuItem::action("Search connections", FocusConnectionSearch),
@@ -519,6 +520,12 @@ fn run() -> anyhow::Result<()> {
     #[cfg(feature = "headless-verification")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-designer")) {
         return forms::create_table::verify::run();
+    }
+    #[cfg(feature = "headless-verification")]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--check-connection-import"))
+    {
+        return forms::verify::run();
     }
     let launch = launch::Launch::from_args(
         std::env::args_os().skip(1),

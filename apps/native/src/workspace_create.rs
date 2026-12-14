@@ -57,6 +57,36 @@ impl Workspace {
         })
     }
 
+    /// Opens the project folder scan. Saved connections join the project
+    /// the sidebar currently shows.
+    pub(super) fn scan_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::forms::project_scan::{Event, ProjectScan};
+        if !self.general_profile() {
+            return self.refuse("Project scanning is unavailable in this profile", cx);
+        }
+        let project = self.shell.project.clone().unwrap_or_default();
+        let view = ProjectScan::open(self.host.clone(), project, window, cx);
+        self._dialog_events = Some(
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                this.dialog = None;
+                this._dialog_events = None;
+                match event {
+                    Event::Saved => this.settle_form_change(window, cx),
+                    Event::Cancel => {}
+                }
+                if let Some(focus) = this.previous_focus.take() {
+                    window.focus(&focus, cx)
+                } else {
+                    this.focus_active(window, cx)
+                }
+                cx.notify();
+            }),
+        );
+        view.update(cx, |view, cx| view.focus(window, cx));
+        self.dialog = Some(view.into());
+        cx.notify();
+    }
+
     pub(super) fn create_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.design_target(cx) else {
             self.refuse("Select a table connection first", cx);

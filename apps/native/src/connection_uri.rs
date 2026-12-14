@@ -13,19 +13,23 @@ fn text(item: &ClipboardItem) -> Option<&str> {
     }
 }
 
-pub fn read_driver(cx: &App) -> Result<dbunk_lib::backend::connection_string::Imported, String> {
+/// The clipboard's plain text, unparsed. Callers bound it before decoding.
+pub fn clipboard(cx: &App) -> Result<String, String> {
     let item = cx
         .read_from_clipboard()
         .ok_or("Clipboard text is unavailable")?;
-    let source = text(&item).ok_or("Copy one connection string as plain text first")?;
+    text(&item)
+        .map(str::to_owned)
+        .ok_or_else(|| "Copy one connection string as plain text first".into())
+}
+
+pub fn read_driver(
+    source: &str,
+) -> Result<dbunk_lib::backend::connection_string::Imported, String> {
     dbunk_lib::backend::connection_string::parse(source)
 }
 
-pub fn read(cx: &App) -> Result<PostgresImport, String> {
-    let item = cx
-        .read_from_clipboard()
-        .ok_or("Clipboard text is unavailable")?;
-    let source = text(&item).ok_or("Copy one PostgreSQL connection string as plain text first")?;
+pub fn read(source: &str) -> Result<PostgresImport, String> {
     // Parsing checks the byte bound before copying or decoding. The platform's
     // preceding clipboard allocation is outside that parser bound.
     parse_postgres_connection(source)

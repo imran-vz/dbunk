@@ -31,6 +31,15 @@ cd apps/native
 cargo +1.98.1 run --locked --features headless-verification -- --check-designer
 ```
 
+## Connection import and project scan
+
+On macOS, run smart paste and the project scan in offscreen GPUI windows. The check writes a sample project with made-up credentials to a temporary directory, creates a new general profile there with plain SQLite credential storage, imports provider strings into the connection form and adds the scanned connections. It opens no saved profile, Keychain item or database, and removes its directory on exit. To save PNGs, set `DBUNK_IMPORT_SCREENSHOTS` to an existing empty directory.
+
+```sh
+cd apps/native
+cargo +1.98.1 run --locked --features headless-verification -- --check-connection-import
+```
+
 ## Disposable adapter checks
 
 These checks create new databases. Use them only with explicit permission to run local fixtures. They require local Docker, Python 3.10 or newer and OpenSSL. The driver probe creates a temporary profile for each case. It never opens the app or accepts a saved database URL.

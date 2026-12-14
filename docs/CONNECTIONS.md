@@ -12,7 +12,7 @@ MySQL, ClickHouse, Redis, Cassandra and SQL Server accept `1.2`, `1.3`, `TLSv1.2
 
 ## Importing a connection
 
-On a new connection, select the engine and choose **Import connection string**. Import reads clipboard text and fills the form. Review the host, credentials, TLS settings and read-only switch before testing or saving. Unknown or conflicting options stop the import. It never starts a sign-in process.
+On a new connection, choose **Import connection string**. Import reads clipboard text, selects the matching engine and fills the form. A single `.env` line such as `DATABASE_URL="postgres://…"` is read as its value. Review the host, credentials, TLS settings and read-only switch before testing or saving. Unknown or conflicting options stop the import. It never starts a sign-in process.
 
 | Engine | Example without credentials |
 |---|---|
@@ -24,6 +24,37 @@ On a new connection, select the engine and choose **Import connection string**. 
 | Cassandra | `cassandras://node-a.example,node-b.example/orders?localDC=dc1&pageSize=500` |
 
 SQL Server accepts ADO.NET and JDBC syntax. MySQL also accepts MariaDB URLs. ClickHouse uses `clickhouse` and `clickhouses` for TCP, `clickhouse+http` and `clickhouse+https` for HTTP. [ClickHouse JDBC](https://clickhouse.com/docs/integrations/language-clients/java/jdbc) defaults to HTTP. Use `jdbc:clickhouse:https://db.example:8443/default` for HTTPS. In a URI, percent-encode delimiters inside usernames and passwords. Clear the clipboard after importing secrets.
+
+### Hosted providers
+
+Import recognizes a hosted provider from the host name. It does not contact the provider. The form shows the provider under the host, and an empty or default name becomes the provider's name.
+
+| Provider | What import adjusts |
+|---|---|
+| Supabase | A shared pooler URL on port 6543 is the transaction pooler. Import fills port 5432 on the same host, which is the session pooler for the same database. A dedicated pooler URL (`db.<ref>.supabase.co:6543`) is kept, with a warning, because its direct port needs IPv6. |
+| Neon | A `-pooler` host is replaced by the direct endpoint for the same database. Without `sslmode`, TLS is set to Verify full. |
+| PlanetScale | A PostgreSQL URL on port 6432 is PgBouncer. Import fills port 5432 on the same host, which is the direct port. Without `sslmode`, TLS is set to Verify full. |
+| Azure PostgreSQL | Without `sslmode`, TLS is set to Verify full. |
+| Other recognized PostgreSQL providers | Without `sslmode`, TLS is set to Require. Providers that sign with their own authority need its root certificate for verification. |
+| Fly `.flycast`, Railway `.railway.internal`, Render internal names | Import warns that the address resolves only inside the provider's network. |
+
+A transaction pooler drops session settings, prepared statements and locks between statements, so use a session endpoint for a SQL client. Change the host or port back if you need the pooled route. Import never lowers a TLS mode already chosen in the form.
+
+`prisma://` and `prisma+postgres://` URLs carry a Prisma Accelerate API key, not a database address. Copy the direct TCP connection string from the Prisma Console. Turso (`libsql://`) and MongoDB URLs are not supported.
+
+### Scanning a project folder
+
+Choose **Scan folder…** on a new connection, or **Connections > Scan project folder…**. Select a folder. dbunk reads files whose names start with `.env` in that folder, in its `prisma` folder and in each package directly under `apps` and `packages`. This covers the file `vercel env pull` writes. It skips example and template files, symbolic links and files over 256 KiB. It reads each file once, expands no variables and changes nothing.
+
+Each database URL becomes a row. Select the rows to add, set the environment and read-only switch, then choose **Add connections**.
+
+- Several variables for one database, such as `DATABASE_URL`, `DATABASE_URL_UNPOOLED` and `POSTGRES_PRISMA_URL`, become one row. The direct or session route is kept and the others are marked Duplicate. Supabase keeps the session pooler over the direct address, which needs IPv6.
+- The environment comes from the file name: `.env.production` is Production, `.env.staging` and `.env.preview` are Staging, `.env.test` is Test. Production rows start read-only.
+- Private addresses are listed but not selected.
+- A value built from other variables (`${…}`), an Accelerate URL or an unreadable option is listed as Not supported with the reason.
+- Local key, certificate and password file paths in a value are ignored. A project file is not consent to read them.
+
+New connections join the project shown in the sidebar and store passwords like any saved connection. A scan lists at most 64 databases from 64 files.
 
 ## PostgreSQL
 
